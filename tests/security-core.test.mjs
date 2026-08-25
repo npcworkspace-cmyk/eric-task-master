@@ -46,7 +46,13 @@ function serviceFixture() {
     },
     async create(input, caller) {
       calls.push(['create', input, caller]);
-      const task = { id: `task_${String(tasks.size + 1).padStart(32, '0')}`, state: 'queued' };
+      const task = {
+        id: `task_${String(tasks.size + 1).padStart(32, '0')}`,
+        state: 'queued',
+        ownerRole: caller.role,
+        ownerClientId: caller.clientId,
+        ...(caller.agentName ? { ownerAgentName: caller.agentName } : {})
+      };
       tasks.set(task.id, task);
       return task;
     },
@@ -135,6 +141,13 @@ test('role matrix scopes MCP Agent identity and keeps removed extension routes c
   });
   assert.equal(agentTask.status, 202);
   assert.equal(service.calls.find((entry) => entry[0] === 'create')[2].clientId, 'codex.fixture');
+  assert.equal(service.calls.find((entry) => entry[0] === 'create')[2].agentName, 'Codex fixture');
+  assert.deepEqual(agentTask.payload.task.agent, {
+    clientId: 'codex.fixture',
+    name: 'Codex fixture'
+  });
+  assert.equal(JSON.stringify(agentTask.payload.task).includes(issued.payload.agentToken), false);
+  assert.equal('agentToken' in agentTask.payload.task, false);
 
   const listedArtifacts = await call(baseUrl, `/v1/tasks/${agentTask.payload.task.id}/artifacts`, {
     token: issued.payload.agentToken
