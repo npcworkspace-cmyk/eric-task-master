@@ -1,5 +1,17 @@
 # Changelog
 
+## 4.1.0 - 2026-11-15
+
+- Make ordinary operations as direct as batch scripts: use the selected/saved default Task Master Profile without website identity-selector or permission-table setup. Keep legacy explicit identity/resource envelopes as optional guards; remove host-specific local-browser routing from the product and shipped guide.
+- Reuse one operation/Profile across tabs, return titles and URLs, select a unique tab by title/URL/page ID, support cross-tab action groups and concurrent independent tab reads. Keep unfinished operations and browser scenes alive.
+- Return actual command replies and the next compact observation in one CLI call, generate omitted command/action IDs and use document/element identity rather than unrelated DOM noise for action freshness. Metadata checks no longer scan/layout the entire page.
+- Include contenteditable controls in observation and support their text/value readback. Publish one shared action catalog including targeted/global keys, sequential typing, hover/drag, tab/history control, authorized uploads, completed download artifacts and viewport screenshots.
+- Preserve original failure phase/cause/target. Non-effect navigation failures no longer create unknown-write locks; strict identity failures remain diagnosable, same-URL readback does not repeatedly reload, and uncertain actual effects still require reconciliation before new effects.
+- Add a quiet local `ops listen` path: no model requests or empty model-facing heartbeat output while waiting. Keep host wake-up support distinct from a listener process, and retain the generic executable/stdin event contract.
+- Decouple non-Codex Agent calls from an unrelated Codex Skill installation and document one UTF-8 JSON/CLI contract across hosts. Keep stop, takeover, revocation, explicit limits, redaction and external-effect replay protection.
+- Support JSON stdin, UTF-8 BOM input and small schema sections for host output limits; document Hermes's native terminal/completion-notification path without a provider-specific browser integration.
+- Allow explained task-specific readback of general browser actions, including actual audit/result pages and definite non-application, while binding the outcome/evidence to the Agent decision and retaining strict legacy guards when explicitly configured.
+
 ## 4.0.2 - 2026-11-15
 
 - Treat an Owner-authorized upgrade as replacement and activation: the new Manager synchronizes the selected installed driving Skill with its bundled version before reporting ready, retaining the previous Skill outside active discovery.

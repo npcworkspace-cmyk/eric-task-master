@@ -357,7 +357,12 @@ export async function createManager({
         if (operationsMatch) {
           const id = decodeURIComponent(operationsMatch[1]); const section = operationsMatch[2];
           if (!section && request.method === 'GET') { sendJson(response, 200, { ok: true, operation: await operationsService.get(id, { commandId: url.searchParams.get('commandId') || null }) }); return; }
-          if (section === 'commands' && request.method === 'POST') { requireCurrentClient(request); sendJson(response, 202, { ok: true, command: await operationsService.command(id, await readJson(request)) }); return; }
+          if (section === 'commands' && request.method === 'POST') {
+            requireCurrentClient(request);
+            const command = await operationsService.command(id, await readJson(request));
+            const waitMs = integerParam(url.searchParams.get('waitMs'), 0, { maximum: 30000 });
+            sendJson(response, waitMs ? 200 : 202, { ok: true, command: waitMs ? await operationsService.waitCommand(id, command.commandId, waitMs) : command }); return;
+          }
           if (section === 'actions' && request.method === 'POST') {
             const body = await readJson(request);
             if (!['stop', 'pause', 'takeover', 'revoke', 'ack'].includes(body.action)) requireCurrentClient(request);

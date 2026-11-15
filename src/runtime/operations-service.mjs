@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { OperationsStore, operationId, safeOperationsValue } from '../lib/operations-store.mjs';
-import { assertAuthorized, fingerprint, opsError, selectMode, validateAuthorization } from '../lib/operations-contracts.mjs';
+import { assertAuthorized, fingerprint, opsError, selectMode, validateAuthorization, operationAuthorization } from '../lib/operations-contracts.mjs';
+import { actionHasEffect, MAX_BATCH_ACTIONS, normalizeOperationsCommand } from '../lib/operations-actions.mjs';
 import { scheduleDue, validateSchedule } from '../lib/operations-scheduler.mjs';
 import { dispatchHost } from '../lib/host-dispatch.mjs';
 import { validateTransport } from './single-send-transport.mjs';
@@ -71,7 +72,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
         pending: operation.pending, pauseReason: operation.pauseReason || null, storageFailure: data.storageFailure || null,
         task: task ? { id: task.id, state: task.state, waiting: task.waiting, error: task.error } : null,
         command: { commandId: command.commandId, status: command.status, reply: command.reply || null },
-        unresolvedActions: data.actions.filter((item) => item.operationId === id && ['initiated', 'unknown'].includes(item.status)).map((item) => ({ actionId: item.actionId, commandId: item.commandId, kind: item.kind, accountId: item.accountId, resourceId: item.resourceId, status: item.status, expected: item.expected, evidenceRef: item.evidenceRef || null })),
+        unresolvedActions: data.actions.filter((item) => item.operationId === id && item.effect !== false && ['initiated', 'unknown'].includes(item.status)).map((item) => ({ actionId: item.actionId, commandId: item.commandId, kind: item.kind, accountId: item.accountId, resourceId: item.resourceId, status: item.status, expected: item.expected, evidenceRef: item.evidenceRef || null })),
         omitted: { completedActionCount: data.actions.filter((item) => item.operationId === id && !['initiated', 'unknown'].includes(item.status)).length,
           otherCommandCount: data.commands.filter((item) => item.operationId === id && item.commandId !== commandId).length,
           businessRecordCount: data.records.filter((item) => item.operationId === id).length, fullEvidence: `ops get ${id}` } };
@@ -82,14 +83,12 @@ export async function createOperationsService({ stateDir, taskService, profileSt
   }
   async function start(body = {}) {
     if (closed) throw opsError('OPERATIONS_CLOSED', 'Operations service is closing', 503);
-    const browserSelection = body.browserSelection || { kind: 'local-browser' };
-    if (browserSelection.kind !== 'profile' || !browserSelection.profileId) {
-      const error = opsError('BROWSER_ADAPTER_UNAVAILABLE', 'No supported local browser-use adapter is installed; no substitute browser was launched', 409);
-      error.details = { choices: ['Connect the selected signed-in local browser through a supported browser-use host adapter', 'Explicitly choose a Task Master Profile for this task'] };
-      throw error;
-    }
-    const profile = await profileStore.get(browserSelection.profileId);
-    const authorization = validateAuthorization(body.authorization, now());
+    const browserSelection = body.browserSelection;
+    if (browserSelection && browserSelection.kind !== 'profile') throw opsError('INVALID_BROWSER_SELECTION', 'Task Master uses its own Profiles; select profileId or use the saved default');
+    const profileIdentifier = body.profileId || body.profile || browserSelection?.profileId;
+    const profile = profileIdentifier ? await profileStore.get(profileIdentifier) : await profileStore.getDefault?.();
+    if (!profile) throw opsError('DEFAULT_PROFILE_REQUIRED', 'Choose an existing Task Master Profile or set its default in the Dashboard', 409);
+    const authorization = operationAuthorization(body.authorization, profile.id, now());
     authorization.id = operationId('auth'); authorization.version = 1; authorization.grantedAt = timestamp(now); authorization.revokedAt = null;
     const selected = selectMode({ modePolicy: profile.modePolicy || 'auto', mode: body.mode, skillMode: body.skillMode, intent: body.intent || 'waiting' });
     if (body.hostAdapter && (!path.isAbsolute(body.hostAdapter.executable || '') || !Array.isArray(body.hostAdapter.args))) throw opsError('INVALID_HOST_ADAPTER', 'Host adapter requires an explicit absolute executable and argument array');
@@ -115,11 +114,31 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       throw error;
     }
   }
+  async function waitCommand(id, commandId, waitMs = 30000) {
+    if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 30000) throw opsError('INVALID_COMMAND_WAIT', 'Command wait must be 0-30000 milliseconds');
+    const deadline = Date.now() + waitMs;
+    let snapshot = await get(id, { commandId });
+    while (!snapshot.command.reply && !closed && Date.now() < deadline) {
+      await new Promise((resolve) => {
+        const done = () => { clearTimeout(timer); listeners.delete(done); resolve(); };
+        const timer = setTimeout(done, Math.max(1, deadline - Date.now()));
+        listeners.add(done);
+        // A result can commit between the read above and listener registration.
+        void store.read().then((data) => { if (data.commands.some((item) => item.operationId === id && item.commandId === commandId && item.reply)) done(); }, done);
+      });
+      snapshot = await get(id, { commandId });
+    }
+    return { ...snapshot.command.reply, commandId, operationId: id, taskId: snapshot.taskId,
+      status: snapshot.command.reply?.status || snapshot.command.status, operationStatus: snapshot.status,
+      pending: snapshot.pending, unresolvedActions: snapshot.unresolvedActions, pauseReason: snapshot.pauseReason };
+  }
   async function command(id, body = {}) {
     if (closed) throw opsError('OPERATIONS_CLOSED', 'Operations service is closing', 503);
+    body = normalizeOperationsCommand(body);
+    if (!body || typeof body !== 'object') throw opsError('INVALID_COMMAND', 'Command must be a JSON object');
     if (!/^[A-Za-z0-9._:-]{1,160}$/u.test(body.commandId || '')) throw opsError('INVALID_COMMAND_ID', 'A stable commandId is required');
     if (![...READ_KINDS, 'batch', 'control'].includes(body.kind) || Buffer.byteLength(JSON.stringify(body)) > 128 * 1024) throw opsError('INVALID_COMMAND', 'Unknown or oversized command');
-    if (body.kind === 'batch' && (!Array.isArray(body.payload?.actions) || !body.payload.actions.length || body.payload.actions.length > 32)) throw opsError('INVALID_BATCH', 'Batch must contain 1-32 actions');
+    if (body.kind === 'batch' && (!Array.isArray(body.payload?.actions) || !body.payload.actions.length || body.payload.actions.length > MAX_BATCH_ACTIONS)) throw opsError('INVALID_BATCH', `Batch must contain 1-${MAX_BATCH_ACTIONS} actions`);
     const result = await store.update((data) => {
       const operation = find(data, id);
       if (body.kind === 'batch') for (const action of body.payload.actions) {
@@ -137,11 +156,12 @@ export async function createOperationsService({ stateDir, taskService, profileSt
         return previous;
       }
       const dialogAcknowledgement = body.kind === 'control' && body.payload?.action === 'acknowledge-dialog';
-      if (operation.status !== 'running' && !(['reconcile-required', 'paused'].includes(operation.status) && (READ_KINDS.has(body.kind) || dialogAcknowledgement))) throw opsError('OPERATION_NOT_RUNNING', `Operation is ${operation.status}`, 409);
+      const inspectionBatch = operation.status === 'reconcile-required' && body.kind === 'batch' && !body.payload.actions.some(actionHasEffect);
+      if (operation.status !== 'running' && !inspectionBatch && !(['reconcile-required', 'paused'].includes(operation.status) && (READ_KINDS.has(body.kind) || dialogAcknowledgement))) throw opsError('OPERATION_NOT_RUNNING', `Operation is ${operation.status}`, 409);
       assertAuthorized(operation, { ...body, kind: body.kind === 'batch' ? undefined : body.kind }, now());
       if (operation.manualLock && !READ_KINDS.has(body.kind) && body.kind !== 'control') throw opsError('MANUAL_TAKEOVER', 'Human owns this page; explicitly resume before automation', 409);
       if (operation.pending) throw opsError('COMMAND_IN_PROGRESS', 'One command is already reserved; retrieve its result before issuing another', 409);
-      if (body.kind === 'batch' && data.actions.some((item) => item.operationId === id && ['initiated', 'unknown'].includes(item.status))) throw opsError('RECONCILIATION_REQUIRED', 'Reconcile uncertain external effects before another mutation', 409);
+      if (body.kind === 'batch' && body.payload.actions.some(actionHasEffect) && data.actions.some((item) => item.operationId === id && item.effect !== false && ['initiated', 'unknown'].includes(item.status))) throw opsError('RECONCILIATION_REQUIRED', 'Read back uncertain external effects before another effect; observation and non-effect actions remain available', 409);
       if (!READ_KINDS.has(body.kind) || operation.status === 'running') {
         try { checkBudget(operation, { admission: true }); }
         catch (error) { return pausedRejection(operation, error); }
@@ -157,7 +177,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     if (!oldTask || ['stopped', 'error', 'finished'].includes(oldTask.state)) {
       const task = await taskService.createOperation({ profileId: operation.browserSelection.profileId, label: operation.goal || 'Recovered operations',
         input: { ...operation.runtimeOptions, browserSelection: operation.browserSelection, showCursor: operation.cursorEnabled ?? operation.mode === 'operations', operationId: id, businessKind: operation.businessKind, authorization: operation.authorization, identity: operation.identity, mode: operation.mode,
-          reconcileRequired: current.actions.some((item) => item.operationId === id && ['initiated', 'unknown'].includes(item.status)),
+          reconcileRequired: current.actions.some((item) => item.operationId === id && item.effect !== false && ['initiated', 'unknown'].includes(item.status)),
           completedActionIds: operation.completedActionIds }, mode: operation.mode, modeReason: 'recovered-reconciliation' });
       await store.update((data) => { const operation = find(data, id); operation.taskId = task.id; operation.cursorApplyState = 'initial'; operation.cursorRequested = operation.cursorEnabled ?? operation.mode === 'operations'; operation.cursorApplyError = null; });
     }
@@ -200,11 +220,12 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       if (type === 'authorize') {
         const readOnlyControl = payload.kind === 'control' && payload.effect === false && !payload.actionId && record?.envelope.kind === 'control' && record.envelope.payload?.action === 'acknowledge-dialog';
         const background = payload.backgroundRead === true && payload.effect === false && READ_KINDS.has(payload.kind) && ['observe', 'wait'].includes(record?.envelope.kind) && record.status === 'confirmed' && !payload.actionId && payload.proposed === undefined && payload.primitive === undefined;
+        const preparation = payload.effect === false && record?.envelope.kind === 'batch' && record.envelope.payload.actions.some((item) => item.actionId === payload.actionId && !actionHasEffect(item));
         if (!record || record.status !== 'pending' && !background) throw opsError('COMMAND_NOT_RESERVED', 'Command has no active durable reservation', 409);
-        if (operation.status !== 'running' && (background || !(READ_KINDS.has(payload.kind) || readOnlyControl) || !['paused', 'reconcile-required'].includes(operation.status))) throw opsError('OPERATION_NOT_RUNNING', 'Operation is paused or requires reconciliation', 409);
+        if (operation.status !== 'running' && (background || !(READ_KINDS.has(payload.kind) || readOnlyControl || preparation && operation.status === 'reconcile-required') || !['paused', 'reconcile-required'].includes(operation.status))) throw opsError('OPERATION_NOT_RUNNING', 'Operation is paused or requires reconciliation', 409);
         const authorization = assertAuthorized(operation, payload, now());
         if (operation.manualLock && !(READ_KINDS.has(payload.kind) || readOnlyControl)) throw opsError('MANUAL_TAKEOVER', 'Manual takeover prevents automated effects', 409);
-        if (!(READ_KINDS.has(payload.kind) || readOnlyControl) && payload.primitive !== 'navigate' && (!payload.accountId || !payload.resourceId || !payload.origin)) throw opsError('IDENTITY_EVIDENCE_REQUIRED', 'Mutation needs observed account, resource and origin', 403);
+        if (!(READ_KINDS.has(payload.kind) || readOnlyControl || preparation) && payload.primitive !== 'navigate' && (!payload.accountId || !payload.resourceId || !payload.origin)) throw opsError('IDENTITY_EVIDENCE_REQUIRED', 'An effect needs account/resource/origin context', 403);
         if (READ_KINDS.has(payload.kind) || readOnlyControl) return { authorization, mode: operation.mode, operationId: operation.id, takeover: operation.manualLock };
         if (payload.kind === 'social.reply') {
           const original = record.envelope.payload?.actions?.find((item) => item.actionId === payload.actionId);
@@ -255,7 +276,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
           if (!next?.includes(payload.status)) throw opsError('INVALID_ACTION_TRANSITION', 'Action transition or replay rejected', 409);
           if (payload.status === 'initiated') {
             assertAuthorized(operation, payload, now());
-            if (operation.status !== 'running' || operation.manualLock) throw opsError('MANUAL_TAKEOVER', 'Operation is not authorized for automated mutation', 409);
+            if (operation.status !== 'running' && !(operation.status === 'reconcile-required' && action.effect === false) || operation.manualLock) throw opsError('MANUAL_TAKEOVER', 'Operation is not authorized for automated effects', 409);
             if (action.socialInteractionKey && data.actions.some((item) => item !== action && item.socialInteractionKey === action.socialInteractionKey && ['initiated', 'confirmed', 'unknown'].includes(item.status))) throw opsError('SOCIAL_INTERACTION_DUPLICATE', 'The same reply target and content were already initiated', 409);
           }
           Object.assign(action, safeOperationsValue(payload), { operationId: operation.id, expected: action.expected, interaction: action.interaction, effect: action.effect, socialInteractionKey: action.socialInteractionKey,
@@ -310,6 +331,13 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       if (type === 'reconciliation') {
         if (!record || record.envelope.kind !== 'reconcile' || payload.result?.matched !== true || !Array.isArray(payload.actionIds) || !payload.actionIds.length || !Array.isArray(payload.result.verification) || !payload.result.verification.length) throw opsError('RECONCILIATION_EVIDENCE_REQUIRED', 'Reconciliation requires a reserved browser readback command');
         const identity = payload.result.identity;
+        const outcome = payload.result.outcome || 'applied';
+        if (!['applied', 'not-applied'].includes(outcome)) throw opsError('INVALID_RECONCILIATION_OUTCOME', 'Readback outcome must be applied or not-applied');
+        const declared = record.envelope.payload;
+        if (outcome !== (declared.outcome || 'applied') || (payload.result.reason || '') !== (typeof declared.reason === 'string' ? declared.reason.trim() : '')) throw opsError('RECONCILIATION_DECISION_MISMATCH', 'Readback outcome/reason must match the Agent reserved reconciliation decision');
+        if (!Array.isArray(declared.verify) || fingerprint(payload.result.verification) !== fingerprint(declared.verify)) throw opsError('RECONCILIATION_EXPECTATION_MISMATCH', 'Readback checks differ from the Agent reserved conditions');
+        const explained = typeof payload.result.reason === 'string' && payload.result.reason.trim().length > 0 && payload.result.reason.length <= 2000;
+        if (outcome === 'not-applied' && !explained) throw opsError('RECONCILIATION_REASON_REQUIRED', 'A confirmed not-applied result requires the Agent reason and actual task-specific readback');
         let origin; try { origin = new URL(payload.result.url).origin; } catch { throw opsError('RECONCILIATION_SCOPE_REQUIRED', 'Readback requires current URL and observed account/resource identity', 403); }
         if (!identity?.accountId || !identity.resourceId) throw opsError('RECONCILIATION_SCOPE_REQUIRED', 'Readback requires observed account/resource identity', 403);
         assertAuthorized(operation, { ...identity, origin, authorizationVersion: record.envelope.authorizationVersion }, now());
@@ -326,13 +354,22 @@ export async function createOperationsService({ stateDir, taskService, profileSt
               typeof original.value === 'string' && original.value === original.expected?.url) {
             try { declaredReadOnlyNavigation = ['http:', 'https:'].includes(new URL(original.value).protocol); } catch { /* malformed declarations receive no navigation exception */ }
           }
-          if (item.accountId && item.accountId !== identity.accountId || !declaredReadOnlyNavigation && item.resourceId && item.resourceId !== identity.resourceId) throw opsError('RECONCILIATION_RESOURCE_MISMATCH', 'Readback identifies a different account/resource than the original effect', 403);
+          const profileReadback = operation.authorization.scope === 'profile';
+          if (item.accountId && item.accountId !== identity.accountId || !declaredReadOnlyNavigation && item.resourceId && item.resourceId !== identity.resourceId && (!profileReadback || !explained)) throw opsError('RECONCILIATION_RESOURCE_MISMATCH', 'Readback identifies a different account/resource; a Profile-scoped alternate result page requires the Agent explanation', 403);
           if (declaredReadOnlyNavigation && (item.accountId !== identity.accountId || payload.result.url !== original.expected.url)) throw opsError('RECONCILIATION_DESTINATION_MISMATCH', 'Read-only navigation must read back the same account at its exact originally declared destination URL', 409);
-          if ((item.effect !== false || declaredReadOnlyNavigation) && (!expected || !payload.result.verification.some((condition) => fingerprint(condition) === fingerprint(expected)))) throw opsError('RECONCILIATION_EXPECTATION_MISMATCH', 'Readback must verify the original effect result, not an unrelated page condition', 409);
+          if (outcome === 'not-applied') {
+            if (!['initiated', 'unknown'].includes(item.status)) throw opsError('ACTION_NOT_UNCERTAIN', 'A confirmed action cannot be downgraded to not-applied', 409);
+            if (operation.authorization.scope !== 'profile') {
+              const before = item.beforeTarget && item.before !== null ? { target: item.beforeTarget, text: String(item.before) } : null;
+              if (!before || !payload.result.verification.some((condition) => fingerprint(condition) === fingerprint(before))) throw opsError('RECONCILIATION_EXPECTATION_MISMATCH', 'Strict not-applied readback must verify the original recorded before-value', 409);
+            }
+          } else if ((item.effect !== false || declaredReadOnlyNavigation) && (!expected || !payload.result.verification.some((condition) => fingerprint(condition) === fingerprint(expected)))) {
+            if (!profileReadback || !explained) throw opsError('RECONCILIATION_EXPECTATION_MISMATCH', 'Read back the original result; alternative evidence for a general browser action requires the Agent explanation', 409);
+          }
           if (declaredReadOnlyNavigation) item.destinationReadback = { accountId: identity.accountId, resourceId: identity.resourceId, url: payload.result.url, verifiedAt: timestamp(now) };
-          item.status = 'confirmed'; item.verification = safeOperationsValue(payload.result); item.updatedAt = timestamp(now);
+          item.status = outcome === 'not-applied' ? 'failed' : 'confirmed'; item.verification = safeOperationsValue(payload.result); item.updatedAt = timestamp(now);
         }
-        if (operation.status === 'reconcile-required' && !data.actions.some((item) => item.operationId === operation.id && ['initiated', 'unknown'].includes(item.status))) operation.status = 'running';
+        if (operation.status === 'reconcile-required' && !data.actions.some((item) => item.operationId === operation.id && item.effect !== false && ['initiated', 'unknown'].includes(item.status))) operation.status = 'running';
         return { reconciled: payload.actionIds };
       }
       if (type === 'command-result') {
@@ -360,11 +397,12 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       });
       else result = safeOperationsValue(result);
     } else result = await store.update(apply);
+    if (type === 'command-result' || type === 'event') notify();
     return rejectAfterPersistence(result);
   }
   async function events(id, { after = 0, waitMs = 0 } = {}) {
     if (!Number.isSafeInteger(after) || after < 0 || !Number.isInteger(waitMs) || waitMs < 0 || waitMs > 30000) throw opsError('INVALID_EVENT_CURSOR', 'Event cursor/wait is invalid');
-    const read = async () => { const data = await store.read(); if (id) find(data, id); const all = data.events.filter((item) => !id || item.operationId === id); const selected = all.filter((item) => item.sequence > after).slice(0, 200); return { events: selected, nextCursor: selected.at(-1)?.sequence || after, pending: all.filter((item) => item.state !== 'handled').length }; };
+    const read = async () => { const data = await store.read(); const operation = id ? find(data, id) : null; const all = data.events.filter((item) => !id || item.operationId === id); const selected = all.filter((item) => item.sequence > after).slice(0, 200); return { events: selected, nextCursor: selected.at(-1)?.sequence || after, pending: all.filter((item) => item.state !== 'handled').length, ...(operation ? { operationStatus: operation.status } : {}) }; };
     let result = await read();
     if (!result.events.length && waitMs) {
       await new Promise((resolve) => { let timer; const done = () => { clearTimeout(timer); listeners.delete(done); resolve(); }; timer = setTimeout(done, waitMs); listeners.add(done); });
@@ -426,7 +464,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     let taskId; let resumedMode;
     if (body.action === 'resume') {
       const snapshot = await store.read(); const operation = find(snapshot, id);
-      if (snapshot.actions.some((item) => item.operationId === id && ['initiated', 'unknown'].includes(item.status))) throw opsError('RECONCILIATION_REQUIRED', 'Resolve uncertain effects before resuming', 409);
+      if (snapshot.actions.some((item) => item.operationId === id && item.effect !== false && ['initiated', 'unknown'].includes(item.status))) throw opsError('RECONCILIATION_REQUIRED', 'Resolve uncertain effects before resuming', 409);
       const task = operation.taskId ? await taskService.get(operation.taskId).catch(() => null) : null;
       if (task && !['waiting', 'stopped', 'finished', 'error'].includes(task.state)) throw opsError('COMMAND_IN_PROGRESS', 'Wait for the interrupted command to settle before explicit resume', 409);
     }
@@ -434,7 +472,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       const operation = find(data, id); taskId = operation.taskId;
       if (body.action === 'resume') {
         assertAuthorized(operation, {}, now());
-        if (data.actions.some((item) => item.operationId === id && ['initiated', 'unknown'].includes(item.status))) throw opsError('RECONCILIATION_REQUIRED', 'Resolve uncertain effects before resuming', 409);
+        if (data.actions.some((item) => item.operationId === id && item.effect !== false && ['initiated', 'unknown'].includes(item.status))) throw opsError('RECONCILIATION_REQUIRED', 'Resolve uncertain effects before resuming', 409);
         const selected = selectMode({ modePolicy: operation.modePolicy, mode: body.mode || operation.mode });
         resumedMode = selected.mode;
         operation.cursorEnabled = operation.runtimeOptions?.showCursor ?? selected.mode === 'operations';
@@ -448,6 +486,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       }
       operation.updatedAt = timestamp(now);
     });
+    notify();
     if (['stop', 'revoke'].includes(body.action)) { if (taskId) await taskService.stop(taskId); }
     else {
       await taskService.operationControl?.(taskId, { action: body.action, ...(body.action === 'resume' ? { mode: resumedMode } : {}) });
@@ -514,7 +553,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
   }
   const timer = setInterval(() => { void tick().catch(() => {}); }, tickMs); timer.unref?.();
   taskService.setOperationDurableHandler?.(durable);
-  return { start, get, command, events, action, durable, tick, store,
+  return { start, get, command, waitCommand, events, action, durable, tick, store,
     list: async () => (await store.read()).operations,
     stopAll: async () => { const operations = (await store.read()).operations.filter((item) => !['stopped', 'revoked', 'failed'].includes(item.status)); const results = await Promise.allSettled(operations.map((item) => action(item.id, { action: 'stop' }))); return { scope: 'operations-only', stopped: results.filter((item) => item.status === 'fulfilled').length, failed: results.filter((item) => item.status === 'rejected').length }; },
     close: async () => { closed = true; clearInterval(timer); notify(); await tickFinished; },

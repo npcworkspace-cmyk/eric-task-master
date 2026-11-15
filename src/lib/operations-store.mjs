@@ -64,10 +64,10 @@ export class OperationsStore {
   }
   async recover() {
     return this.update((data) => {
-      for (const action of data.actions) if (action.status === 'initiated') action.status = 'unknown';
+      for (const action of data.actions) if (action.status === 'initiated') action.status = action.effect === false ? 'failed' : 'unknown';
       for (const command of data.commands) if (command.status === 'pending') command.status = 'unknown';
       for (const operation of data.operations) if (!['stopped', 'revoked', 'failed'].includes(operation.status)) {
-        if (operation.status !== 'paused') operation.status = 'reconcile-required';
+        if (operation.status !== 'paused') operation.status = data.actions.some((action) => action.operationId === operation.id && action.effect !== false && ['initiated', 'unknown'].includes(action.status)) ? 'reconcile-required' : 'running';
         operation.pending = null;
       }
     });

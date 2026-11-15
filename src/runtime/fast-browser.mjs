@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { redactSensitiveText, redactSensitiveValue } from '../lib/redaction.mjs';
+import { sameDocument } from '../lib/operations-actions.mjs';
 import { createFastCursor } from './fast-cursor.mjs';
 
 export function fastError(code, message, details) {
@@ -41,10 +43,11 @@ function pageSnapshot({ key, cursorKey, scope, maxItems, offset, fields, textOff
   }
   const pending = state.observer.takeRecords();
   if (relevant(pending)) state.revision += 1;
-  const roots = scope ? document.querySelectorAll(scope) : [document.body];
+  if (maxItems === 0 && !scope) return { url: location.href, title: document.title, epoch: state.epoch, revision: state.revision, items: [], total: 0, offset };
+  const roots = scope ? document.querySelectorAll(scope) : [document.body || document.documentElement];
   if (roots.length !== 1 || !roots[0]) return { unsupported: true, scopeMatches: roots.length };
   const root = roots[0];
-  const all = [root, ...root.querySelectorAll('a,button,input,select,textarea,[role],h1,h2,h3,p,li,[data-fast-context],[data-account-id],[data-resource-id],[data-error]')];
+  const all = [root, ...root.querySelectorAll('a,button,input,select,textarea,[role],[contenteditable]:not([contenteditable="false"]),iframe,canvas,h1,h2,h3,p,li,[data-fast-context],[data-account-id],[data-resource-id],[data-error]')];
   const visible = all.filter((el) => {
     if (!(el instanceof Element) || owned(el) || el.closest('script,style,[hidden],[aria-hidden="true"]')) return false;
     return el.getClientRects().length > 0;
@@ -73,6 +76,7 @@ function pageSnapshot({ key, cursorKey, scope, maxItems, offset, fields, textOff
     }
     if (!fields || fields.includes('state')) {
       result.role = el.getAttribute('role');
+      result.editable = el.matches('input,textarea,[contenteditable]:not([contenteditable="false"])');
       result.disabled = el.matches(':disabled,[aria-disabled="true"]');
       result.checked = Boolean(el.checked);
     }
@@ -128,13 +132,14 @@ export function observationDelta(previous, current) {
   };
 }
 
-export function createFastBrowser({ page: initialPage, context, signal, showCursor = false, onEvent = async () => {} }) {
+export function createFastBrowser({ page: initialPage, context, signal, outputDir, showCursor = false, onEvent = async () => {} }) {
   const key = `__etm_${randomUUID().replaceAll('-', '')}`;
   const ids = new WeakMap();
   const refs = new Map();
   const baselines = new Map();
   const attached = new Map();
   const unsafePages = new WeakMap();
+  const intentionallyClosed = new WeakSet();
   const cursor = createFastCursor({ enabled: showCursor });
   let page = initialPage;
   let epoch = 0;
@@ -145,7 +150,7 @@ export function createFastBrowser({ page: initialPage, context, signal, showCurs
     if (attached.has(value)) return;
     const navigation = (frame) => { if (frame === value.mainFrame?.()) { epoch += 1; refs.clear(); void cursor.navigation(value); } };
     const dialog = (dialogValue) => { unsafePages.set(value, { code: 'UNEXPECTED_DIALOG', token: randomUUID() }); epoch += 1; refs.clear(); emit('page.dialog', redactSensitiveText(dialogValue.message()).slice(0, 250)); void dialogValue.dismiss().catch(() => {}); };
-    const close = () => { epoch += 1; emit('browser.disconnected', 'Selected page closed'); };
+    const close = () => { epoch += 1; if (!intentionallyClosed.has(value)) emit('browser.disconnected', 'Selected page closed'); };
     value.on?.('framenavigated', navigation); value.on?.('dialog', dialog); value.on?.('close', close);
     attached.set(value, { navigation, dialog, close });
   };
@@ -161,17 +166,17 @@ export function createFastBrowser({ page: initialPage, context, signal, showCurs
       const value = await page.evaluate(pageSnapshot, { key, cursorKey: cursor.key, scope: null, maxItems: 0, offset: 0 });
       return { pageId: id(page), pageVersion: `${epoch}:${value.epoch}:${value.revision}`, url: value.url, title: value.title };
     } catch (error) {
-      throw fastError('OBSERVATION_UNAVAILABLE', 'Page structure is unavailable; request a scoped screenshot or inspect the current page', { cause: error.code });
+      throw fastError('OBSERVATION_UNAVAILABLE', 'Page structure is unavailable; wait for navigation or inspect the current page', { cause: error.code || 'PAGE_EVALUATION_FAILED', message: redactSensitiveText(error.message || '').slice(0, 1000) });
     }
   };
-  const locator = async (target) => {
+  const locator = async (target, { timeoutMs = 0 } = {}) => {
     active();
     if (!target || typeof target !== 'object') throw fastError('INVALID_TARGET', 'A structured target is required');
     let value;
     if (target.ref) {
       const ref = refs.get(target.ref);
       const current = await meta();
-      if (!ref || ref.pageVersion !== current.pageVersion || ref.pageId !== current.pageId) throw fastError('STALE_OBSERVATION', 'Target reference expired; observe the page again');
+      if (!ref || !sameDocument(ref.pageVersion, current.pageVersion) || ref.pageId !== current.pageId) throw fastError('STALE_OBSERVATION', 'Target document changed; observe the page again');
       value = page.locator(ref.selector);
       if (await value.count() === 1 && !await value.evaluate((element, data) => window[data.key]?.ids.get(element) === data.ref, { key, ref: target.ref })) {
         throw fastError('STALE_OBSERVATION', 'Target element changed');
@@ -180,8 +185,9 @@ export function createFastBrowser({ page: initialPage, context, signal, showCurs
     else if (target.role && typeof target.name === 'string') value = page.getByRole(target.role, { name: target.name, exact: true });
     else if (typeof target.text === 'string') value = page.getByText(target.text, { exact: true });
     else throw fastError('INVALID_TARGET', 'Use selector, exact role/name, exact text or a fresh reference');
-    const count = await value.count();
-    if (count !== 1) throw fastError(count ? 'AMBIGUOUS_TARGET' : 'TARGET_NOT_FOUND', `Target matched ${count} elements`);
+    let count = await value.count();
+    if (!count && timeoutMs > 0) { await value.waitFor({ state: 'attached', timeout: timeoutMs }).catch(() => {}); count = await value.count(); }
+    if (count !== 1) throw fastError(count ? 'AMBIGUOUS_TARGET' : 'TARGET_NOT_FOUND', `Target matched ${count} elements`, { target: redactSensitiveValue(target), matches: count });
     return value;
   };
   const condition = async (value) => {
@@ -196,7 +202,10 @@ export function createFastBrowser({ page: initialPage, context, signal, showCurs
     if (value.state === 'actionable') return await target.isVisible() && await target.isEnabled();
     if (value.state === 'hidden') return !await target.isVisible();
     if (value.attribute) return await target.getAttribute(value.attribute) === String(value.equals);
-    if (value.value !== undefined) return await target.inputValue() === String(value.value);
+    if (value.value !== undefined) {
+      const editable = await target.evaluate((element) => element.isContentEditable);
+      return (editable ? await target.innerText() : await target.inputValue()) === String(value.value);
+    }
     if (value.text !== undefined) return (await target.innerText()).trim() === String(value.text);
     if (value.includes !== undefined) return (await target.innerText()).includes(String(value.includes));
     return await target.isVisible();
@@ -236,7 +245,21 @@ export function createFastBrowser({ page: initialPage, context, signal, showCurs
       else if (options.baselineId) current = { ...current, baselineReset: true };
       baselines.set(baselineId, { value: original, scopeKey, documentEpoch: snapshot.epoch });
       while (baselines.size > 16) baselines.delete(baselines.keys().next().value);
+      if (showCursor && !cursor.position) await cursor.point(page, null, { anchor: true });
       return { ...current, baselineId, ...(unsafePages.get(page) ? { warning: unsafePages.get(page).code } : {}) };
+    },
+    async observePages(pageIds, options = {}) {
+      active();
+      return Promise.all(pageIds.map(async (pageId) => {
+        const value = context.pages().find((item) => id(item) === pageId && !item.isClosed());
+        if (!value) throw fastError('TARGET_NOT_FOUND', 'Selected observation tab no longer exists', { pageId });
+        const snapshot = await value.evaluate(pageSnapshot, { key, cursorKey: cursor.key, scope: options.scope || null, maxItems: boundedInteger(options.maxItems, 30, 200, 'maxItems'), offset: 0, maxTextChars: 1000 });
+        if (snapshot.unsupported) throw fastError('CONTEXT_INSUFFICIENT', 'Tab observation scope is not unique', { pageId, matches: snapshot.scopeMatches });
+        const result = compactObservation({ ...snapshot, epoch: undefined, revision: undefined, pageId, pageVersion: `${epoch}:${snapshot.epoch}:${snapshot.revision}` }, { maxChars: options.maxChars || 4000, maxItems: options.maxItems || 30 });
+        // A reference belongs to the selected page's latest observation. Peer
+        // tab reads use their selectors plus pageId; they never move selection.
+        return { ...result, referenceMode: 'selectors-with-pageId', items: result.items.map(({ ref, ...item }) => item) };
+      }));
     },
     async read(target) {
       const value = await locator(target);
@@ -256,50 +279,102 @@ export function createFastBrowser({ page: initialPage, context, signal, showCurs
       else await page.reload({ timeout: 10000, waitUntil: 'domcontentloaded' });
       epoch += 1; refs.clear(); baselines.clear();
     },
-    async identity(config) {
+    async identity(config, { timeoutMs = 0 } = {}) {
       if (!config?.account?.selector || !config.resource?.selector) throw fastError('IDENTITY_UNVERIFIED', 'Configure actual page account and resource identity selectors before protected operations');
-      const read = async (spec) => {
-        const value = await locator({ selector: spec.selector });
+      const read = async (spec, field) => {
+        let value;
+        try { value = await locator({ selector: spec.selector }, { timeoutMs }); }
+        catch (error) { error.details = { ...error.details, phase: 'identity', field }; throw error; }
         return String(spec.attribute ? await value.getAttribute(spec.attribute) : (await value.innerText()).trim());
       };
-      return { accountId: await read(config.account), resourceId: config.resource ? await read(config.resource) : null };
+      return { accountId: await read(config.account, 'account'), resourceId: config.resource ? await read(config.resource, 'resource') : null };
     },
-    async validateAction(action) {
-      if (action.type === 'navigate' || action.type === 'scroll' && !action.target) return;
-      const value = await locator(action.target);
-      if (!await value.isVisible() || !await value.isEnabled()) throw fastError('TARGET_NOT_ACTIONABLE', 'Target is not visible and enabled');
+    async validateAction(action, timeoutMs = 5000) {
+      if (['navigate', 'back', 'forward', 'reload', 'new-tab', 'close-tab'].includes(action.type) || ['scroll', 'key', 'type'].includes(action.type) && !action.target || action.target?.x !== undefined) return;
+      const value = await locator(action.target, { timeoutMs });
+      if (action.type !== 'upload' && !await value.isVisible() || !await value.isEnabled()) throw fastError('TARGET_NOT_ACTIONABLE', 'Target is not visible and enabled');
+      if (action.type === 'drag') await locator(action.to, { timeoutMs });
+      if (action.type === 'upload' && !(Array.isArray(action.value) ? action.value : [action.value]).every((file) => typeof file === 'string' && path.isAbsolute(file))) throw fastError('INVALID_TARGET', 'Upload requires explicitly authorized absolute file paths');
     },
     async act(action, timeoutMs = 5000) {
       active();
+      let result;
       if (action.type === 'navigate') {
         await cursor.navigation(page);
         const url = new URL(action.value);
         if (!['http:', 'https:'].includes(url.protocol)) throw fastError('INVALID_TARGET', 'Navigation requires HTTP(S)');
         await page.goto(url.href, { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
+      } else if (['back', 'forward', 'reload'].includes(action.type)) {
+        await cursor.navigation(page);
+        await page[action.type === 'back' ? 'goBack' : action.type === 'forward' ? 'goForward' : 'reload']({ timeout: timeoutMs, waitUntil: 'domcontentloaded' });
+      } else if (action.type === 'new-tab') {
+        if (action.value && !['http:', 'https:'].includes(new URL(action.value).protocol)) throw fastError('INVALID_TARGET', 'New-tab navigation requires HTTP(S)');
+        page = await context.newPage(); attach(page); await cursor.select(page);
+        if (action.value) await page.goto(action.value, { timeout: timeoutMs, waitUntil: 'domcontentloaded' });
+        result = { pageId: id(page), url: page.url() };
+      } else if (action.type === 'close-tab') {
+        intentionallyClosed.add(page); await page.close();
+        page = context.pages().find((value) => !value.isClosed()) || await context.newPage(); attach(page); await cursor.select(page);
+        result = { pageId: id(page), url: page.url() };
+      } else if ((action.type === 'key' || action.type === 'type') && !action.target) {
+        if (action.type === 'key') await page.keyboard.press(String(action.value));
+        else await page.keyboard.type(String(action.value));
       } else if (action.type === 'scroll' && !action.target) {
         const delta = action.value || {};
         if (![delta.x || 0, delta.y || 0].every((n) => Number.isFinite(n) && Math.abs(n) <= 10000)) throw fastError('INVALID_TARGET', 'Scroll is bounded to 10000 pixels');
         await cursor.point(page, null, { anchor: true });
         await page.mouse.wheel(delta.x || 0, delta.y || 0);
+      } else if (action.target?.x !== undefined) {
+        const { x, y } = action.target;
+        const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+        if (![x, y].every(Number.isFinite) || x < 0 || y < 0 || x >= viewport.width || y >= viewport.height) throw fastError('INVALID_TARGET', 'Coordinates must be inside the current viewport');
+        await cursor.point(page, { boundingBox: async () => ({ x, y, width: 1, height: 1 }) }, { click: action.type === 'click' });
+        if (action.type === 'click') await page.mouse.click(x, y, { button: action.button || 'left', clickCount: action.clickCount || 1 });
+        else if (action.type === 'hover') await page.mouse.move(x, y);
+        else throw fastError('INVALID_TARGET', 'Coordinate targets support click and hover; other actions require a DOM target');
       } else {
         let value = await locator(action.target);
-        if (!await value.isVisible() || !await value.isEnabled()) throw fastError('TARGET_NOT_ACTIONABLE', 'Target is not visible and enabled');
-        await value.scrollIntoViewIfNeeded({ timeout: timeoutMs });
+        if (action.type !== 'upload' && !await value.isVisible() || !await value.isEnabled()) throw fastError('TARGET_NOT_ACTIONABLE', 'Target is not visible and enabled');
+        if (action.type !== 'upload') await value.scrollIntoViewIfNeeded({ timeout: timeoutMs });
         value = await locator(action.target);
         await cursor.point(page, value, { click: action.type === 'click' });
-        if (action.type === 'click') await value.click({ timeout: timeoutMs });
+        if (action.type === 'click') await value.click({ timeout: timeoutMs, button: action.button || 'left', clickCount: action.clickCount || 1, modifiers: action.modifiers });
+        else if (action.type === 'hover') await value.hover({ timeout: timeoutMs });
         else if (action.type === 'fill') await value.fill(String(action.value), { timeout: timeoutMs });
+        else if (action.type === 'type') await value.pressSequentially(String(action.value), { timeout: timeoutMs });
         else if (action.type === 'select') await value.selectOption(action.value, { timeout: timeoutMs });
         else if (action.type === 'key') await value.press(String(action.value), { timeout: timeoutMs });
+        else if (action.type === 'drag') await value.dragTo(await locator(action.to, { timeoutMs }), { timeout: timeoutMs });
+        else if (action.type === 'upload') { await value.setInputFiles(action.value, { timeout: timeoutMs }); result = { uploadedFiles: Array.isArray(action.value) ? action.value.length : 1 }; }
+        else if (action.type === 'download') {
+          if (!outputDir) throw fastError('OUTPUT_DIRECTORY_REQUIRED', 'Download requires the task output directory');
+          const waiting = page.waitForEvent('download', { timeout: timeoutMs });
+          waiting.catch(() => {});
+          await value.click({ timeout: timeoutMs });
+          const download = await waiting;
+          const fileName = `download-${randomUUID()}-${path.basename(download.suggestedFilename()).replace(/[^A-Za-z0-9._-]/gu, '_').slice(-120) || 'file'}`;
+          await download.saveAs(path.join(outputDir, fileName));
+          if (await download.failure()) throw fastError('DOWNLOAD_FAILED', 'Browser download did not complete');
+          result = { evidenceRef: fileName, suggestedFilename: download.suggestedFilename() };
+        }
         else if (action.type === 'scroll') await value.scrollIntoViewIfNeeded({ timeout: timeoutMs });
         else throw fastError('INVALID_ACTION', 'Unsupported action type');
       }
       epoch += 1;
       refs.clear();
+      return result;
     },
     tabs() { return context.pages().filter((value) => !value.isClosed()).map((value) => ({ pageId: id(value), url: redactSensitiveText(value.url()), selected: value === page })); },
+    async inspectTabs() { return Promise.all(context.pages().filter((value) => !value.isClosed()).map(async (value) => ({ pageId: id(value), title: redactSensitiveText(await value.title().catch(() => '')), url: redactSensitiveText(value.url()), selected: value === page }))); },
     metrics() { return { pages: context.pages().filter((value) => !value.isClosed()).length, attachedPages: attached.size, targetReferences: refs.size, observationBaselines: baselines.size, cursor: { enabled: cursor.enabled, paused: cursor.paused, position: cursor.position }, selectedPageListeners: Object.fromEntries(['framenavigated', 'dialog', 'close'].map((event) => [event, page.listenerCount?.(event) ?? null])) }; },
-    async selectTab(pageId) {
+    async selectTab(selection) {
+      let pageId = typeof selection === 'string' ? selection : selection?.pageId;
+      if (!pageId && selection && ['url', 'title', 'urlIncludes', 'titleIncludes'].some((key) => typeof selection[key] === 'string' && selection[key])) {
+        const rows = await Promise.all(context.pages().filter((value) => !value.isClosed()).map(async (value) => ({ pageId: id(value), url: value.url(), title: await value.title().catch(() => '') })));
+        const matches = rows.filter((row) => (!selection.url || row.url === selection.url) && (!selection.title || row.title === selection.title) && (!selection.urlIncludes || row.url.includes(selection.urlIncludes)) && (!selection.titleIncludes || row.title.includes(selection.titleIncludes)));
+        if (matches.length !== 1) throw fastError(matches.length ? 'AMBIGUOUS_TARGET' : 'TARGET_NOT_FOUND', 'Tab selection must identify exactly one page', { matches: matches.length });
+        pageId = matches[0].pageId;
+      }
       const next = context.pages().find((value) => id(value) === pageId && !value.isClosed());
       if (!next) throw fastError('TARGET_NOT_FOUND', 'Selected tab does not exist');
       await cursor.select(next); page = next; attach(page); epoch += 1; refs.clear(); baselines.clear();

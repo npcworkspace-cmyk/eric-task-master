@@ -89,7 +89,7 @@ test('second-step precondition failure preserves the first initiated action as u
   let checks = 0;
   const h = harness({ browser: { condition: async () => ++checks < 2 } });
   await h.session.execute(h.command('observe', {}));
-  const result = await h.session.execute(h.batch({ actions: [{ actionId: 'a1', type: 'click', target: {} }, { actionId: 'a2', type: 'click', target: {} }] }));
+  const result = await h.session.execute(h.batch({ actions: [{ actionId: 'a1', type: 'click', target: {} }, { actionId: 'a2', type: 'click', target: {}, preconditions: [{ pass: true }] }] }));
   assert.equal(result.status, 'unknown');
   assert.deepEqual(h.effects, ['a1']);
   assert.equal(h.records.filter((r) => r.type === 'action').at(-1).payload.status, 'unknown');
@@ -137,7 +137,7 @@ test('run loop resumes commands on the same runtime without re-launching', async
   assert.ok(h.records.some((r) => r.type === 'command-result'));
 });
 
-for (const mismatch of ['origin', 'account', 'resource', 'missing-resource']) {
+for (const mismatch of ['origin']) {
   test(`protected reads and non-refresh reconciliation refuse ${mismatch} without returning page contents`, async () => {
     let contentReads = 0;
     const h = harness({ browser: { observe: async () => { contentReads += 1; return { text: 'must-not-leak' }; }, identity: async () => ({ accountId: mismatch === 'account' ? 'foreign' : 'acct-1', resourceId: mismatch === 'missing-resource' ? null : mismatch === 'resource' ? 'foreign' : 'res-1' }) } });
@@ -154,6 +154,19 @@ for (const mismatch of ['origin', 'account', 'resource', 'missing-resource']) {
   });
 }
 
+for (const mismatch of ['account', 'resource', 'missing-resource']) {
+  test(`strict ${mismatch} guards effects and reconciliation but leaves a diagnostic page readable`, async () => {
+    const h = harness({ browser: { identity: async () => ({ accountId: mismatch === 'account' ? 'foreign' : 'acct-1', resourceId: mismatch === 'missing-resource' ? null : mismatch === 'resource' ? 'foreign' : 'res-1' }) } });
+    const observation = await h.session.execute(h.command('observe', {}));
+    assert.equal(observation.status, 'confirmed'); assert.equal(observation.identityStatus.verified, false);
+    assert.equal((await h.session.execute(h.command('wait', { health: true }))).status, 'confirmed');
+    assert.equal((await h.session.execute(h.command('reconcile', { actionIds: ['a1'], verify: [{ pass: true }] }))).status, 'stopped');
+    assert.equal((await h.session.execute(h.batch())).status, 'stopped');
+    assert.equal(h.effects.length, 0); assert.equal(h.records.some((item) => item.type === 'reconciliation'), false);
+    await h.session.dispose();
+  });
+}
+
 test('resource assertion cannot substitute for missing actual page resource evidence', async () => {
   const h = harness();
   assert.equal((await h.session.execute(h.command('observe', {}))).status, 'confirmed');
@@ -166,12 +179,14 @@ test('resource assertion cannot substitute for missing actual page resource evid
   await h.session.dispose();
 });
 
-test('explicit login-expired condition emits a distinct durable event and prevents protected reads or writes', async () => {
+test('explicit login-expired condition preserves diagnostic reading and still prevents protected effects', async () => {
   let contentReads = 0;
   const h = harness({ browser: { condition: async () => true, observe: async () => { contentReads += 1; return {}; } } });
   h.runtime.input.safetyConditions = { loginExpired: { target: { selector: '#login-expired' }, state: 'visible' } };
-  assert.equal((await h.session.execute(h.command('observe', {}))).reason, 'LOGIN_EXPIRED');
-  assert.equal(contentReads, 0);
+  const observation = await h.session.execute(h.command('observe', {}));
+  assert.equal(observation.status, 'confirmed'); assert.equal(observation.identityStatus.warning, 'LOGIN_EXPIRED');
+  assert.ok(contentReads > 0);
+  assert.equal((await h.session.execute(h.batch())).reason, 'LOGIN_EXPIRED');
   assert.equal(h.effects.length, 0);
   assert.ok(h.records.some((item) => item.type === 'event' && item.payload.type === 'login.expired'));
   await h.session.dispose();

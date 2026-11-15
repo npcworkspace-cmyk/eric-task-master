@@ -4,10 +4,11 @@ import path from 'node:path';
 import { createFastBrowser, fastError, boundedInteger, delay } from './fast-browser.mjs';
 import { redactSensitiveValue } from '../lib/redaction.mjs';
 import { createSingleSendTransport, validateTransport } from './single-send-transport.mjs';
+import { ACTION_TYPES, MAX_BATCH_ACTIONS, actionHasEffect, normalizeOperationsCommand, sameDocument } from '../lib/operations-actions.mjs';
+import { scopeIncludes } from '../lib/operations-contracts.mjs';
 
 const leases = new WeakMap();
 const KINDS = new Set(['observe', 'batch', 'wait', 'screenshot', 'tabs', 'select-tab', 'reconcile', 'control']);
-const MUTATIONS = new Set(['click', 'fill', 'select', 'scroll', 'key', 'navigate']);
 
 function list(value, name, maximum = 24) {
   if (!Array.isArray(value) || value.length > maximum) throw fastError('INVALID_COMMAND', `${name} must be an array of at most ${maximum} items`);
@@ -15,19 +16,20 @@ function list(value, name, maximum = 24) {
 }
 
 export function validateFastCommand(command) {
-  if (!command || command.schemaVersion !== 1 || typeof command.commandId !== 'string' || !/^[a-zA-Z0-9_.:-]{1,128}$/u.test(command.commandId) || !KINDS.has(command.kind)) {
+  command = normalizeOperationsCommand(command);
+  if (!command || command.schemaVersion !== 1 || typeof command.commandId !== 'string' || !/^[a-zA-Z0-9_.:-]{1,160}$/u.test(command.commandId) || !KINDS.has(command.kind)) {
     throw fastError('INVALID_COMMAND', 'Expected a versioned, uniquely identified bounded command');
   }
   if (Buffer.byteLength(JSON.stringify(command)) > 128 * 1024) throw fastError('COMMAND_TOO_LARGE', 'Command exceeds 128 KiB');
   if (command.kind === 'batch') {
     const payload = command.payload || {};
     list(payload.preconditions, 'preconditions'); list(payload.stopConditions || [], 'stopConditions');
-    const actions = list(payload.actions, 'actions', 16);
+    const actions = list(payload.actions, 'actions', MAX_BATCH_ACTIONS);
     list(payload.verify, 'verify');
-    if (!payload.preconditions.length || !actions.length || !payload.verify.length) throw fastError('INVALID_COMMAND', 'Batch needs preconditions, actions and positive verification');
+    if (!actions.length) throw fastError('INVALID_COMMAND', 'Batch needs at least one supported action');
     const seen = new Set();
     for (const action of actions) {
-      if (!action || typeof action.actionId !== 'string' || !/^[a-zA-Z0-9_.:-]{1,128}$/u.test(action.actionId) || seen.has(action.actionId) || ![...MUTATIONS, 'read', 'locate', 'wait'].includes(action.type)) throw fastError('INVALID_ACTION', 'Actions require unique identifiers and supported primitive types');
+      if (!action || typeof action.actionId !== 'string' || !/^[a-zA-Z0-9_.:-]{1,160}$/u.test(action.actionId) || seen.has(action.actionId) || !ACTION_TYPES.includes(action.type)) throw fastError('INVALID_ACTION', 'Actions require unique identifiers and supported primitive types');
       seen.add(action.actionId);
     }
     boundedInteger(payload.timeoutMs, 20000, 60000, 'timeoutMs');
@@ -49,6 +51,8 @@ export function createFastSession(runtime) {
   let authority = input.authorization || {};
   let writeUnknown = Boolean(input.reconcileRequired);
   let lastReadCommand = null;
+  let lastObservation = null;
+  let startupNavigationAvailable = !humanOwned;
   const attempted = new Set(input.completedActionIds || []);
   const watches = new Map();
   const eventKeys = new Map();
@@ -65,7 +69,7 @@ export function createFastSession(runtime) {
     pendingEvents.add(promise);
     try { await promise; } finally { pendingEvents.delete(promise); }
   };
-  const browser = runtime.browserAdapter || createFastBrowser({ page, context, signal, showCursor: cursorEnabled, onEvent: publish });
+  const browser = runtime.browserAdapter || createFastBrowser({ page, context, signal, outputDir, showCursor: cursorEnabled, onEvent: publish });
   let transport = null;
   const transportReady = input.singleSendTransport === true ? Promise.resolve().then(async () => {
     if (!runtime.singleSendPolicyReady || input.browserSelection?.kind !== 'profile') throw fastError('TRANSPORT_CONTEXT_UNSUPPORTED', 'Single-send transport requires the explicitly selected owned context with service workers blocked');
@@ -97,7 +101,8 @@ export function createFastSession(runtime) {
     check();
     const state = await browser.meta();
     if (command.pageId && command.pageId !== state.pageId) throw fastError('STALE_OBSERVATION', 'Selected page identity changed');
-    if (version && command.pageVersion !== state.pageVersion) throw fastError('STALE_OBSERVATION', 'Observe the current page before acting');
+    const observedVersion = command.pageVersion || lastObservation?.pageVersion;
+    if (version && (!sameDocument(observedVersion, state.pageVersion) || !command.pageId && lastObservation?.pageId !== state.pageId)) throw fastError('STALE_OBSERVATION', 'Selected document changed; observe the current page before acting');
     if (browser.unsafe) throw fastError(browser.unsafe, 'Unexpected page state; inspect and reconcile before continuing');
     return state;
   };
@@ -105,13 +110,13 @@ export function createFastSession(runtime) {
     check();
     const approval = await durable('authorize', { operationId, commandId: command.commandId, authorizationVersion: command.authorizationVersion, kind: command.kind === 'batch' ? 'observe' : command.kind, effect: false, ...details });
     authority = approval.authorization || approval;
-    if (authority.revokedAt || !Number.isFinite(Date.parse(authority.expiresAt)) || Date.parse(authority.expiresAt) <= Date.now()) throw fastError('AUTHORIZATION_EXPIRED', 'Authorization is revoked or expired');
+    if (authority.revokedAt || (authority.scope !== 'profile' || authority.expiresAt != null) && (!Number.isFinite(Date.parse(authority.expiresAt)) || Date.parse(authority.expiresAt) <= Date.now())) throw fastError('AUTHORIZATION_EXPIRED', 'Authorization is revoked or expired');
     if (command.authorizationVersion !== authority.version) throw fastError('AUTHORIZATION_CHANGED', 'Authorization version changed');
-    if (details.origin && !authority.origins?.includes(details.origin)) throw fastError('ORIGIN_OUT_OF_SCOPE', 'Page origin is outside authorization');
+    if (details.origin && !scopeIncludes(authority.origins, details.origin)) throw fastError('ORIGIN_OUT_OF_SCOPE', 'Page origin is outside authorization');
     check();
     return authority;
   };
-  const protectedScope = async (command, { bootstrap = false, backgroundRead = false } = {}) => {
+  const protectedScope = async (command, { bootstrap = false, backgroundRead = false, readOnly = false } = {}) => {
     const state = await browser.meta();
     const background = backgroundRead ? { backgroundRead: true } : {};
     if (state.url === 'about:blank' && bootstrap) {
@@ -123,29 +128,45 @@ export function createFastSession(runtime) {
     catch { throw fastError('ORIGIN_OUT_OF_SCOPE', 'Page has no authorized HTTP(S) origin'); }
     // Check origin with current Manager authority before reading business identity or content.
     await refreshAuthority(command, { origin, ...background });
-    const identity = await browser.identity(input.identity);
-    if (!identity?.accountId || !identity.resourceId) throw fastError('IDENTITY_UNVERIFIED', 'Actual page account and resource evidence are both required');
-    if (identity.accountId !== authority.accountId) throw fastError('ACCOUNT_CHANGED', 'Page account is outside authorization');
-    if (!authority.resourceIds?.includes(identity.resourceId)) throw fastError('RESOURCE_OUT_OF_SCOPE', 'Page resource is outside authorization');
-    if (command.payload?.resourceId && command.payload.resourceId !== identity.resourceId) throw fastError('RESOURCE_OUT_OF_SCOPE', 'Requested resource does not match actual page evidence');
+    let identity, identityStatus;
+    if (authority.scope === 'profile') {
+      identity = { accountId: authority.accountId, resourceId: state.url };
+      identityStatus = { scope: 'profile', websiteAccountVerified: false };
+      if (!scopeIncludes(authority.resourceIds, identity.resourceId)) throw fastError('RESOURCE_OUT_OF_SCOPE', 'Page URL is outside the configured resource scope');
+    } else {
+      try {
+        identity = await browser.identity(input.identity, { timeoutMs: readOnly ? 0 : 5000 });
+        if (!identity?.accountId || !identity.resourceId) throw fastError('IDENTITY_UNVERIFIED', 'Actual account/resource identity is not ready');
+        if (identity.accountId !== authority.accountId) throw fastError('ACCOUNT_CHANGED', 'Page account is outside authorization');
+        if (!scopeIncludes(authority.resourceIds, identity.resourceId)) throw fastError('RESOURCE_OUT_OF_SCOPE', 'Page resource is outside authorization');
+        if (command.payload?.resourceId && command.payload.resourceId !== identity.resourceId) throw fastError('RESOURCE_OUT_OF_SCOPE', 'Requested resource does not match actual page evidence');
+        identityStatus = { scope: 'identity', verified: true };
+      } catch (error) {
+        if (!readOnly) throw error;
+        // Inspection is how an Agent discovers account menus and diagnoses an
+        // outdated selector. A missing identity must not hide that very page.
+        return { state, identity: null, identityStatus: { scope: 'identity', verified: false, reason: error.code || 'IDENTITY_UNVERIFIED', details: error.details || null }, bootstrap: false };
+      }
+    }
     await refreshAuthority(command, { origin, ...identity, ...background });
     for (const [name, eventType, code] of [['loginExpired', 'login.expired', 'LOGIN_EXPIRED'], ['permissionChanged', 'permission.changed', 'PERMISSION_CHANGED']]) {
       if (input.safetyConditions?.[name] && await browser.condition(input.safetyConditions[name])) {
         await publish({ type: eventType, dedupeKey: `safety:${eventType}:${operationId}`, summary: 'Configured page safety condition requires main Agent review', priority: 'high' });
-        throw fastError(code, 'Configured page safety condition prevents protected operations');
+        if (!readOnly) throw fastError(code, 'Configured page safety condition prevents effects; inspect the current page');
+        identityStatus.warning = code;
       }
     }
-    return { state, identity, bootstrap: false };
+    return { state, identity, identityStatus, bootstrap: false };
   };
   const authorize = async (command, action, identity, url) => {
     check();
     const approval = await durable('authorize', {
       operationId, commandId: command.commandId, actionId: action.actionId,
       authorizationVersion: command.authorizationVersion,
-      kind: action.kind || action.type, primitive: action.type, effect: action.effect !== false,
+      kind: action.kind || action.type, primitive: action.type, effect: actionHasEffect(action),
       accountId: identity?.accountId || authority.accountId,
       resourceId: identity?.resourceId || null,
-      origin: new URL(action.type === 'navigate' ? action.value : url).origin,
+      origin: new URL(['navigate', 'new-tab'].includes(action.type) && action.value ? action.value : url).origin,
       proposed: action.proposed ?? action.value, before: action.before,
       businessKey: action.businessKey, currency: action.currency, budgetType: action.budgetType,
       field: action.field, dataAsOf: action.dataAsOf, dataRange: action.dataRange, attribution: action.attribution,
@@ -156,10 +177,10 @@ export function createFastSession(runtime) {
     if (authority.revokedAt || (authority.expiresAt && Date.parse(authority.expiresAt) <= Date.now())) throw fastError('AUTHORIZATION_EXPIRED', 'Authorization is revoked or expired');
     if (command.authorizationVersion !== authority.version) throw fastError('AUTHORIZATION_CHANGED', 'Authorization version changed');
     if (identity && authority.accountId !== identity.accountId) throw fastError('ACCOUNT_CHANGED', 'Page account does not match authorization');
-    if (identity?.resourceId && !authority.resourceIds?.includes(identity.resourceId)) throw fastError('RESOURCE_OUT_OF_SCOPE', 'Page resource is outside authorization');
-    const origin = new URL(action.type === 'navigate' ? action.value : url).origin;
-    if (!authority.origins?.includes(origin)) throw fastError('ORIGIN_OUT_OF_SCOPE', 'Target origin is outside authorization');
-    if (!authority.allowedActions?.includes(action.kind || action.type)) throw fastError('ACTION_NOT_ALLOWED', 'Action is outside authorization');
+    if (identity?.resourceId && !scopeIncludes(authority.resourceIds, identity.resourceId)) throw fastError('RESOURCE_OUT_OF_SCOPE', 'Page resource is outside authorization');
+    const origin = new URL(['navigate', 'new-tab'].includes(action.type) && action.value ? action.value : url).origin;
+    if (!scopeIncludes(authority.origins, origin)) throw fastError('ORIGIN_OUT_OF_SCOPE', 'Target origin is outside authorization');
+    if (!scopeIncludes(authority.allowedActions, action.kind || action.type)) throw fastError('ACTION_NOT_ALLOWED', 'Action is outside authorization');
     check();
     return authority;
   };
@@ -176,9 +197,13 @@ export function createFastSession(runtime) {
     }
     do {
       check();
-      if (activeCommand) await protectedScope(activeCommand.command);
-      if (browser.unsafe) throw fastError(browser.unsafe, 'Unexpected page state during wait');
-      if (await browser.condition(payload.condition || payload)) return { matched: true, elapsedMs: Date.now() - started };
+      try {
+        if (activeCommand) await protectedScope(activeCommand.command, { readOnly: true });
+        if (browser.unsafe) throw fastError(browser.unsafe, 'Unexpected page state during wait');
+        if (await browser.condition(payload.condition || payload)) return { matched: true, elapsedMs: Date.now() - started };
+      } catch (error) {
+        if (error.code !== 'OBSERVATION_UNAVAILABLE' && !/execution context was destroyed|cannot find context/iu.test(error.message || '')) throw error;
+      }
       if (Date.now() - started >= timeoutMs) break;
       await delay(Math.min(pollMs, timeoutMs - (Date.now() - started)), commandSignal);
     } while (Date.now() - started <= timeoutMs);
@@ -238,6 +263,8 @@ export function createFastSession(runtime) {
       for (const watcher of watches.values()) watcher.controller.abort();
     } else if (action === 'resume') { humanOwned = false; transport?.pause(false); mode = nextMode || mode; if (!cursorExplicit) { cursorEnabled = mode === 'operations'; void browser.setCursorEnabled?.(cursorEnabled); } void browser.pauseCursor?.(false); }
     freshObservation = false;
+    lastObservation = null;
+    startupNavigationAvailable = false;
     browser.invalidate();
     return { mode, automationPaused: humanOwned, cursorEnabled, requiresObservation: true };
   };
@@ -286,22 +313,26 @@ export function createFastSession(runtime) {
   async function batch(command) {
     const payload = command.payload;
     if (humanOwned) throw fastError('MANUAL_TAKEOVER', 'Human owns this page');
-    if (writeUnknown) throw fastError('RECONCILE_REQUIRED', 'A previous write is unresolved; reconcile before any additional mutation');
-    if (!freshObservation) throw fastError('OBSERVATION_REQUIRED', 'Read current page after startup or takeover before acting');
-    await assertPage(command, { version: true });
-    const initialScope = await protectedScope(command, { bootstrap: true });
-    if (initialScope.bootstrap && (payload.actions.length !== 1 || payload.actions[0].type !== 'navigate')) throw fastError('BOOTSTRAP_NAVIGATION_REQUIRED', 'An empty initial page only permits one explicitly authorized navigation');
+    if (writeUnknown && payload.actions.some(actionHasEffect)) throw fastError('RECONCILE_REQUIRED', 'A previous effect is unresolved; inspect/read back before another effect');
+    const openingNavigation = startupNavigationAvailable && authority.scope === 'profile' && payload.actions.length === 1 && ['navigate', 'new-tab'].includes(payload.actions[0].type) && !actionHasEffect(payload.actions[0]) && !humanOwned;
+    if (!freshObservation && !openingNavigation) throw fastError('OBSERVATION_REQUIRED', 'Read the current page before target-based actions; a general session can open its first URL directly');
+    startupNavigationAvailable = false;
+    await assertPage(command, { version: freshObservation });
+    const initialScope = await protectedScope(command, { bootstrap: true, readOnly: !payload.actions.some(actionHasEffect) });
+    if (initialScope.bootstrap && authority.scope !== 'profile' && (payload.actions.length !== 1 || payload.actions[0].type !== 'navigate')) throw fastError('BOOTSTRAP_NAVIGATION_REQUIRED', 'A strict-identity session starts with one authorized navigation before account-bound effects');
     const started = Date.now();
     const timeoutMs = boundedInteger(payload.timeoutMs, 20000, 60000, 'timeoutMs');
     const results = [];
     const pending = [];
     activeCommand.pending = pending;
+    if (!await conditions(payload.preconditions, true)) throw fastError('PRECONDITION_FAILED', 'Batch precondition no longer holds');
     for (const action of payload.actions) {
       check();
       if (Date.now() - started >= timeoutMs) throw fastError('CONDITION_TIMEOUT', 'Action group exceeded its bounded duration');
-      const state = await assertPage(command);
-      const scope = await protectedScope(command, { bootstrap: initialScope.bootstrap && state.url === 'about:blank' });
-      if (!await conditions(payload.preconditions, true)) throw fastError('PRECONDITION_FAILED', 'Batch precondition no longer holds');
+      if (action.pageId && action.pageId !== (await browser.meta()).pageId) await browser.selectTab(action.pageId);
+      const state = await assertPage({ ...command, pageId: action.pageId });
+      const scope = await protectedScope(command, { bootstrap: state.url === 'about:blank', readOnly: !actionHasEffect(action) });
+      if (action.preconditions && !await conditions(action.preconditions, true)) throw fastError('PRECONDITION_FAILED', 'Action precondition no longer holds');
       for (const condition of payload.stopConditions || []) if (await browser.condition(condition)) throw fastError('STOP_CONDITION', 'Configured stop condition matched');
       if (action.type === 'read' || action.type === 'locate') {
         results.push({ actionId: action.actionId, text: await browser.read(action.target) });
@@ -309,11 +340,11 @@ export function createFastSession(runtime) {
       }
       if (action.type === 'wait') { results.push({ actionId: action.actionId, ...await waitFor(action.value) }); continue; }
       if (attempted.has(action.actionId)) throw fastError('ACTION_ALREADY_ATTEMPTED', 'Action identifier has already been initiated; reconcile rather than retry');
-      await browser.validateAction?.(action);
+      await browser.validateAction?.(action, Math.min(5000, Math.max(1, timeoutMs - (Date.now() - started))));
       const identity = scope.identity;
       if (action.guard && !await browser.condition(action.guard)) throw fastError('RESOURCE_CHANGED', 'Current resource no longer matches the approved before-value');
       if (action.beforeTarget && String(await browser.read(action.beforeTarget)).trim() !== String(action.before)) throw fastError('RESOURCE_CHANGED', 'Before-value readback differs from the approved change');
-      for (const [field, spec] of Object.entries(scope.bootstrap ? {} : input.businessContext || {})) {
+      for (const [field, spec] of Object.entries(scope.bootstrap || !actionHasEffect(action) ? {} : input.businessContext || {})) {
         const actual = String(await browser.read({ selector: spec.selector })).trim();
         if (spec.expected !== undefined && actual !== String(spec.expected)) throw fastError('BUSINESS_CONTEXT_CHANGED', `Page ${field} changed`);
         if (action[field] !== undefined && actual !== String(action[field])) throw fastError('BUSINESS_CONTEXT_CHANGED', `Action ${field} differs from page evidence`);
@@ -329,7 +360,7 @@ export function createFastSession(runtime) {
         }
       }
       const beforeAction = await browser.meta();
-      if (beforeAction.pageVersion !== state.pageVersion) throw fastError('STALE_OBSERVATION', 'Page changed during safety checks; observe again');
+      if (!sameDocument(beforeAction.pageVersion, state.pageVersion) || beforeAction.pageId !== state.pageId) throw fastError('STALE_OBSERVATION', 'Document changed during safety checks; observe again');
       if (action.transport && !transport) throw fastError('TRANSPORT_NOT_ENABLED', 'This operation did not explicitly enable single-send transport');
       const guarded = transport && action.effect !== false;
       if (guarded) {
@@ -346,7 +377,7 @@ export function createFastSession(runtime) {
         expected: action.expected || null, expectedIdentity: identity, beforeTarget: action.beforeTarget || null, interaction: action.interaction ? { ...action.interaction, observedReplyToId: action.observedReplyToId } : null,
         kind: action.kind || action.type, before: action.before ?? null,
         proposed: action.proposed ?? (action.type === 'fill' ? '[input omitted]' : action.value) ?? null,
-        reason: action.reason || '', effect: action.effect !== false, status: 'prepared', startedAt: new Date().toISOString()
+        reason: action.reason || '', effect: actionHasEffect(action), status: 'prepared', startedAt: new Date().toISOString()
       };
       await durable('action', record);
       check();
@@ -354,29 +385,33 @@ export function createFastSession(runtime) {
       await authorize(command, action, identity, state.url);
       await durable('action', { ...record, status: 'initiated' });
       attempted.add(action.actionId);
-      pending.push(record);
+      if (record.effect) pending.push(record);
       try {
         check();
         if (guarded) await transport.arm({ page: browser.page, pageId: beforeAction.pageId, url: state.url, command, commandId: command.commandId, actionId: action.actionId, guard: action.transport });
-        await browser.act(action, Math.min(10000, Math.max(1, timeoutMs - (Date.now() - started))));
+        const actionResult = await browser.act(action, Math.min(10000, Math.max(1, timeoutMs - (Date.now() - started))));
         if (guarded) record.transportResult = await transport.finish(action.actionId, Math.min(10000, Math.max(1, timeoutMs - (Date.now() - started))));
         check();
         if (browser.unsafe) throw fastError(browser.unsafe, 'Unexpected dialog interrupted the action group');
         const after = await browser.meta();
         const expectedUrl = action.expected?.url;
-        if (after.url !== state.url && after.url !== expectedUrl) throw fastError('UNEXPECTED_NAVIGATION', 'Navigation was not declared by the main Agent');
-        const afterScope = await protectedScope(command);
-        if (scope.bootstrap) { record.accountId = afterScope.identity.accountId; record.resourceId = afterScope.identity.resourceId; record.expectedIdentity = afterScope.identity; }
+        if (after.url !== state.url && after.url !== expectedUrl && !['navigate', 'back', 'forward', 'reload', 'new-tab', 'close-tab', 'click', 'key'].includes(action.type)) throw fastError('UNEXPECTED_NAVIGATION', 'Navigation was not declared by the main Agent');
+        const afterScope = await protectedScope(command, { bootstrap: true, readOnly: !record.effect });
+        if (scope.bootstrap && afterScope.identity) { record.accountId = afterScope.identity.accountId; record.resourceId = afterScope.identity.resourceId; record.expectedIdentity = afterScope.identity; }
         if (action.expected) await waitFor({ condition: action.expected, timeoutMs: Math.min(5000, Math.max(1, timeoutMs - (Date.now() - started))) });
-        if (action.type !== 'navigate') {
+        if (record.effect && authority.scope !== 'profile' && action.type !== 'navigate') {
           const afterIdentity = await browser.identity(input.identity);
           if (afterIdentity.accountId !== identity.accountId || afterIdentity.resourceId !== identity.resourceId) throw fastError('ACCOUNT_CHANGED', 'Page identity changed after an action');
         }
-        results.push({ actionId: action.actionId, status: 'initiated' });
+        if (!record.effect) await durable('action', { ...record, status: 'confirmed', confirmedAt: new Date().toISOString(), verification: { condition: action.expected || null, matched: action.expected ? true : null, method: 'browser-action-completed' } });
+        results.push({ actionId: action.actionId, status: record.effect ? 'initiated' : 'confirmed', ...(actionResult ? { result: actionResult } : {}) });
       } catch (error) {
         transport?.disarm(action.actionId);
-        writeUnknown = true;
-        throw fastError('WRITE_RESULT_UNKNOWN', 'Action may have taken effect; inspect and reconcile before retrying', { actionId: action.actionId, cause: error.code || 'ACTION_FAILED' });
+        const cause = error.code || (['navigate', 'back', 'forward', 'reload', 'new-tab'].includes(action.type) ? 'NAVIGATION_FAILED' : 'ACTION_FAILED');
+        const details = { actionId: action.actionId, actionType: action.type, phase: error.details?.phase || 'action-or-verification', cause, message: error.message, ...error.details };
+        if (record.effect) { writeUnknown = true; throw fastError('WRITE_RESULT_UNKNOWN', 'Effect result is uncertain; inspect/read back before another effect', details); }
+        await durable('action', { ...record, status: 'failed', verification: { code: cause, details } }).catch(() => {});
+        throw fastError(cause, error.message, details);
       }
     }
     if (!await conditions(payload.verify, true)) {
@@ -384,13 +419,13 @@ export function createFastSession(runtime) {
       throw fastError(pending.length ? 'WRITE_RESULT_UNKNOWN' : 'RESULT_UNVERIFIED', 'Final result was not positively verified');
     }
     for (const record of [...pending]) {
-      try { await durable('action', { ...record, status: 'confirmed', confirmedAt: new Date().toISOString(), verification: { conditions: payload.verify, matched: true } }); }
+      try { await durable('action', { ...record, status: 'confirmed', confirmedAt: new Date().toISOString(), verification: { conditions: payload.verify, matched: payload.verify.length ? true : null, businessResultVerified: payload.verify.length > 0, method: payload.verify.length ? 'readback' : 'browser-action-completed' } }); }
       catch { writeUnknown = true; throw fastError('WRITE_RESULT_UNKNOWN', 'Completion acknowledgement was lost; reconcile persisted state'); }
       pending.splice(pending.indexOf(record), 1);
     }
     if (payload.businessRecord) await durable('business-record', { ...payload.businessRecord, operationId });
     pending.length = 0;
-    return { actions: results.map((value) => value.status === 'initiated' ? { ...value, status: 'confirmed' } : value), verification: { matched: true }, elapsedMs: Date.now() - started };
+    return { actions: results.map((value) => value.status === 'initiated' ? { ...value, status: 'confirmed' } : value), verification: { matched: payload.verify.length ? true : null, businessResultVerified: payload.verify.length > 0 }, elapsedMs: Date.now() - started };
   }
 
   async function execute(raw) {
@@ -409,28 +444,49 @@ export function createFastSession(runtime) {
       let result;
       const payload = command.payload || {};
       if (command.kind === 'observe') {
-        const scope = await protectedScope(command, { bootstrap: true });
+        const scope = await protectedScope(command, { bootstrap: true, readOnly: true });
         if (scope.bootstrap) result = { ...scope.state, bootstrap: true, items: [], total: 0, omitted: { before: 0, after: 0, textCharacters: 0 } };
+        else if (payload.pageIds) {
+          list(payload.pageIds, 'pageIds', 4);
+          if (authority.scope !== 'profile') throw fastError('MULTI_TAB_SCOPE_REQUIRED', 'Concurrent tab inspection uses a Profile-scoped session; strict identity reads select one scoped page');
+          for (const pageId of payload.pageIds) {
+            const tab = browser.tabs().find((item) => item.pageId === pageId);
+            if (!tab || !scopeIncludes(authority.origins, new URL(tab.url).origin) || !scopeIncludes(authority.resourceIds, tab.url)) throw fastError('ORIGIN_OUT_OF_SCOPE', 'A requested tab is outside this operation scope', { pageId });
+          }
+          result = await browser.observePages(payload.pageIds, payload);
+        }
         else if (payload.scopes) {
           list(payload.scopes, 'scopes', 4);
           result = await Promise.all(payload.scopes.map((scope) => browser.observe({ ...payload, scopes: undefined, scope })));
         } else result = await browser.observe(payload);
-        await protectedScope(command, { bootstrap: true });
+        await protectedScope(command, { bootstrap: true, readOnly: true });
         freshObservation = true;
+        startupNavigationAvailable = false;
+        lastObservation = await browser.meta();
         lastReadCommand = command;
         if (payload.requestDecision) await publish({ type: 'decision.required', dedupeKey: `review:${command.commandId}`, summary: String(payload.requestDecision.summary || 'Main Agent review required').slice(0, 500), priority: 'normal', payload: { commandId: command.commandId, businessKind: input.businessKind, context: payload.requestDecision.context || null } });
-      } else if (command.kind === 'batch') result = await batch(command);
+      } else if (command.kind === 'batch') {
+        result = await batch(command);
+        const scope = await protectedScope(command, { bootstrap: true, readOnly: true });
+        result.observation = scope.bootstrap ? { ...scope.state, items: [], total: 0, bootstrap: true } : await browser.observe({ maxChars: 6000, ...(payload.observation || {}) });
+        freshObservation = true; lastObservation = await browser.meta();
+      }
       else if (command.kind === 'wait') {
-        await protectedScope(command);
+        await protectedScope(command, { readOnly: true });
         if (payload.cancelWatch) { const watcher = watches.get(payload.cancelWatch); watcher?.controller.abort(); await watcher?.done; watches.delete(payload.cancelWatch); result = { cancelled: Boolean(watcher) }; }
         else if (payload.health) result = { watches: [...watches].map(([watchId, { checks, healthy, lastCheckAt }]) => ({ watchId, checks, healthy, lastCheckAt })), browser: browser.metrics?.() || null };
         else if (payload.watch) result = await startWatch(payload);
         else result = await waitFor(payload);
       } else if (command.kind === 'tabs') {
-        await protectedScope(command, { bootstrap: true });
-        result = browser.tabs().map(({ pageId, selected }) => ({ pageId, selected, requiresIdentityCheck: !selected }));
+        await protectedScope(command, { bootstrap: true, readOnly: true });
+        result = browser.inspectTabs ? await browser.inspectTabs() : browser.tabs();
       }
-      else if (command.kind === 'select-tab') { await refreshAuthority(command); await browser.selectTab(payload.pageId); result = (await protectedScope(command, { bootstrap: true })).state; freshObservation = false; }
+      else if (command.kind === 'select-tab') {
+        await refreshAuthority(command); await browser.selectTab(payload.pageId || payload);
+        const scope = await protectedScope(command, { bootstrap: true, readOnly: true });
+        result = scope.bootstrap ? scope.state : await browser.observe({ maxChars: 6000 });
+        freshObservation = true; lastObservation = await browser.meta();
+      }
       else if (command.kind === 'control') {
         if (payload.action === 'acknowledge-dialog') {
           if (!command.pageId || !command.pageVersion || typeof payload.reason !== 'string' || !payload.reason.trim() || payload.reason.length > 2000) throw fastError('INVALID_DIALOG_ACKNOWLEDGEMENT', 'Fresh page identity/version and an explicit decision reason are required');
@@ -451,8 +507,8 @@ export function createFastSession(runtime) {
         } else result = await handleControl(payload);
       }
       else if (command.kind === 'screenshot') {
-        await protectedScope(command);
-        if (!payload.target && !payload.clip) throw fastError('SCREENSHOT_SCOPE_REQUIRED', 'Choose a region or unique target; full-page captures are not the default');
+        await protectedScope(command, { bootstrap: true, readOnly: true });
+        const beforeCapture = await browser.meta();
         const fileName = `observation-${randomUUID()}.png`;
         const masks = [];
         if (browser.page.locator) masks.push(browser.page.locator('input[type="password"],input[type="email"],input[autocomplete="one-time-code"],[data-private]'));
@@ -460,13 +516,16 @@ export function createFastSession(runtime) {
         let bytes;
         const captureWithoutCursor = (capture) => browser.withoutCursor ? browser.withoutCursor(capture) : capture();
         if (payload.target) bytes = await captureWithoutCursor(async () => (await browser.locator(payload.target)).screenshot(options));
-        else {
+        else if (payload.clip) {
           const { x, y, width, height } = payload.clip || {};
           if (![x, y, width, height].every(Number.isFinite) || x < 0 || y < 0 || width <= 0 || height <= 0 || width * height > 16000000) throw fastError('INVALID_COMMAND', 'Invalid screenshot region');
           bytes = await captureWithoutCursor(() => browser.page.screenshot({ ...options, clip: { x, y, width, height } }));
-        }
+        } else bytes = await captureWithoutCursor(() => browser.page.screenshot(options));
         if (bytes.length > 5 * 1024 * 1024) throw fastError('EVIDENCE_TOO_LARGE', 'Screenshot exceeds 5 MiB');
         await writeFile(path.join(outputDir, fileName), bytes, { flag: 'wx', mode: 0o600 });
+        const afterCapture = await browser.meta();
+        if (beforeCapture.pageId !== afterCapture.pageId || !sameDocument(beforeCapture.pageVersion, afterCapture.pageVersion)) throw fastError('STALE_OBSERVATION', 'Document changed during screenshot; inspect the new scene');
+        freshObservation = true; lastObservation = afterCapture; startupNavigationAvailable = false;
         result = { evidenceRef: fileName, privacy: 'Password/email/one-time-code and data-private regions masked; other visible data remains in the selected region' };
       } else if (command.kind === 'reconcile') {
         if (payload.refresh || payload.url) {
@@ -474,28 +533,36 @@ export function createFastSession(runtime) {
           const target = new URL(payload.url || current.url);
           if (!['http:', 'https:'].includes(target.protocol)) throw fastError('ORIGIN_OUT_OF_SCOPE', 'Reconciliation navigation requires an authorized HTTP(S) origin');
           await refreshAuthority(command, { origin: target.origin });
-          await browser.refresh(target.href);
+          if (payload.refresh || target.href !== current.url) await browser.refresh(target.href);
         }
         const scope = await protectedScope(command);
         if (!Array.isArray(payload.verify) || !payload.verify.length || !await conditions(payload.verify, true)) throw fastError('RECONCILE_UNRESOLVED', 'Current resource does not confirm the proposed result');
         const afterScope = await protectedScope(command);
         if (JSON.stringify(afterScope.identity) !== JSON.stringify(scope.identity)) throw fastError('ACCOUNT_CHANGED', 'Reconciliation identity changed during readback');
-        result = { matched: true, verification: payload.verify, identity: afterScope.identity, url: afterScope.state.url, observation: await browser.observe({ scope: payload.scope }) };
+        result = { matched: true, outcome: payload.outcome || 'applied', reason: typeof payload.reason === 'string' ? payload.reason.trim() : '', verification: payload.verify, identity: afterScope.identity, url: afterScope.state.url, observation: await browser.observe({ scope: payload.scope }) };
         await durable('reconciliation', { operationId, commandId: command.commandId, actionIds: payload.actionIds || [], result });
-        writeUnknown = false; freshObservation = true;
+        writeUnknown = false; freshObservation = true; lastObservation = await browser.meta();
       }
-      const meta = command.kind === 'control' ? {} : (await protectedScope(command, { bootstrap: true })).state;
-      reply = { commandId: command.commandId, status: 'confirmed', ...meta, result, evidenceRef: result?.evidenceRef || null, needsDecision: false, reason: null };
+      const finalScope = command.kind === 'control' ? {} : await protectedScope(command, { bootstrap: true, readOnly: true });
+      reply = { commandId: command.commandId, status: 'confirmed', ...finalScope.state, ...(finalScope.identityStatus ? { identityStatus: finalScope.identityStatus } : {}), result, evidenceRef: result?.evidenceRef || null, needsDecision: false, reason: null };
     } catch (error) {
       if (activeCommand.pending?.length) {
         writeUnknown = true;
-        for (const record of activeCommand.pending) await durable('action', { ...record, status: 'unknown', verification: { code: error.code || 'GROUP_INTERRUPTED' } }).catch(() => {});
-        error = fastError('WRITE_RESULT_UNKNOWN', 'An initiated action group was interrupted; reconcile before repeating any effect', { cause: error.code || 'GROUP_INTERRUPTED' });
+        for (const record of activeCommand.pending) await durable('action', { ...record, status: 'unknown', verification: { code: error.details?.cause || error.code || 'GROUP_INTERRUPTED', details: error.details || null } }).catch(() => {});
+        error = fastError('WRITE_RESULT_UNKNOWN', 'An external-effect group was interrupted; inspect/read back before another effect', { cause: error.code || 'GROUP_INTERRUPTED', ...error.details, pendingActionIds: activeCommand.pending.map((record) => record.actionId) });
       }
       let meta = {}; try { const current = await browser.meta(); meta = { pageId: current.pageId, pageVersion: current.pageVersion }; } catch { /* do not expose URL/title from an unauthorized page */ }
       const unknown = error.code === 'WRITE_RESULT_UNKNOWN';
       reply = { commandId: command.commandId, status: unknown ? 'unknown' : 'stopped', ...meta, result: { code: error.code || 'EXECUTION_FAILED', message: error.message, ...(error.details ? { details: error.details } : {}) }, evidenceRef: null, needsDecision: true, reason: error.code || 'EXECUTION_FAILED' };
       freshObservation = false;
+      // Return a fresh diagnostic scene in the same round trip when its origin
+      // is still readable. No action is retried and an unknown effect stays locked.
+      try {
+        const scope = await protectedScope(command, { bootstrap: true, readOnly: true });
+        if (!scope.bootstrap) reply.observation = await browser.observe({ maxChars: 4000 });
+        if (scope.identityStatus) reply.identityStatus = scope.identityStatus;
+        lastObservation = await browser.meta(); freshObservation = !humanOwned;
+      } catch { /* revoked/out-of-scope contexts do not expose page contents */ }
       await publish({ type: unknown ? 'action.unknown' : 'decision.required', dedupeKey: `decision:${command.commandId}`, summary: reply.reason, priority: 'high', payload: { commandId: command.commandId, reason: reply.reason } }).catch(() => {});
     } finally {
       activeCommand = null;

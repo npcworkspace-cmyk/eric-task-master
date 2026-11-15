@@ -38,11 +38,12 @@ Profiles:
   taskmaster profiles default NAME_OR_ID
   taskmaster profiles rename NAME_OR_ID --name NEW_NAME
   taskmaster profiles mode NAME_OR_ID --mode auto|batch|operations
-  taskmaster ops start --input JSON_OR_@FILE
-  taskmaster ops schema --json
+  taskmaster ops start [--profile NAME_OR_ID] [--goal TEXT] [--input JSON_OR_@FILE]
+  taskmaster ops schema [--section start|actions|recovery|compatibility|all] --json
   taskmaster ops get OP_ID [--command COMMAND_ID]
-  taskmaster ops command OP_ID --input JSON_OR_@FILE
+  taskmaster ops command OP_ID --input JSON_OR_@FILE [--wait-ms 0..30000]
   taskmaster ops events OP_ID [--after N] [--wait-ms N]
+  taskmaster ops listen OP_ID [--after N] [--timeout MILLISECONDS]
   taskmaster ops ack|decide|reconcile|update OP_ID --input JSON_OR_@FILE
   taskmaster ops pause|resume|takeover|revoke|stop OP_ID [--mode MODE]
   taskmaster ops stop-all
@@ -738,9 +739,14 @@ async function currentWorkContext(options) {
 async function parseJsonInput(value, field = 'input') {
   if (value === undefined) return {};
   let source = String(value);
-  if (source.startsWith('@')) source = await readFile(path.resolve(source.slice(1)), 'utf8');
+  if (source === '-') {
+    if (process.stdin.isTTY) throw cliError('STDIN_INPUT_REQUIRED', 'Pipe UTF-8 JSON to --input - or use --input @FILE');
+    const chunks = []; let bytes = 0;
+    for await (const chunk of process.stdin) { bytes += chunk.length; if (bytes > 8 * 1024 * 1024) throw cliError('INPUT_TOO_LARGE', 'JSON stdin exceeds 8 MiB'); chunks.push(chunk); }
+    source = Buffer.concat(chunks).toString('utf8');
+  } else if (source.startsWith('@')) source = await readFile(path.resolve(source.slice(1)), 'utf8');
   try {
-    const parsed = JSON.parse(source);
+    const parsed = JSON.parse(source.replace(/^\uFEFF/u, ''));
     if (parsed === undefined) throw new Error();
     return parsed;
   } catch {
@@ -1205,16 +1211,29 @@ async function operationsCommand(action, args, options, json) {
   const identifier = args[0];
   if (!['start', 'list', 'stop-all'].includes(action) && !identifier) throw cliError('OPERATION_REQUIRED', 'ops command requires OP_ID');
   const base = '/v1/operations';
+  if (action === 'listen') {
+    let after = parseIntegerOption(options.after ?? 0, { name: '--after', minimum: 0 });
+    const timeoutMs = options.timeout === undefined ? null : parseIntegerOption(options.timeout, { name: '--timeout', minimum: 1, maximum: 43200000 });
+    const started = Date.now();
+    for (;;) {
+      const remaining = timeoutMs === null ? 30000 : Math.min(30000, Math.max(0, timeoutMs - (Date.now() - started)));
+      const result = await requestJson(context.config, `${base}/${encodeURIComponent(identifier)}/events?after=${after}&waitMs=${remaining}`, { token: context.token, timeoutMs: 45000 });
+      after = result.nextCursor;
+      if (result.events.length || ['stopped', 'revoked', 'failed'].includes(result.operationStatus)) { emit(result, json); return result; }
+      if (timeoutMs !== null && Date.now() - started >= timeoutMs) { const value = { ...result, timedOut: true }; emit(value, json); return value; }
+      // Local long polling only. Empty intervals produce no model-facing output.
+    }
+  }
   let pathname = identifier ? `${base}/${encodeURIComponent(identifier)}` : base;
   let method = 'GET'; let body;
-  if (action === 'start') { pathname = base; method = 'POST'; body = await parseJsonInput(options.input); }
+  if (action === 'start') { pathname = base; method = 'POST'; body = { ...(options.input ? await parseJsonInput(options.input) : {}), ...(options.profile ? { profile: options.profile } : {}), ...(options.goal ? { goal: options.goal } : {}) }; body.mode = options.mode || body.mode || 'operations'; }
   else if (action === 'list') pathname = base;
   else if (action === 'stop-all') { pathname = `${base}/stop-all`; method = 'POST'; body = {}; }
   else if (action === 'events') {
     const after = parseIntegerOption(options.after ?? 0, { name: 'after', minimum: 0 });
     const waitMs = parseIntegerOption(options['wait-ms'] ?? 0, { name: 'wait-ms', minimum: 0, maximum: 30000 });
     pathname += `/events?after=${after}&waitMs=${waitMs}`;
-  } else if (action === 'command') { pathname += '/commands'; method = 'POST'; body = await parseJsonInput(options.input); }
+  } else if (action === 'command') { pathname += `/commands?waitMs=${parseIntegerOption(options['wait-ms'] ?? 30000, { name: '--wait-ms', minimum: 0, maximum: 30000 })}`; method = 'POST'; body = await parseJsonInput(options.input); }
   else if (['ack', 'decide', 'reconcile', 'update', 'pause', 'resume', 'takeover', 'revoke', 'stop'].includes(action)) {
     pathname += '/actions'; method = 'POST'; body = { ...(options.input ? await parseJsonInput(options.input) : {}), action, ...(options.mode ? { mode: options.mode } : {}) };
   } else if (action === 'get' && options.command) pathname += `?commandId=${encodeURIComponent(options.command)}`;
@@ -1260,8 +1279,8 @@ async function main() {
   }
   if (command === 'ops') {
     const action = args.shift() || 'list';
-    if (action === 'schema' || action === 'help') { assertAllowedOptions(options); return emit(operationsSchema(), json); }
-    assertAllowedOptions(options, ['input', 'after', 'wait-ms', 'mode', 'command']);
+    if (action === 'schema' || action === 'help') { assertAllowedOptions(options, ['section']); return emit(operationsSchema({ section: options.section }), json); }
+    assertAllowedOptions(options, ['input', 'after', 'wait-ms', 'mode', 'command', 'profile', 'goal', 'timeout']);
     return operationsCommand(action, args, options, json);
   }
   if (command === 'profiles') {
