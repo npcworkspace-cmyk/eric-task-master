@@ -1,4 +1,10 @@
+<p align="center">
+  <img src="docs/assets/task-master-banner.png" alt="Eric Task Master" width="100%">
+</p>
+
 # Eric Task Master · 任务大师
+
+当前支持基线已回退至 **3.1.11**：编写小型 `.mjs` 任务，通过 CLI 执行并持续读取进度与结果。本版**不包含** 3.2.0 起引入的 `ops / operations` 运营模式。新部署统一从 [Latest](https://github.com/npcworkspace-cmyk/eric-task-master/releases/latest) 获取匹配的 3.1.11 运行时与 Skill；后续版本保留为发布历史。
 
 **让 Agent 离开对话框以后，任务仍然继续。**
 
