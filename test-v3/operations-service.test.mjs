@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createOperationsService } from '../src/runtime/operations-service.mjs';
+import { OperationsStore } from '../src/lib/operations-store.mjs';
 import { operationsSchema } from '../src/lib/operations-schema.mjs';
 import { validateFastCommand } from '../src/runtime/fast-session.mjs';
 import { publicTask } from '../src/contracts.mjs';
@@ -288,15 +289,19 @@ test('twenty successful quiet authorizations rewrite nothing, while budget rejec
   await service.durable(operation.taskId, 'command-result', { commandId: 'quiet-observer', status: 'confirmed' });
   const ledgerPath = service.store.store.filePath;
   const before = await stat(ledgerPath, { bigint: true }); const sourceBefore = await readFile(ledgerPath, 'utf8');
+  const journalPath = service.store.store.journalPath;
+  const journalBefore = await stat(journalPath, { bigint: true }); const journalSourceBefore = await readFile(journalPath, 'utf8');
   const originalUpdate = service.store.store.update.bind(service.store.store); let writes = 0;
   service.store.store.update = async (...args) => { writes += 1; return originalUpdate(...args); };
   const request = { commandId: 'quiet-observer', kind: 'observe', effect: false, backgroundRead: true, accountId: 'account', resourceId: 'resource', origin: 'http://localhost:5555' };
   for (let count = 0; count < 20; count += 1) assert.equal((await service.durable(operation.taskId, 'authorize', request)).authorization.version, 1);
   const after = await stat(ledgerPath, { bigint: true });
   assert.equal(writes, 0); assert.equal(before.mtimeNs, after.mtimeNs); assert.equal(await readFile(ledgerPath, 'utf8'), sourceBefore);
+  assert.equal(journalBefore.mtimeNs, (await stat(journalPath, { bigint: true })).mtimeNs); assert.equal(await readFile(journalPath, 'utf8'), journalSourceBefore);
   advance(10001);
   await assert.rejects(service.durable(operation.taskId, 'authorize', request), { code: 'OPERATION_BUDGET_EXCEEDED' });
-  assert.equal(writes, 1); assert.equal(JSON.parse(await readFile(ledgerPath, 'utf8')).operations[0].status, 'paused'); assert.equal(controls.at(-1).control.action, 'pause');
+  const reopened = await new OperationsStore({ stateDir: path.dirname(ledgerPath) }).init();
+  assert.equal(writes, 1); assert.equal((await reopened.read()).operations[0].status, 'paused'); assert.equal(controls.at(-1).control.action, 'pause');
   t.diagnostic(JSON.stringify({ quietAuthorizations: 20, quietLedgerWrites: 0, budgetPauseLedgerWrites: writes, pausePersisted: true }));
 });
 
@@ -306,9 +311,9 @@ test('budget snapshot recheck cannot overwrite a concurrent terminal stop or rev
     const operation = await service.start({ ...input, budgets: { maxDurationMs: 1000 } });
     await service.command(operation.id, { commandId: 'terminal-race', kind: 'observe' });
     advance(1001);
-    const originalRead = service.store.read.bind(service.store); let inject = true;
-    service.store.read = async () => {
-      const snapshot = await originalRead();
+    const originalRead = service.store.readAuthorizationContext.bind(service.store); let inject = true;
+    service.store.readAuthorizationContext = async (...args) => {
+      const snapshot = await originalRead(...args);
       if (inject) {
         inject = false;
         await service.store.update((data) => {

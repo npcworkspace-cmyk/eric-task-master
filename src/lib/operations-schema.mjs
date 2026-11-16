@@ -6,7 +6,20 @@ export function operationsSchema({ now = Date.now(), section } = {}) {
     schemaVersion: 1,
     executionModes: ['batch', 'operations'], selectionPolicy: 'auto',
     browserModel: 'Every task uses one Task Master-owned Profile, selected by --profile/profile or the saved default. One operation reuses all its tabs. Host-specific routing outside Task Master is not a product rule.',
-    defaults: { authorization: 'profile-scoped until stopped/revoked; optional explicit expiry/limits', commandWaitMs: 30000, generatedCommandAndActionIds: true, automaticObservationAfterBatch: true, closePolicy: 'Keep the operation/browser alive until explicitly stopped; errors return a scene rather than closing it.' },
+    defaults: { authorization: 'profile-scoped until stopped/revoked; optional explicit expiry/limits', commandWaitMs: 30000, generatedCommandAndActionIds: true, automaticObservationAfterBatch: true, replyDetail: 'compact', closePolicy: 'Keep the operation/browser alive until explicitly stopped; errors return a scene rather than closing it.' },
+    output: {
+      default: 'Compact decision view, normally bounded to 4000 JSON characters. It omits repeated ancestors, private selector paths and complete text-range boilerplate, not execution capabilities.',
+      targets: 'Use fresh item.ref or exact role/name. Selectors remain available in explicit full captures and full stored receipts. Peer-page observations keep selectors-with-pageId.',
+      state: 'Names, safe current values, disabled/checked/expanded/selected and other meaningful states remain available. Missing false/default-only fields are not missing controls.',
+      fullReceipt: 'taskmaster ops get OP_ID --command COMMAND_ID --detail full --json returns the exact stored receipt without execution. --detail full controls presentation only, not the command fingerprint.',
+      fullCapture: { kind: 'observe', payload: { detail: 'full', ref: 'COPY_FRESH_REF', maxChars: 12000 } },
+      continuation: 'Replay returned continuation/textContinuation/nameContinuation/valueContinuation options exactly, including ref or scope, offsets, textMode and page/version bindings. own/full text bases must not be mixed. Partial names are not exact role/name locators; use their refs. Omitted content is not evidence of absence.',
+      history: 'Default get/stop/start return small operation receipts and counts, not entire historical scenes. Use their fullEvidence pointer or explicit --detail full for audit.',
+      safety: 'Unknown effect identities, pause/takeover/revocation and warnings remain visible. OUTPUT_CONTEXT_INSUFFICIENT after execution retains the real receipt ID/status and requires fullReceipt retrieval before further decisions; it is not permission to replay.',
+      batching: 'Reuse the scene returned by the preceding command. Group deterministic authorized steps with explicit preconditions; keep real decision boundaries for newly revealed content. Do not add an unused observe between every action.',
+      routineDefaults: 'Healthy current-command replies can omit known route IDs, successful ID-only action rows, timings and empty control defaults. Missing verification is NOT business verified; missing default identityStatus is NOT website-account-verified. Full stored reads retain the original evidence.',
+      delta: 'Explicitly reuse baselineId only when retaining that same-scope scene. Apply delta items/removed refs; baselineReset or page/document change replaces the baseline. Partial captures never prove removal. No CLI silently changes the command envelope to request delta.'
+    },
     precedence: 'Explicit task mode overrides the Profile default for this task only; auto uses Skill recommendation, declared intent, then finite batch compatibility default.',
     safety: [
       'Use the selected/default owned Profile within the user task. Selecting a Profile is not proof of a particular website login; the Agent verifies the visible account/resource when relevant.',
@@ -31,7 +44,7 @@ export function operationsSchema({ now = Date.now(), section } = {}) {
     actionTypes: ACTION_TYPES,
     actionCatalog: Object.fromEntries(ACTION_TYPES.map((type) => [type, { defaultEffect: actionHasEffect({ type }), target: ['navigate', 'back', 'forward', 'reload', 'new-tab', 'close-tab'].includes(type) ? 'none' : ['key', 'type', 'scroll'].includes(type) ? 'optional; omitted uses focused page/viewport' : 'required', ...(type === 'drag' ? { destination: 'to: target object' } : {}), ...(type === 'upload' ? { value: 'absolute path or path array for user-authorized files' } : {}), ...(type === 'download' ? { result: 'Completed file saved in task artifacts; evidenceRef returned' } : {}) }])),
     targets: { selector: { selector: '#unique-control' }, role: { role: 'button', name: 'Exact visible name' }, text: { text: 'Exact visible text' }, ref: { ref: 'COPY_SELECTED_PAGE_REF' }, coordinates: { x: 300, y: 200 }, tabSelection: { titleIncludes: 'Unique business page' } },
-    verification: { value: 'Works for input/select/textarea and contenteditable text', text: 'Exact trimmed inner text', includes: 'Text substring', url: 'Exact URL', attribute: 'attribute plus equals', states: ['visible', 'hidden', 'absent', 'actionable'], businessResult: 'Supply positive expected/verify for the actual result, not just a click or the existence of body.' },
+    verification: { value: 'Exact scalar input/select/textarea or contenteditable value; a multi-select requires values', values: 'Exact complete selected-value multiset', checked: 'Actual native/ARIA checked state: true, false or mixed', text: 'Exact trimmed inner text', includes: 'Text substring', url: 'Exact URL', attribute: 'attribute plus equals', states: ['visible', 'hidden', 'absent', 'attached', 'actionable'], combination: 'All supplied predicates are ANDed; unknown or malformed conditions reject before any action', businessResult: 'Supply positive expected/verify for the actual result, not just a click or the existence of body. Per-action expectedMatched and final groupMatched reflect checks actually performed; unchecked effects are not business verified.' },
     agentCompatibility: { interface: 'CLI JSON only; no model-specific tools or second model', input: 'UTF-8 JSON via --input @absolute-path or --input - (stdin); inline JSON is optional', output: 'Parse JSON, status/reason and unresolvedActions; do not infer success from exit code alone', hostIdentity: 'Use one stable ERIC_TASK_MASTER_AGENT_ID per known non-Codex Agent session, not per command. Unknown/manual CLI callers can read the bundled guide without any Codex installation.', idle: 'ops listen suppresses empty intervals; actual host process-wait limits still apply. It cannot by itself restart a closed host or wake the original desktop chat.', hermes: 'Use terminal for CLI calls and background=true with notify=true for ops listen (legacy notify_on_complete is host-version-dependent). No heartbeat or model polling is needed. Host notifications must be enabled; the CLI must be reachable from the selected terminal backend.' },
     envelope: { kind: 'observe', payload: {} },
     bounds: { commandBytes: 131072, maxBatchActions: MAX_BATCH_ACTIONS, maxActionGroupTimeoutMs: 60000, eventLongPollMaxMs: 30000, readOnlyParallelScopes: 4 },
@@ -75,11 +88,12 @@ export function operationsSchema({ now = Date.now(), section } = {}) {
       decisionVersusReceipt: 'Receipt establishes delivery/reception only. Explicit ops decide is required to handle the event and continue.'
     }
   };
-  const sections = ['start', 'actions', 'recovery', 'compatibility', 'all'];
+  const sections = ['start', 'actions', 'output', 'recovery', 'compatibility', 'all'];
   if (!section || section === 'all') return { ...schema, sections };
   const views = {
     start: { browserModel: schema.browserModel, defaults: schema.defaults, envelope: schema.envelope, examples: { start: schema.examples.start, observe: schema.examples.observe, simpleBatch: schema.examples.simpleBatch }, workflow: schema.workflow.slice(0, 5) },
     actions: { commandKinds: schema.commandKinds, actionTypes: schema.actionTypes, actionCatalog: schema.actionCatalog, targets: schema.targets, verification: schema.verification, bounds: schema.bounds },
+    output: { output: schema.output },
     recovery: { safety: schema.safety, examples: { reconcile: schema.examples.reconcile, notApplied: schema.examples.notApplied, dialogAcknowledgement: schema.examples.dialogAcknowledgement } },
     compatibility: { browserModel: schema.browserModel, agentCompatibility: schema.agentCompatibility, defaults: schema.defaults }
   };

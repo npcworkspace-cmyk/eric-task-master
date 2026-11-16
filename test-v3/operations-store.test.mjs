@@ -16,7 +16,7 @@ test('operations persist domain permissions but redact secrets before disk; reco
     data.actions.push({ operationId: 'op1', actionId: 'write1', status: 'initiated', createdAt: new Date().toISOString() });
     data.commands.push({ commandId: 'cmd1', status: 'pending' });
   });
-  const source = await readFile(path.join(stateDir, 'operations.json'), 'utf8');
+  const source = (await Promise.all([store.store.filePath, store.store.journalPath].map((file) => readFile(file, 'utf8')))).join('\n');
   assert.equal(source.includes('SECRET_SENTINEL'), false);
   assert.equal(source.includes('OTP_SENTINEL'), false);
   for (const sentinel of ['HTTP_BASIC_SENTINEL', 'HEADER_BASIC_SENTINEL', 'MIXED_CASE_BASIC_SENTINEL', 'NESTED_PERMISSION_BASIC_SENTINEL']) assert.equal(source.includes(sentinel), false);

@@ -8,7 +8,6 @@ import { API_VERSION, DEFAULT_HOST, DEFAULT_PORT, PROFILE_ACTION_TIMEOUT_MS, TER
 import { isProcessAlive } from './lib/process-tree.mjs';
 import { ManagerLock } from './lib/manager-lock.mjs';
 import { consolidateLegacySharedState } from './lib/state-upgrade.mjs';
-import { createManager, defaultDataDirectory } from './manager.mjs';
 import { operationsSchema } from './lib/operations-schema.mjs';
 import { assertAgentSkillLoaded, assertSelectedSkillVersion, planSkillUpgrade, replaceSelectedSkill } from './lib/skill-sync.mjs';
 import { managerOwnershipProof, managerRecoveryProof, managerStateId, readManagerConfig } from './lib/manager-state.mjs';
@@ -40,8 +39,9 @@ Profiles:
   taskmaster profiles mode NAME_OR_ID --mode auto|batch|operations
   taskmaster ops start [--profile NAME_OR_ID] [--goal TEXT] [--input JSON_OR_@FILE]
   taskmaster ops schema [--section start|actions|recovery|compatibility|all] --json
-  taskmaster ops get OP_ID [--command COMMAND_ID]
-  taskmaster ops command OP_ID --input JSON_OR_@FILE [--wait-ms 0..30000]
+  taskmaster ops get OP_ID [--command COMMAND_ID] [--detail compact|full]
+  taskmaster ops command OP_ID --input JSON_OR_@FILE [--wait-ms 0..30000] [--detail compact|full]
+  taskmaster ops stream OP_ID [--wait-ms 0..30000] [--detail compact|full] --json
   taskmaster ops events OP_ID [--after N] [--wait-ms N]
   taskmaster ops listen OP_ID [--after N] [--timeout MILLISECONDS]
   taskmaster ops ack|decide|reconcile|update OP_ID --input JSON_OR_@FILE
@@ -163,11 +163,11 @@ async function settings(options = {}, { serving = false } = {}) {
   const environment = stateEnvironment();
   const location = !explicitState ? await readDefaultStateLocation(environment) : null;
   const requestedStateDir = path.resolve(options['state-request'] || options['state-dir'] ||
-    process.env.ERIC_TASK_MASTER_HOME || location?.stateDir || defaultDataDirectory());
+    process.env.ERIC_TASK_MASTER_HOME || location?.stateDir || environment.sharedRoot);
   const projectEnvironment = !shared ? projectStateEnvironment(requestedStateDir, environment) : null;
   const projectLocation = projectEnvironment ? await readDefaultStateLocation(projectEnvironment) : null;
   const stateDir = projectLocation?.stateDir || path.resolve(options['state-dir'] ||
-    process.env.ERIC_TASK_MASTER_HOME || location?.stateDir || defaultDataDirectory());
+    process.env.ERIC_TASK_MASTER_HOME || location?.stateDir || environment.sharedRoot);
   const explicitPort = options.port !== undefined || process.env.ERIC_TASK_MASTER_PORT !== undefined;
   const autoPort = !shared && !explicitPort && !serving;
   let port = autoPort ? 0 : parseIntegerOption(
@@ -713,6 +713,11 @@ function requireCurrentManager(manager) {
 async function currentWorkContext(options) {
   const context = await apiContext(options);
   requireCurrentManager(context.manager);
+  await currentWorkSkill();
+  return context;
+}
+
+async function currentWorkSkill() {
   let skill;
   for (let attempt = 0; attempt < 8; attempt += 1) {
     try {
@@ -733,7 +738,6 @@ async function currentWorkContext(options) {
       'Import the Skill bundled with the current application, read its SKILL.md, then retry. No work was submitted.');
   }
   assertAgentSkillLoaded(VERSION);
-  return context;
 }
 
 async function parseJsonInput(value, field = 'input') {
@@ -1033,6 +1037,7 @@ function openUrl(url) {
 }
 
 async function serveCommand(config, json, { onReady = async () => {}, activateSkill = false } = {}) {
+  const { createManager } = await import('./manager.mjs');
   const manager = await createManager({
     host: config.host, port: config.port, dataDir: config.stateDir,
     identityDir: config.stateDirAliases[0] || config.identityDir,
@@ -1205,11 +1210,61 @@ async function managerCommand(action, options, json) {
   throw cliError('UNKNOWN_COMMAND', `Unknown manager command: ${action}`);
 }
 
+function cliFailurePayload(error) {
+  return { ok: false, error: { code: error.code || 'TASKMASTER_FAILED', message: redactSensitiveText(error.message || 'Task Master failed'),
+    ...(error.details === undefined ? {} : { details: redactSensitiveValue(error.details) }) },
+  ...(error.nextAction ? { nextAction: redactSensitiveText(error.nextAction) } : {}) };
+}
+
+export function parseOperationsReplyDetail(value = 'compact') {
+  if (!['compact', 'full'].includes(value)) throw cliError('INVALID_REPLY_DETAIL', '--detail must be compact or full');
+  return value;
+}
+
+async function operationsStream(context, identifier, options) {
+  assertAllowedOptions(options, ['wait-ms', 'detail']);
+  const detail = parseOperationsReplyDetail(options.detail);
+  if (process.stdin.isTTY) throw cliError('STDIN_INPUT_REQUIRED', 'ops stream reads one JSON command envelope per stdin line');
+  const waitMs = parseIntegerOption(options['wait-ms'] ?? 30000, { name: '--wait-ms', minimum: 0, maximum: 30000 });
+  const endpoint = `${context.config.baseUrl}|${context.manager.pid}|${context.manager.stateId}|${context.manager.stateDirectoryId}`;
+  const write = (value) => new Promise((resolve, reject) => process.stdout.write(`${JSON.stringify(value)}\n`, (error) => error ? reject(error) : resolve()));
+  const { operationCommandLines } = await import('./lib/operations-stream.mjs');
+  try {
+    for await (const line of operationCommandLines(process.stdin)) {
+      if (!line.trim()) continue;
+      try {
+        let body;
+        try { body = JSON.parse(line.replace(/^\uFEFF/u, '')); }
+        catch { throw cliError('INVALID_JSON', 'Operation command line is not valid JSON'); }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw cliError('INVALID_COMMAND', 'Operation command must be a JSON object');
+        const manager = await health(context.config);
+        requireCurrentManager(manager);
+        if (`${context.config.baseUrl}|${manager.pid}|${manager.stateId}|${manager.stateDirectoryId}` !== endpoint) {
+          throw cliError('MANAGER_SESSION_CHANGED', 'The stream Manager changed; inspect stored operation outcomes before opening another stream');
+        }
+        await currentWorkSkill();
+        const result = await requestJson(context.config, `/v1/operations/${encodeURIComponent(identifier)}/commands?waitMs=${waitMs}&detail=${detail}`,
+          { token: context.token, method: 'POST', body, timeoutMs: 45000 });
+        await write(result.command ? { ok: result.ok, ...result.command } : result.result && typeof result.result === 'object' ? { ok: result.ok, ...result.result } : result);
+      } catch (error) {
+        await write(cliFailurePayload(error));
+        process.exitCode = 1;
+        if (!error.code || /^(?:MANAGER_|SKILL_|AGENT_SKILL_|AUTH_REQUIRED|HTTP_5)/u.test(error.code)) break;
+      }
+    }
+  } catch (error) {
+    await write(cliFailurePayload(error));
+    process.exitCode = 1;
+  }
+}
+
 async function operationsCommand(action, args, options, json) {
-  const startsOrChangesWork = ['start', 'command', 'resume', 'update', 'decide'].includes(action);
+  const detail = parseOperationsReplyDetail(options.detail);
+  const startsOrChangesWork = ['start', 'command', 'stream', 'resume', 'update', 'decide'].includes(action);
   const context = startsOrChangesWork ? await currentWorkContext(options) : await apiContext(options);
   const identifier = args[0];
   if (!['start', 'list', 'stop-all'].includes(action) && !identifier) throw cliError('OPERATION_REQUIRED', 'ops command requires OP_ID');
+  if (action === 'stream') return operationsStream(context, identifier, options);
   const base = '/v1/operations';
   if (action === 'listen') {
     let after = parseIntegerOption(options.after ?? 0, { name: '--after', minimum: 0 });
@@ -1217,7 +1272,7 @@ async function operationsCommand(action, args, options, json) {
     const started = Date.now();
     for (;;) {
       const remaining = timeoutMs === null ? 30000 : Math.min(30000, Math.max(0, timeoutMs - (Date.now() - started)));
-      const result = await requestJson(context.config, `${base}/${encodeURIComponent(identifier)}/events?after=${after}&waitMs=${remaining}`, { token: context.token, timeoutMs: 45000 });
+      const result = await requestJson(context.config, `${base}/${encodeURIComponent(identifier)}/events?after=${after}&waitMs=${remaining}&detail=${detail}`, { token: context.token, timeoutMs: 45000 });
       after = result.nextCursor;
       if (result.events.length || ['stopped', 'revoked', 'failed'].includes(result.operationStatus)) { emit(result, json); return result; }
       if (timeoutMs !== null && Date.now() - started >= timeoutMs) { const value = { ...result, timedOut: true }; emit(value, json); return value; }
@@ -1238,6 +1293,7 @@ async function operationsCommand(action, args, options, json) {
     pathname += '/actions'; method = 'POST'; body = { ...(options.input ? await parseJsonInput(options.input) : {}), action, ...(options.mode ? { mode: options.mode } : {}) };
   } else if (action === 'get' && options.command) pathname += `?commandId=${encodeURIComponent(options.command)}`;
   else if (action !== 'get') throw cliError('UNKNOWN_COMMAND', `Unknown ops command: ${action}`);
+  pathname += `${pathname.includes('?') ? '&' : '?'}detail=${detail}`;
   const result = await requestJson(context.config, pathname, { token: context.token, method, body, timeoutMs: 45000 });
   const value = result.operation ? { ok: result.ok, ...result.operation } : result.command ? { ok: result.ok, ...result.command } : result.result && typeof result.result === 'object' ? { ok: result.ok, ...result.result } : result;
   emit(value, json); return value;
@@ -1280,7 +1336,7 @@ async function main() {
   if (command === 'ops') {
     const action = args.shift() || 'list';
     if (action === 'schema' || action === 'help') { assertAllowedOptions(options, ['section']); return emit(operationsSchema({ section: options.section }), json); }
-    assertAllowedOptions(options, ['input', 'after', 'wait-ms', 'mode', 'command', 'profile', 'goal', 'timeout']);
+    assertAllowedOptions(options, ['input', 'after', 'wait-ms', 'mode', 'command', 'profile', 'goal', 'timeout', 'detail']);
     return operationsCommand(action, args, options, json);
   }
   if (command === 'profiles') {
@@ -1307,15 +1363,7 @@ async function main() {
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(CLI_PATH)) main().catch((error) => {
   const parsed = parseArgs(process.argv.slice(2));
   const json = parsed.options.json === true || parsed.options.json === 'true';
-  const payload = {
-    ok: false,
-    error: {
-      code: error.code || 'TASKMASTER_FAILED',
-      message: redactSensitiveText(error.message || 'Task Master failed'),
-      ...(error.details === undefined ? {} : { details: redactSensitiveValue(error.details) })
-    },
-    ...(error.nextAction ? { nextAction: redactSensitiveText(error.nextAction) } : {})
-  };
+  const payload = cliFailurePayload(error);
   process.stderr.write(`${json ? JSON.stringify(payload) : JSON.stringify(payload, null, 2)}\n`);
   process.exitCode = 1;
 });

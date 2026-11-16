@@ -20,7 +20,7 @@ function sessionFixture(t, options = {}) {
     page: {}, unsafe: null, meta: async () => ({ ...state }),
     observe: async () => ({ ...state, items: [{ selector: '#draft', text: 'Current scene' }], total: 1 }),
     identity: async () => { throw Object.assign(new Error('Account selector not yet present'), { code: 'TARGET_NOT_FOUND', details: { phase: 'identity', field: 'account' } }); },
-    condition: async (condition) => condition.pass !== false && (condition.url === undefined || state.url === condition.url),
+    condition: async (condition) => condition.text !== 'fail' && (condition.url === undefined || state.url === condition.url),
     validateAction: async () => {},
     act: async (action) => { actions.push(action); state.pageVersion = `0:document-one:${++revision}`; return options.act?.(action); },
     read: async () => 'Read result', invalidate: () => {}, dispose: async () => {},
@@ -90,14 +90,18 @@ test('a non-effect navigation error preserves the real cause and never creates a
   const reply = await h.session.execute(h.command('batch', { actions: [{ type: 'navigate', value: 'https://fixture.invalid/next' }] }));
   assert.equal(reply.reason, 'ERR_ABORTED'); assert.equal(reply.result.details.actionType, 'navigate');
   assert.equal(h.session.unresolved, false); assert.ok(reply.observation);
-  assert.equal(h.records.filter((item) => item.type === 'action').at(-1).payload.status, 'failed');
+  const committed = h.records.filter((item) => item.type === 'command-result').at(-1).payload;
+  const failed = committed.localActions.find((item) => item.actionId === reply.result.details.actionId);
+  assert.equal(failed.status, 'failed'); assert.equal(failed.verification.code, 'ERR_ABORTED');
+  assert.equal(failed.effect, false);
+  assert.equal(h.records.filter((item) => item.type === 'action').length, 0, 'local failure evidence is committed atomically with its command result');
 });
 
 test('an uncertain external effect retains its root cause, permits inspection and local actions, but never replays', async (t) => {
   let calls = 0;
   const h = sessionFixture(t, { act: (action) => { if (action.type === 'click') { calls++; throw Object.assign(new Error('Timed out after dispatch'), { code: 'SUBMISSION_TIMEOUT', details: { phase: 'post-submit' } }); } } });
   await h.session.execute(h.command('observe'));
-  const reply = await h.session.execute(h.command('batch', { actions: [{ type: 'click', target: { selector: '#publish' } }], verify: [{ pass: true }] }));
+  const reply = await h.session.execute(h.command('batch', { actions: [{ type: 'click', target: { selector: '#publish' } }], verify: [{ target: { selector: '#proof' }, text: 'pass' }] }));
   assert.equal(reply.status, 'unknown'); assert.equal(reply.result.details.cause, 'SUBMISSION_TIMEOUT'); assert.equal(reply.result.details.phase, 'post-submit');
   assert.ok(reply.observation); assert.equal(h.session.unresolved, true);
   assert.equal((await h.session.execute(h.command('batch', { actions: [{ type: 'scroll', value: { y: 20 } }] }))).status, 'confirmed');
@@ -109,7 +113,7 @@ test('one canonical action catalog and deterministic generated action IDs work f
   const schema = operationsSchema();
   assert.deepEqual(schema.actionTypes, ACTION_TYPES);
   for (const type of ACTION_TYPES) {
-    const input = { commandId: 'stable-host-command', kind: 'batch', payload: { actions: [{ type }] } };
+    const input = { commandId: 'stable-host-command', kind: 'batch', payload: { actions: [{ type, ...(type === 'wait' ? { value: { condition: { url: 'https://fixture.invalid/task' } } } : {}) }] } };
     const a = validateFastCommand(input), b = normalizeOperationsCommand(input);
     assert.deepEqual(a.payload.actions, b.payload.actions); assert.equal(typeof schema.actionCatalog[type].defaultEffect, 'boolean');
   }
