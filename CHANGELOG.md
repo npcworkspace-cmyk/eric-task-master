@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.0 - 2026-08-25
+
+- Replaced exact-origin Cookie-only imports with independently refreshable site-family login records for each persistent Profile.
+- Added a local AES-256-GCM login-state vault that preserves website-supplied Cookie expiry, replays session-only Cookies on every normal launch, and never exposes credential values through Agent, Dashboard, or log responses.
+- Expanded the explicit extension transfer to Cookies, LocalStorage, SessionStorage, and structurally supported IndexedDB values, with honest partial-coverage reporting for non-exportable browser and operating-system credentials.
+- Added automatic login-state replay for manually opened Profiles and task launches, plus Profile-level expiry, coverage, last-update, last-apply, and verification metadata.
+- Simplified the extension to one installed website permission set and added collapsible per-site login management with independent refresh and open-site actions.
+- Added real Chromium regression coverage for structured IndexedDB transfer, session-cookie replay, SessionStorage replay, and extension-to-Profile import.
+
 ## 1.0.4 - 2026-08-25
 
 - Reframed the English and Simplified Chinese project introductions around durable, unattended browser work for AI agents, with realistic production possibilities and naturally integrated GitHub discovery terms.

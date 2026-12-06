@@ -3,7 +3,7 @@
 ## Invariants
 
 1. Browser work is executed only through Playwright APIs.
-2. The everyday-browser extension is control-plane only. Its sole page-data capability is a user-clicked, origin-scoped session transfer.
+2. The everyday-browser extension is control-plane only. Its sole page-data capability is a user-clicked login-state sync for the active site's cookie family and origin storage.
 3. Every Profile has at most one live lease. A persistent Profile owns browser state; an ephemeral Profile is a clean task-scoped context template and retains none after confirmed cleanup.
 4. Every task has a state, heartbeat, progress record, output directory, and fail-closed cleanup proof. An unconfirmed browser close blocks the Profile lease.
 5. Unknown action outcomes are inspected before retrying.
@@ -18,6 +18,7 @@
 - `src/manager.mjs`: loopback HTTP manager and API.
 - `src/runtime/task-worker.mjs`: isolated Playwright task process.
 - `src/runtime/import-session-worker.mjs`: memory-to-profile session importer.
+- `src/lib/login-state-vault.mjs`: encrypted, per-Profile multi-site login-state vault.
 - `src/cli.mjs`: fixed Agent entrypoint.
 - `src/mcp/`: standard STDIO MCP server and scoped Manager client.
 - `src/registration/`: transactional, per-host MCP configuration adapters.
@@ -40,7 +41,7 @@ The first Manager state initialization persists an Ed25519 key pair beside the p
 - `GET /v1/pair/challenge`
 - `POST /v1/pair/extension`
 
-`connect` returns one `ETM1.<approval>.<fingerprint>` pairing code. The fingerprint is the full SHA-256 digest of the Manager public key. The MV3 popup verifies a fresh signed identity challenge against that fingerprint before sending the pairing code, and stores the resulting public identity pin only in `chrome.storage` trusted contexts. Every later request carrying the extension token re-verifies the pin. Session transfer additionally verifies identity before reading page state, rechecks tab and origin before sending, and revokes its temporary origin permission in `finally`.
+`connect` returns one `ETM1.<approval>.<fingerprint>` pairing code. The fingerprint is the full SHA-256 digest of the Manager public key. The MV3 popup verifies a fresh signed identity challenge against that fingerprint before sending the pairing code, and stores the resulting public identity pin only in `chrome.storage` trusted contexts. Every later request carrying the extension token re-verifies the pin. The installed extension has broad HTTP/HTTPS host permission so a user-clicked sync requires no per-site permission round trip. Before reading page state it still verifies Manager identity and rechecks the active tab and origin; credentials never enter extension storage or an Agent response.
 
 ### Profiles
 
@@ -51,8 +52,12 @@ The first Manager state initialization persists an Ed25519 key pair beside the p
 - `POST /v1/profiles/:id/open`
 - `POST /v1/profiles/:id/close`
 - `POST /v1/profiles/:id/session`
+- `GET /v1/profiles/:id/login-sites`
+- `DELETE /v1/profiles/:id/login-sites/:loginSiteId`
 
-`kind` is immutable. Agent-created Profiles are `private` by default and may be changed to `shared` only by their owner or the local control plane. Private Profiles are hidden from and unusable by other scoped Agents. Shared Profile access never grants access to another Agent's task record or artifacts. Legacy Profiles without an access field migrate as shared for compatibility. `persistent` Profiles can be opened and receive explicit origin-scoped session transfer. `ephemeral` Profiles reject both operations and launch `browser.newContext()` inside each task; cleanup closes the context and owning browser.
+`kind` is immutable. Agent-created Profiles are `private` by default and may be changed to `shared` only by their owner or the local control plane. Private Profiles are hidden from and unusable by other scoped Agents. Shared Profile access never grants access to another Agent's task record or artifacts. Legacy Profiles without an access field migrate as shared for compatibility. `persistent` Profiles can be opened and hold multiple independently refreshable website login records. A sync replaces the selected site's domain-family cookies plus its LocalStorage and, when completely capturable, SessionStorage and IndexedDB. The encrypted local vault keeps the original browser expiry for persistent cookies and imposes no artificial expiry on session cookies; every normal Profile/task launch replays live session cookies and the initial SessionStorage. `ephemeral` Profiles reject both operations and launch `browser.newContext()` inside each task; cleanup closes the context and owning browser.
+
+Login-site APIs expose metadata only: origin, counts, capture coverage, timestamps, and cookie-expiry/verification state. Cookie values, storage keys/values, and database contents never leave the vault through public APIs. A browser expiry timestamp is not proof that the website still accepts a session. Passkeys, FedCM grants, device-bound credentials, client certificates, OS keychain state, non-exportable CryptoKeys, and server-revoked sessions are outside the transferable boundary.
 
 Agent authorization is scoped to one stable registered MCP client ID and role tuple. Internal Manager, Dashboard, extension, task, Profile, and session principal names/prefixes cannot be issued as Agent IDs. Different host registrations/client IDs are separate principals. Multiple conversations that reuse one host registration intentionally share that principal; deployments needing tenant isolation assign distinct client IDs.
 

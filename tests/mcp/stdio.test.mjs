@@ -38,7 +38,7 @@ for (const [label, mode] of [
 
     if (label === 'legacy') await connection.client.ping();
     const listed = await connection.client.listTools();
-    assert.equal(listed.tools.length, 17);
+    assert.equal(listed.tools.length, 18);
     const start = listed.tools.find((tool) => tool.name === 'taskmaster_tasks_start');
     assert.deepEqual(start.annotations, {
       readOnlyHint: false,
@@ -58,6 +58,13 @@ for (const [label, mode] of [
       readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: false,
+      openWorldHint: false
+    });
+    const loginSites = listed.tools.find((tool) => tool.name === 'taskmaster_profiles_login_sites');
+    assert.deepEqual(loginSites.annotations, {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
       openWorldHint: false
     });
     const continueTask = listed.tools.find((tool) => tool.name === 'taskmaster_tasks_continue');
@@ -90,6 +97,48 @@ test('MCP Profile owner can explicitly share a private Profile', async (t) => {
   assert.equal(result.isError, undefined);
   assert.equal(result.structuredContent.data.profile.access, 'shared');
   assert.equal(result.structuredContent.data.profile.lastUsedAt, '2026-08-24T00:00:00.000Z');
+});
+
+test('MCP exposes only safe per-site login-state metadata', async (t) => {
+  const connection = await connectedClient('legacy');
+  t.after(() => connection.client.close());
+
+  const result = await connection.client.callTool({
+    name: 'taskmaster_profiles_login_sites',
+    arguments: { profileId: 'profile_fixture' }
+  });
+  assert.equal(result.isError, undefined);
+  assert.equal(result.structuredContent.ok, true);
+  assert.equal(result.structuredContent.data.truncated, false);
+  assert.deepEqual(result.structuredContent.data.loginSites, [{
+    id: 'login_fixture',
+    origin: 'https://example.com',
+    scopeDomain: 'example.com',
+    host: 'example.com',
+    cookieState: 'expiring_soon',
+    cookieCount: 3,
+    sessionCookieCount: 1,
+    persistentCookieCount: 2,
+    expiredCookieCount: 0,
+    expiringSoonCookieCount: 1,
+    originCount: 1,
+    localStorageCount: 2,
+    sessionStorageCount: 1,
+    indexedDbCount: 1,
+    earliestExpiryAt: '2026-08-26T00:00:00.000Z',
+    latestExpiryAt: '2026-09-01T00:00:00.000Z',
+    coverage: ['cookies', 'localStorage', 'sessionStorage', 'indexedDB'],
+    capturedAt: '2026-08-24T00:00:00.000Z',
+    updatedAt: '2026-08-25T00:00:00.000Z',
+    lastAppliedAt: '2026-08-25T00:01:00.000Z',
+    lastVerifiedAt: null,
+    verification: 'unverified'
+  }]);
+  const serialized = JSON.stringify(result);
+  assert.equal(serialized.includes('reddit_session'), false);
+  assert.equal(serialized.includes('access_token'), false);
+  assert.equal(serialized.includes('do-not-return'), false);
+  assert.equal(serialized.includes('cookies'), true);
 });
 
 test('stdio wire contains JSON-RPC frames only', async (t) => {

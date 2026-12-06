@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   closeSessionBrowserSession,
   runSessionImport
 } from '../src/runtime/import-session-worker.mjs';
 
 const ORIGIN = 'https://www.example.test';
+const IMPORT_WORKER = fileURLToPath(new URL('../src/runtime/import-session-worker.mjs', import.meta.url));
 
 function cookieFromInput(cookie) {
   const url = cookie.url ? new URL(cookie.url) : null;
@@ -21,8 +25,27 @@ function cookieFromInput(cookie) {
     httpOnly: Boolean(cookie.httpOnly),
     secure: Boolean(cookie.secure),
     sameSite: cookie.sameSite || 'Lax',
-    ...(cookie.partitionKey ? { partitionKey: cookie.partitionKey } : {})
+    ...(cookie.partitionKey ? { partitionKey: cookie.partitionKey } : {}),
+    ...(typeof cookie._crHasCrossSiteAncestor === 'boolean'
+      ? { _crHasCrossSiteAncestor: cookie._crHasCrossSiteAncestor }
+      : {})
   };
+}
+
+function harnessCookieIdentity(cookie) {
+  const partitionKey = typeof cookie.partitionKey === 'string'
+    ? cookie.partitionKey
+    : cookie.partitionKey?.topLevelSite || '';
+  const hasCrossSiteAncestor = partitionKey
+    ? cookie.partitionKey?.hasCrossSiteAncestor ?? cookie._crHasCrossSiteAncestor ?? true
+    : null;
+  return JSON.stringify([
+    cookie.name,
+    cookie.domain,
+    cookie.path || '/',
+    partitionKey,
+    hasCrossSiteAncestor === null ? '' : hasCrossSiteAncestor
+  ]);
 }
 
 function createHarness({
@@ -126,11 +149,7 @@ function createHarness({
       if (addCookiesCalls > 1 && failRollbackWrite) throw new Error('rollback failed: token=rollback-secret');
       for (const input of nextCookies) {
         const next = cookieFromInput(input);
-        cookies = cookies.filter((cookie) => !(
-          cookie.name === next.name
-          && cookie.domain === next.domain
-          && cookie.path === next.path
-        ));
+        cookies = cookies.filter((cookie) => harnessCookieIdentity(cookie) !== harnessCookieIdentity(next));
         cookies.push(next);
       }
     },
@@ -176,6 +195,35 @@ function config() {
         httpOnly: false,
         secure: true,
         sameSite: 'strict'
+      }, {
+        name: 'session-only',
+        value: 'session-cookie-secret',
+        domain: '.example.test',
+        path: '/',
+        session: true,
+        httpOnly: true,
+        secure: true,
+        sameSite: 'lax'
+      }, {
+        name: 'partitioned-auth',
+        value: 'partitioned-cookie-secret',
+        domain: '.example.test',
+        path: '/',
+        session: true,
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        partitionKey: { topLevelSite: 'https://unrelated.test', hasCrossSiteAncestor: false }
+      }, {
+        name: 'partitioned-auth',
+        value: 'partitioned-cross-site-secret',
+        domain: '.example.test',
+        path: '/',
+        session: true,
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        partitionKey: { topLevelSite: 'https://unrelated.test', hasCrossSiteAncestor: true }
       }],
       localStorage: [{ name: 'new-access', value: 'new-storage-secret' }],
       source: { extensionId: 'fixture', tabUrl: `${ORIGIN}/account` }
@@ -212,20 +260,52 @@ function sortedCookies(cookies) {
   ));
 }
 
-test('session import replaces the complete origin state without leaving the old account merged', async () => {
+test('partial IndexedDB capture is rejected before browser state is opened or mutated', async () => {
+  const harness = createHarness();
+  const before = harness.state();
+  const input = config();
+  input.bundle.indexedDB = [{ name: 'partial-auth', version: 1, stores: [] }];
+  input.bundle.coverage = ['cookies', 'localStorage', 'sessionStorage', 'indexedDB_partial'];
+  let playwrightLoaded = false;
+
+  await assert.rejects(runSessionImport(input, {
+    loadPlaywright: async () => {
+      playwrightLoaded = true;
+      return loader(harness.context)();
+    }
+  }), { code: 'SESSION_IMPORT_INDEXEDDB_PARTIAL' });
+
+  assert.equal(playwrightLoaded, false);
+  assert.deepEqual(harness.state(), before);
+});
+
+test('session import replaces the complete site-family state without leaving the old account merged', async () => {
   const harness = createHarness({ withPartitionCollision: true });
   const result = await runSessionImport(config(), { loadPlaywright: loader(harness.context) });
   const state = harness.state();
 
   assert.equal(result.status, 'partial');
   assert.equal(result.verification, 'storage_replaced_not_login_verified');
-  assert.deepEqual(scopedCookieNames(state.cookies), ['new-auth', 'new-path']);
-  assert.equal(state.cookies.some((cookie) => cookie.name === 'sibling-only'), true);
+  assert.deepEqual(scopedCookieNames(state.cookies), ['new-auth', 'new-path', 'session-only']);
+  assert.equal(state.cookies.find((cookie) => cookie.name === 'session-only').expires, -1);
+  assert.equal(state.cookies.some((cookie) => cookie.name === 'sibling-only'), false);
   assert.equal(state.cookies.some((cookie) => cookie.name === 'foreign'), true);
   assert.equal(state.cookies.some((cookie) => (
     cookie.name === 'old-auth'
     && cookie.partitionKey === 'https://unrelated.test'
     && cookie.value === 'unrelated-partition-secret'
+  )), false);
+  assert.equal(state.cookies.some((cookie) => (
+    cookie.name === 'partitioned-auth'
+    && cookie.partitionKey === 'https://unrelated.test'
+    && cookie.value === 'partitioned-cookie-secret'
+    && cookie._crHasCrossSiteAncestor === false
+  )), true);
+  assert.equal(state.cookies.some((cookie) => (
+    cookie.name === 'partitioned-auth'
+    && cookie.partitionKey === 'https://unrelated.test'
+    && cookie.value === 'partitioned-cross-site-secret'
+    && cookie._crHasCrossSiteAncestor === true
   )), true);
   assert.deepEqual([...state.localStorage], [['new-access', 'new-storage-secret']]);
   assert.equal(state.closed, true);
@@ -328,4 +408,41 @@ test('session cleanup receipts require a committed state or verified rollback', 
   assert.equal(failed.browserClosed, true);
   assert.equal(failed.cleanupReceiptWritten, false);
   await assert.rejects(readFile(failedPath, 'utf8'), { code: 'ENOENT' });
+});
+
+test('prepared worker writes a rolled-back receipt when its parent disconnects before import', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'taskmaster-session-ready-disconnect-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const receiptPath = path.join(root, 'cleanup.json');
+  const child = fork(IMPORT_WORKER, [], {
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    serialization: 'advanced',
+    windowsHide: true
+  });
+  t.after(() => child.kill('SIGKILL'));
+  child.send({
+    type: 'prepare',
+    config: {
+      operationId: '123e4567-e89b-42d3-a456-426614174007',
+      ownerId: 'session-import:prepared-disconnect',
+      profileId: 'profile_test',
+      cleanupReceiptPath: receiptPath,
+      cleanupReceipt: {
+        kind: 'session',
+        profileId: 'profile_test',
+        ownerId: 'session-import:prepared-disconnect'
+      }
+    }
+  });
+  const [message] = await once(child, 'message');
+  assert.deepEqual(message, { type: 'ready' });
+  child.disconnect();
+  await Promise.race([
+    once(child, 'exit'),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('worker did not exit')), 3_000))
+  ]);
+  const receipt = JSON.parse(await readFile(receiptPath, 'utf8'));
+  assert.equal(receipt.outcome, 'rolled_back');
+  assert.equal(receipt.ownerId, 'session-import:prepared-disconnect');
+  assert.equal(receipt.workerPid, child.pid);
 });

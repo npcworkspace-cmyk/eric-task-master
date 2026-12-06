@@ -17,58 +17,51 @@ function assertUnchanged(expected, actual) {
   return current;
 }
 
-export function sitePermissionPattern(url) {
-  return `${url.protocol}//${url.hostname}/*`;
-}
-
 export async function runSessionTransfer({
   profileId,
   extensionId,
+  siteSnapshot,
   inspectActiveSite,
   verifyManagerIdentity,
-  requestPermission,
-  removePermission,
-  containsPermission = async () => false,
   readCookies,
   readLocalStorage,
   sendSession
 }) {
   if (!profileId) throw sessionError('PROFILE_REQUIRED', '请选择 Profile，并打开一个 HTTP 网站');
-  const selected = snapshot(await inspectActiveSite());
+  const selected = snapshot(siteSnapshot || await inspectActiveSite());
 
   // No page credential is read until the endpoint has freshly proved the pin.
   await verifyManagerIdentity();
-  assertUnchanged(selected, await inspectActiveSite());
+  let current = assertUnchanged(selected, await inspectActiveSite());
 
-  const permission = sitePermissionPattern(selected.url);
-  let permissionRequested = false;
-  let permissionGranted = false;
   let cookies = [];
-  let localStorage = [];
+  let storage = { localStorage: [], sessionStorage: [], indexedDB: [] };
   try {
-    permissionRequested = true;
-    permissionGranted = await requestPermission(permission);
-    if (!permissionGranted) throw sessionError('SITE_PERMISSION_DENIED', '未授予当前网站权限');
-
-    assertUnchanged(selected, await inspectActiveSite());
-    const cookieResult = await readCookies(selected);
-    if (!Array.isArray(cookieResult)) {
+    // Re-inspect before each read so a resumed job keeps path-sensitive Cookie
+    // discovery without trusting a stale tab URL.
+    const cookieResult = await readCookies(current);
+    if (!cookieResult || !Array.isArray(cookieResult.cookies)) {
       throw sessionError('SESSION_READ_INVALID', '当前网站登录态读取失败');
     }
-    cookies = cookieResult;
-    const storageResult = await readLocalStorage(selected);
-    if (!Array.isArray(storageResult)) {
+    cookies = cookieResult.cookies;
+    current = assertUnchanged(selected, await inspectActiveSite());
+    const storageResult = await readLocalStorage(current);
+    if (!storageResult || !Array.isArray(storageResult.localStorage)) {
       throw sessionError('SESSION_READ_INVALID', '当前网站登录态读取失败');
     }
-    localStorage = storageResult;
+    storage = storageResult;
     assertUnchanged(selected, await inspectActiveSite());
 
     return await sendSession({
       profileId,
       bundle: {
         origin: selected.url.origin,
+        scopeDomain: cookieResult.scopeDomain || selected.url.hostname,
         cookies,
-        localStorage,
+        localStorage: storage.localStorage || [],
+        sessionStorage: storage.sessionStorage || [],
+        indexedDB: storage.indexedDB || [],
+        coverage: storage.coverage || ['cookies', 'localStorage'],
         source: {
           extensionId,
           tabUrl: selected.url.origin
@@ -77,16 +70,8 @@ export async function runSessionTransfer({
     });
   } finally {
     cookies.splice(0, cookies.length);
-    localStorage.splice(0, localStorage.length);
-    if (permissionRequested) {
-      const removed = await removePermission(permission);
-      const remainsGranted = await containsPermission(permission);
-      if (remainsGranted || (permissionGranted && removed !== true)) {
-        throw sessionError(
-          'SITE_PERMISSION_REVOKE_FAILED',
-          '当前网站临时权限未能撤销，请在扩展权限设置中立即移除'
-        );
-      }
-    }
+    storage.localStorage?.splice(0, storage.localStorage.length);
+    storage.sessionStorage?.splice(0, storage.sessionStorage.length);
+    storage.indexedDB?.splice(0, storage.indexedDB.length);
   }
 }

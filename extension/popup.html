@@ -69,8 +69,8 @@
         </div>
         <label for="session-profile">目标 Profile</label>
         <select id="session-profile"></select>
-        <p class="notice">仅在你点击按钮后读取当前网站的 Cookie 与 LocalStorage，并直接发送给本机 Manager；不会展示或保存其内容。</p>
-        <button id="sync-session" class="primary full" type="button">授权并同步当前网站</button>
+        <p class="notice">点击后由扩展后台读取当前网站家族的 Cookie、LocalStorage、SessionStorage 与可迁移 IndexedDB，关闭面板也会继续。内容只写入所选本机 Profile，不会向 Agent 展示或保存在扩展设置中。Cookie 日期只是浏览器提示，网站服务端仍可随时撤销登录。</p>
+        <button id="sync-session" class="primary full" type="button">完整同步当前网站</button>
       </section>
 
       <button id="open-dashboard" class="dashboard-button hidden" type="button">打开任务 Dashboard ↗</button>

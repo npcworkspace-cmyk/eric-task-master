@@ -5,6 +5,9 @@ import { VERSION } from '../src/contracts.mjs';
 import {
   PROFILE_CLOSE_REQUEST_TIMEOUT_MS,
   PROFILE_OPEN_REQUEST_TIMEOUT_MS,
+  SESSION_OPERATION_GET_REQUEST_TIMEOUT_MS,
+  SESSION_OPERATION_POST_REQUEST_TIMEOUT_MS,
+  SESSION_OPERATION_TOTAL_TIMEOUT_MS,
   SESSION_TRANSFER_REQUEST_TIMEOUT_MS
 } from '../extension/operation-timeouts.js';
 import { TASK_SERVICE_DEADLINES } from '../src/runtime/task-service.mjs';
@@ -18,39 +21,78 @@ async function text(path) {
 test('extension is a minimal Manifest V3 control plane', async () => {
   const manifest = JSON.parse(await text('extension/manifest.json'));
   assert.equal(manifest.manifest_version, 3);
+  assert.equal(manifest.minimum_chrome_version, '119');
   assert.equal(manifest.version, VERSION);
   assert.equal(manifest.background.service_worker, 'service-worker.js');
   assert.equal(manifest.action.default_popup, 'popup.html');
   assert.equal('content_scripts' in manifest, false);
   assert.equal('devtools_page' in manifest, false);
   assert.deepEqual(new Set(manifest.permissions), new Set(['activeTab', 'cookies', 'scripting', 'storage']));
-  assert.deepEqual(new Set(manifest.host_permissions), new Set(['http://127.0.0.1/*']));
-  assert.deepEqual(new Set(manifest.optional_host_permissions), new Set(['http://*/*', 'https://*/*']));
+  assert.deepEqual(new Set(manifest.host_permissions), new Set([
+    'http://127.0.0.1/*',
+    'http://*/*',
+    'https://*/*'
+  ]));
+  assert.equal('optional_host_permissions' in manifest, false);
 });
 
-test('session transfer requires the popup user gesture and stays origin scoped', async () => {
-  const [popup, transfer] = await Promise.all([
+test('session transfer requires the popup user gesture and captures the selected site family', async () => {
+  const [popup, worker, transfer, pageState] = await Promise.all([
     text('extension/popup.js'),
-    text('extension/session-transfer.js')
+    text('extension/service-worker.js'),
+    text('extension/session-transfer.js'),
+    text('extension/page-state.js')
   ]);
-  const source = `${popup}\n${transfer}`;
-  assert.match(popup, /syncSession\.addEventListener\('click', afterInitialize\(syncCurrentSite\)\)/);
-  assert.match(popup, /chrome\.permissions\.request\(\{ origins:/);
-  assert.match(popup, /chrome\.permissions\.remove\(\{ origins:/);
-  assert.match(popup, /chrome\.permissions\.contains\(\{ origins:/);
-  assert.match(popup, /chrome\.cookies\.getAll\(\{ url: site\.url\.href \}\)/);
-  assert.match(popup, /chrome\.scripting\.executeScript/);
+  const source = `${popup}\n${worker}\n${transfer}\n${pageState}`;
+  assert.match(popup, /syncSession\.addEventListener\('click', afterInitialize\(\(\) => syncCurrentSite\(\)\)\)/);
+  assert.match(popup, /type: 'start-login-sync'/);
+  assert.match(worker, /message\?\.type === 'start-login-sync'/);
+  assert.match(worker, /LOGIN_SYNC_JOB_KEY/);
+  assert.doesNotMatch(source, /chrome\.permissions\.(?:request|remove|contains)/);
+  assert.match(worker, /getAllCookiesIncludingPartitions\(\{\s*url: site\.url\.href/);
+  assert.match(worker, /getAllCookiesIncludingPartitions\(\{\s*domain: scopeDomain/);
+  assert.match(worker, /chrome\.cookies\.getAll\(\{ \.\.\.details, partitionKey: \{\} \}\)/);
+  assert.match(worker, /catch \{\s*return ordinary;\s*\}/);
+  assert.match(worker, /hasValidCookiePartition\(cookie\)/);
+  assert.match(worker, /\['http:', 'https:'\]\.includes\(partition\.protocol\)/);
+  assert.match(worker, /partition\.origin === topLevelSite/);
+  assert.match(worker, /chrome\.cookies\.getAllCookieStores\(\)/);
+  assert.match(worker, /chrome\.scripting\.executeScript/);
+  assert.match(worker, /fetchAndVerifyManagerIdentity/);
   assert.match(transfer, /await verifyManagerIdentity\(\)/);
-  assert.match(transfer, /assertUnchanged\(selected, await inspectActiveSite\(\)\)/);
+  assert.match(transfer, /current = assertUnchanged\(selected, await inspectActiveSite\(\)\)/);
+  assert.match(transfer, /readCookies\(current\)/);
   assert.match(transfer, /origin: selected\.url\.origin/);
-  assert.match(popup, /hostOnly: Boolean\(cookie\.hostOnly\)/);
-  assert.match(popup, /session: Boolean\(cookie\.session\)/);
-  assert.match(popup, /mapped\.expirationDate = cookie\.expirationDate/);
+  assert.match(transfer, /scopeDomain:/);
+  assert.match(worker, /hostOnly: Boolean\(cookie\.hostOnly\)/);
+  assert.match(worker, /session: Boolean\(cookie\.session\)/);
+  assert.match(worker, /mapped\.expirationDate = cookie\.expirationDate/);
   assert.match(transfer, /tabUrl: selected\.url\.origin/);
+  assert.match(pageState, /sessionStorage/);
+  assert.match(pageState, /indexedDB\.databases/);
+  assert.match(popup, /Cookie 已过期/);
+  assert.match(popup, /expandedLoginProfiles/);
+  assert.match(popup, /details\.open = expandedLoginProfiles\.has\(profile\.id\)/);
+  assert.match(popup, /loginSitesUnreadable/);
+  assert.match(popup, /earliestExpiryAt/);
+  assert.match(popup, /syncCurrentSite\(profile\.id, site\)/);
+  assert.match(popup, /expectedScopeDomain = pending\.scopeDomain/);
+  assert.match(popup, /\.\.\.\(expectedScopeDomain \? \{ expectedScopeDomain \} : \{\}\)/);
+  assert.match(worker, /readSiteCookies\(site, job\.expectedScopeDomain\)/);
+  assert.match(worker, /expectedScopeDomain = normalizeExpectedScope\(message\.expectedScopeDomain, selected\)/);
+  assert.match(worker, /\.\.\.\(expectedScopeDomain \? \{ expectedScopeDomain \} : \{\}\)/);
+  assert.match(worker, /site: safeJobSite\(\{ tabId: selected\.tabId, url: selected\.url\.href \}\)/);
+  assert.match(worker, /url: site\.url\.origin/);
+  assert.match(worker, /\[chrome\.storage\.local, chrome\.storage\.session\]/);
+  assert.match(worker, /LOGIN_SYNC_OUTCOME_UNKNOWN/);
+  assert.match(popup, /document\.createElement\('details'\)/);
   assert.match(popup, /timeoutMs: shouldOpen \? PROFILE_OPEN_REQUEST_TIMEOUT_MS : PROFILE_CLOSE_REQUEST_TIMEOUT_MS/);
-  assert.match(popup, /timeoutMs: SESSION_TRANSFER_REQUEST_TIMEOUT_MS/);
+  assert.match(worker, /'Idempotency-Key': job\.id/);
+  assert.match(worker, /stage: 'polling_manager'/);
+  assert.match(worker, /SESSION_OPERATION_POST_REQUEST_TIMEOUT_MS/);
+  assert.match(worker, /SESSION_OPERATION_GET_REQUEST_TIMEOUT_MS/);
   assert.doesNotMatch(source, /登录态已同步并验证/);
-  assert.match(popup, /\/session`/);
+  assert.match(worker, /\/session`/);
   assert.doesNotMatch(source, /chrome\.storage\.local\.set\(\{[^}]*cookies/is);
   assert.doesNotMatch(source, /console\.(?:log|info|debug|warn|error)/);
 });
@@ -66,6 +108,9 @@ test('extension request deadlines exceed every corresponding Manager operation d
     SESSION_TRANSFER_REQUEST_TIMEOUT_MS >
     TASK_SERVICE_DEADLINES.sessionImportWorstCaseMs
   );
+  assert.ok(SESSION_OPERATION_POST_REQUEST_TIMEOUT_MS < 30_000);
+  assert.ok(SESSION_OPERATION_GET_REQUEST_TIMEOUT_MS < 30_000);
+  assert.ok(SESSION_OPERATION_TOTAL_TIMEOUT_MS < 5 * 60_000);
 });
 
 test('extension pairing requires a Manager-authorized one-time code', async () => {
@@ -79,7 +124,7 @@ test('extension pairing requires a Manager-authorized one-time code', async () =
   assert.match(html, /maxlength="96"/);
   assert.match(source, /X-Taskmaster-Pairing-Code/);
   assert.match(source, /pairingCode/);
-  assert.match(source, /fetchAndVerifyManagerIdentity/);
+  assert.match(worker, /fetchAndVerifyManagerIdentity/);
   assert.match(identitySource, /trustedManagerFetch/);
   assert.match(identitySource, /Authorization: `Bearer \$\{token\}`/);
   assert.match(worker, /TRUSTED_CONTEXTS/);
@@ -145,6 +190,10 @@ test('dashboard manages profiles and tasks with refresh, cancel, and same-origin
   assert.match(source, /showTaskResult\(task\)/);
   assert.match(source, /sessionStorage\.setItem\(TOKEN_KEY/);
   assert.match(source, /history\.replaceState/);
-  assert.doesNotMatch(source, /localStorage/);
+  assert.doesNotMatch(source, /localStorage\.(?:setItem|getItem)/);
+  assert.match(source, /login-sites/);
+  assert.match(source, /Cookie 已过期/);
+  assert.match(source, /earliestExpiryAt/);
+  assert.match(source, /loginSitesUnreadable/);
   assert.doesNotMatch(source, /console\.(?:log|info|debug|warn|error)/);
 });

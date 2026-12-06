@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { startManager } from '../src/manager.mjs';
+import { closeProfileBrowserSession } from '../src/runtime/profile-worker.mjs';
 import { createTaskService } from '../src/runtime/task-service.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -52,13 +53,14 @@ async function startSessionFixture() {
   return {
     server,
     origin: `http://${SESSION_FIXTURE_HOST}:${address.port}`,
+    alternateOrigin: `http://localhost:${address.port}`,
     async close() {
       await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     }
   };
 }
 
-test('the real MV3 panel pairs, manages a Playwright Profile, and opens a scoped Dashboard', {
+test('the real MV3 panel keeps syncing after popup close, manages a Profile, and opens a scoped Dashboard', {
   skip: process.env.TASKMASTER_REAL_BROWSER !== '1',
   timeout: 180_000
 }, async (t) => {
@@ -66,7 +68,10 @@ test('the real MV3 panel pairs, manages a Playwright Profile, and opens a scoped
   const fixture = await startSessionFixture();
   let manager;
   let browser;
+  let destinationVerify;
+  let importFailure = null;
   t.after(async () => {
+    await closeProfileBrowserSession(destinationVerify, 2_000).catch(() => {});
     await browser?.close().catch(() => {});
     const profiles = manager
       ? await api(manager, '/v1/profiles').catch(() => ({ profiles: [] }))
@@ -85,18 +90,25 @@ test('the real MV3 panel pairs, manages a Playwright Profile, and opens a scoped
     dataDir: path.join(root, 'manager'),
     dashboardDir: path.join(ROOT, 'dashboard'),
     taskServiceFactory(taskOptions) {
-      return createTaskService(taskOptions);
+      const service = createTaskService(taskOptions);
+      const importSession = service.importSession.bind(service);
+      return {
+        ...service,
+        async importSession(...args) {
+          try {
+            return await importSession(...args);
+          } catch (error) {
+            importFailure = { code: error?.code, message: error?.message, stack: error?.stack };
+            throw error;
+          }
+        }
+      };
     }
   });
 
-  const permissionPattern = `http://${SESSION_FIXTURE_HOST}/*`;
   const extensionPath = path.join(root, 'extension-under-test');
   const extensionProfilePath = path.join(root, 'extension-profile');
   await cp(path.join(ROOT, 'extension'), extensionPath, { recursive: true });
-  const manifestPath = path.join(extensionPath, 'manifest.json');
-  const initialManifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-  initialManifest.host_permissions.push(permissionPattern);
-  await writeFile(manifestPath, `${JSON.stringify(initialManifest, null, 2)}\n`);
   browser = await chromium.launchPersistentContext(extensionProfilePath, {
     channel: 'chromium',
     headless: true,
@@ -185,52 +197,40 @@ test('the real MV3 panel pairs, manages a Playwright Profile, and opens a scoped
   });
   await destinationSeed.close();
 
-  // Headless Chromium cannot confirm an optional-host permission prompt from
-  // an action popup. The isolated extension copy starts with the fixture host
-  // required, then is relaunched after that host is downgraded to its existing
-  // optional permission. Chromium retains the user-equivalent grant and the
-  // production sync must revoke it. Production source files are not changed.
-  await browser.close();
-  browser = null;
-  const optionalManifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-  optionalManifest.host_permissions = optionalManifest.host_permissions
-    .filter((pattern) => pattern !== permissionPattern);
-  await writeFile(manifestPath, `${JSON.stringify(optionalManifest, null, 2)}\n`);
-  browser = await chromium.launchPersistentContext(extensionProfilePath, {
-    channel: 'chromium',
-    headless: true,
-    args: [
-      `--disable-extensions-except=${extensionPath}`,
-      `--load-extension=${extensionPath}`
-    ]
-  });
-  [worker] = browser.serviceWorkers();
-  if (!worker) worker = await browser.waitForEvent('serviceworker');
-  assert.equal(new URL(worker.url()).host, extensionId);
-  popup = await browser.newPage();
-  popup.on('pageerror', (error) => popupErrors.push(error.message));
-  popup.on('console', (message) => {
-    if (message.type() === 'error') popupErrors.push(message.text());
-  });
-  await popup.goto(`chrome-extension://${extensionId}/popup.html`);
-  await poll(async () => (await popup.locator('#connection-label').textContent()) === '已连接');
-  row = popup.locator('.profile-row').filter({ hasText: profileName });
-  await row.waitFor();
-  assert.equal(await popup.evaluate(
-    (pattern) => chrome.permissions.contains({ origins: [pattern] }),
-    permissionPattern
-  ), true);
-
   // This is an ordinary HTTP tab in the extension browser. The real popup
   // uses chrome.cookies, chrome.scripting, identity verification, and Manager
-  // session import; only the invisible permission prompt was pre-authorized.
+  // session import through the user-clicked control-plane action.
   const sourceSite = await browser.newPage();
   await sourceSite.goto(`${fixture.origin}/private/source-account`);
-  await sourceSite.evaluate(() => {
+  await sourceSite.evaluate(async () => {
     document.cookie = 'new_account=new-cookie-value; Path=/; SameSite=Lax';
     document.cookie = 'new_path=new-path-cookie-value; Path=/private; SameSite=Lax';
     localStorage.clear();
     localStorage.setItem('new-account', 'new-storage-value');
+    sessionStorage.clear();
+    sessionStorage.setItem('source-tab', 'session-storage-value');
+    await new Promise((resolve, reject) => {
+      const request = indexedDB.open('taskmaster-auth', 1);
+      request.onerror = () => reject(request.error);
+      request.onupgradeneeded = () => request.result.createObjectStore('sessions');
+      request.onsuccess = () => {
+        const database = request.result;
+        const transaction = database.transaction('sessions', 'readwrite');
+        const value = {
+          token: 'indexed-db-value',
+          issuedAt: new Date('2030-01-02T03:04:05.000Z'),
+          bytes: new Uint8Array([3, 1, 4]),
+          roles: new Set(['reader', 'writer'])
+        };
+        value.self = value;
+        transaction.objectStore('sessions').put(value, 'current');
+        transaction.onerror = () => reject(transaction.error);
+        transaction.oncomplete = () => {
+          database.close();
+          resolve();
+        };
+      };
+    });
   });
   await sourceSite.bringToFront();
   await popup.reload({ waitUntil: 'domcontentloaded' });
@@ -244,22 +244,375 @@ test('the real MV3 panel pairs, manages a Playwright Profile, and opens a scoped
     })))}`;
     throw error;
   }
+  const sourceTab = await popup.evaluate(async (url) => {
+    const tabs = await chrome.tabs.query({});
+    const tab = tabs.find((item) => item.url === url);
+    return { tabId: tab?.id, url: tab?.url };
+  }, `${fixture.origin}/private/source-account`);
+  assert.equal(Number.isInteger(sourceTab.tabId), true, JSON.stringify(sourceTab));
+  const secondPopup = await browser.newPage();
+  await secondPopup.goto(`chrome-extension://${extensionId}/popup.html`);
+  await poll(async () => (await secondPopup.locator('#connection-label').textContent()) === '已连接');
+  const concurrentMessage = {
+    type: 'start-login-sync',
+    profileId: 'missing-profile-for-reservation-test',
+    site: sourceTab
+  };
+  const concurrentResponses = await Promise.all([
+    popup.evaluate((message) => chrome.runtime.sendMessage(message), concurrentMessage),
+    secondPopup.evaluate((message) => chrome.runtime.sendMessage(message), concurrentMessage)
+  ]);
+  const acceptedResponses = concurrentResponses.filter((response) => response?.accepted === true);
+  const busyResponses = concurrentResponses.filter((response) => response?.error?.code === 'LOGIN_SYNC_BUSY');
+  assert.equal(acceptedResponses.length, 1, JSON.stringify(concurrentResponses));
+  assert.equal(busyResponses.length, 1, JSON.stringify(concurrentResponses));
+  const firstFailedJob = await poll(async () => popup.evaluate(async () => {
+    const stored = await chrome.storage.session.get('loginSyncJob');
+    return stored.loginSyncJob?.state === 'failed' ? stored.loginSyncJob : null;
+  }));
+  assert.equal(firstFailedJob.id, acceptedResponses[0].job.id);
+  await popup.waitForTimeout(50);
+  const retryAfterFailure = await popup.evaluate(
+    (message) => chrome.runtime.sendMessage(message),
+    concurrentMessage
+  );
+  assert.equal(retryAfterFailure.accepted, true, JSON.stringify(retryAfterFailure));
+  assert.notEqual(retryAfterFailure.job.id, firstFailedJob.id);
+  await poll(async () => popup.evaluate(async (jobId) => {
+    const stored = await chrome.storage.session.get('loginSyncJob');
+    return stored.loginSyncJob?.id === jobId && stored.loginSyncJob.state === 'failed';
+  }, retryAfterFailure.job.id));
+  await secondPopup.close();
+  await sourceSite.bringToFront();
+  await popup.reload({ waitUntil: 'domcontentloaded' });
+  await poll(async () => (await popup.locator('#current-origin').textContent()) === fixture.origin);
   await popup.locator('#session-profile').selectOption(profile.id);
-  assert.equal(await popup.evaluate(
-    (pattern) => chrome.permissions.contains({ origins: [pattern] }),
-    permissionPattern
-  ), true);
-  await popup.getByRole('button', { name: '授权并同步当前网站', exact: true }).click();
-  await poll(async () => (await popup.locator('#status-message').textContent())?.includes('登录态已导入'), 60_000);
-  assert.equal(await popup.evaluate(
-    (pattern) => chrome.permissions.contains({ origins: [pattern] }),
-    permissionPattern
-  ), false);
+  await popup.getByRole('button', { name: '完整同步当前网站', exact: true }).click();
+  await popup.close();
+  popup = null;
+  let loginSites;
+  try {
+    loginSites = await poll(async () => {
+      const payload = await api(manager, `/v1/profiles/${encodeURIComponent(profile.id)}/login-sites`);
+      return payload.loginSites?.length ? payload : null;
+    }, 60_000);
+  } catch (error) {
+    error.message += ` transfer=${JSON.stringify({
+      errors: popupErrors,
+      importFailure
+    })}`;
+    throw error;
+  }
+  popup = await browser.newPage();
+  popup.on('pageerror', (error) => popupErrors.push(error.message));
+  popup.on('console', (message) => {
+    if (message.type() === 'error') popupErrors.push(message.text());
+  });
+  await popup.goto(`chrome-extension://${extensionId}/popup.html`);
+  await poll(async () => (await popup.locator('#connection-label').textContent()) === '已连接');
+  await poll(async () => (await popup.locator('#status-message').textContent())?.includes('登录数据已'));
+  const extensionStorage = await popup.evaluate(async () => ({
+    local: await chrome.storage.local.get(null),
+    session: await chrome.storage.session.get(null)
+  }));
+  const persistedExtensionState = JSON.stringify(extensionStorage);
+  for (const secret of [
+    'new-cookie-value',
+    'new-path-cookie-value',
+    'new-storage-value',
+    'session-storage-value',
+    'indexed-db-value'
+  ]) {
+    assert.equal(persistedExtensionState.includes(secret), false, `extension storage leaked ${secret}`);
+  }
+  assert.equal(extensionStorage.session.loginSyncJob.state, 'succeeded');
+  assert.equal(extensionStorage.session.loginSyncJob.origin, fixture.origin);
+  assert.equal(
+    extensionStorage.session.loginSyncJob.site.url,
+    fixture.origin
+  );
+  assert.equal(extensionStorage.session.loginSyncJob.result.cookieCount, 2);
+  row = popup.locator('.profile-row').filter({ hasText: profileName });
+  await row.waitFor();
+  const profileItem = popup.locator('.profile-item').filter({ hasText: profileName });
+  await profileItem.locator('.login-sites summary').click();
+  assert.match(await profileItem.locator('.login-sites').innerText(), /Cookie 与网页存储已捕获/);
+  assert.equal(await profileItem.locator('.login-sites').evaluate((details) => details.open), true);
+  await popup.locator('#refresh-profiles').click();
+  const refreshedProfileItem = popup.locator('.profile-item').filter({ hasText: profileName });
+  await poll(async () => (
+    await refreshedProfileItem.locator('.login-sites').evaluate((details) => details.open)
+  ));
+  assert.match(await popup.locator('.notice').textContent(), /服务端仍可随时撤销登录/);
+
+  // One persistent Profile may hold multiple independently refreshable site
+  // families. A second real origin must not overwrite the first site's Vault.
+  const secondSourceSite = await browser.newPage();
+  await secondSourceSite.goto(`${fixture.alternateOrigin}/second-account`);
+  await secondSourceSite.evaluate(() => {
+    document.cookie = 'second_account=secondary-cookie-value; Path=/; SameSite=Lax';
+    localStorage.setItem('second-account', 'secondary-storage-value');
+  });
+  await secondSourceSite.bringToFront();
+  await popup.reload({ waitUntil: 'domcontentloaded' });
+  await poll(async () => (await popup.locator('#current-origin').textContent()) === fixture.alternateOrigin);
+  await popup.locator('#session-profile').selectOption(profile.id);
+  await popup.getByRole('button', { name: '完整同步当前网站', exact: true }).click();
+  await popup.close();
+  popup = null;
+  loginSites = await poll(async () => {
+    const payload = await api(manager, `/v1/profiles/${encodeURIComponent(profile.id)}/login-sites`);
+    return payload.loginSites?.length === 2 ? payload : null;
+  }, 60_000);
+  assert.deepEqual(
+    loginSites.loginSites.map((site) => site.origin).sort(),
+    [fixture.origin, fixture.alternateOrigin].sort()
+  );
+  popup = await browser.newPage();
+  popup.on('pageerror', (error) => popupErrors.push(error.message));
+  popup.on('console', (message) => {
+    if (message.type() === 'error') popupErrors.push(message.text());
+  });
+  await popup.goto(`chrome-extension://${extensionId}/popup.html`);
+  await poll(async () => (await popup.locator('#connection-label').textContent()) === '已连接');
+  const twoSiteProfile = popup.locator('.profile-item').filter({ hasText: profileName });
+  assert.match(await twoSiteProfile.locator('.login-sites summary').textContent(), /登录态 2/u);
+  await twoSiteProfile.locator('.login-sites summary').click();
+  assert.match(await twoSiteProfile.locator('.login-sites').innerText(), /127\.0\.0\.1/u);
+  assert.match(await twoSiteProfile.locator('.login-sites').innerText(), /localhost/u);
+  const afterSecondSyncStorage = JSON.stringify(await popup.evaluate(async () => ({
+    local: await chrome.storage.local.get(null),
+    session: await chrome.storage.session.get(null)
+  })));
+  assert.equal(afterSecondSyncStorage.includes('secondary-cookie-value'), false);
+  assert.equal(afterSecondSyncStorage.includes('secondary-storage-value'), false);
+  await secondSourceSite.close();
+
+  // Chrome's ordinary cookies query intentionally omits CHIPS. Prove the
+  // extension's all-partitions query sees a partition whose top-level site is
+  // unrelated to the cookie domain, while the cookie-domain scope still keeps
+  // an outside site's partition out of the transfer.
+  const chipsOrigin = 'https://www.chips.example.test';
+  await browser.route(`${chipsOrigin}/**`, (route) => route.fulfill({
+    status: 200,
+    contentType: 'text/html; charset=utf-8',
+    body: '<!doctype html><meta charset="utf-8"><title>CHIPS source</title>'
+  }));
+  const chipsSourceSite = await browser.newPage();
+  await chipsSourceSite.goto(`${chipsOrigin}/private/source-account`);
+  const chipsSeed = await popup.evaluate(async ({ chipsOrigin: origin }) => {
+    const expirationDate = Date.now() / 1000 + 86_400;
+    const common = {
+      url: `${origin}/private/source-account`,
+      domain: '.example.test',
+      path: '/private',
+      secure: true,
+      sameSite: 'no_restriction',
+      expirationDate
+    };
+    const ordinary = await chrome.cookies.set({
+      ...common,
+      name: 'chips_ordinary',
+      value: 'chips-ordinary-secret'
+    });
+    const unrelatedTopLevelPartition = await chrome.cookies.set({
+      ...common,
+      name: 'chips_unrelated_top_level',
+      value: 'chips-partition-secret',
+      partitionKey: {
+        topLevelSite: 'https://unrelated.test',
+        hasCrossSiteAncestor: true
+      }
+    });
+    await chrome.cookies.set({
+      url: 'https://www.outside.test/',
+      domain: '.outside.test',
+      path: '/',
+      secure: true,
+      sameSite: 'no_restriction',
+      expirationDate,
+      name: 'outside_partition',
+      value: 'outside-partition-secret',
+      partitionKey: {
+        topLevelSite: 'https://example.test',
+        hasCrossSiteAncestor: true
+      }
+    });
+    return {
+      ordinary,
+      unrelatedTopLevelPartition,
+      ordinaryQuery: await chrome.cookies.getAll({ domain: 'example.test' }),
+      allPartitionsQuery: await chrome.cookies.getAll({
+        domain: 'example.test',
+        partitionKey: {}
+      })
+    };
+  }, { chipsOrigin });
+  assert.deepEqual(chipsSeed.ordinaryQuery.map((cookie) => cookie.name), ['chips_ordinary']);
+  assert.deepEqual(
+    chipsSeed.allPartitionsQuery.map((cookie) => cookie.name).sort(),
+    ['chips_ordinary', 'chips_unrelated_top_level']
+  );
+  assert.equal(
+    chipsSeed.unrelatedTopLevelPartition.partitionKey.topLevelSite,
+    'https://unrelated.test'
+  );
+  await chipsSourceSite.bringToFront();
+  await popup.reload({ waitUntil: 'domcontentloaded' });
+  await poll(async () => (await popup.locator('#current-origin').textContent()) === chipsOrigin);
+  await popup.locator('#session-profile').selectOption(profile.id);
+  await popup.getByRole('button', { name: '完整同步当前网站', exact: true }).click();
+  await popup.close();
+  popup = null;
+  loginSites = await poll(async () => {
+    const payload = await api(manager, `/v1/profiles/${encodeURIComponent(profile.id)}/login-sites`);
+    return payload.loginSites?.length === 3 ? payload : null;
+  }, 60_000);
+  let chipsLoginSite = loginSites.loginSites.find((site) => site.origin === chipsOrigin);
+  assert.equal(chipsLoginSite.scopeDomain, 'example.test');
+  assert.equal(chipsLoginSite.cookieCount, 2);
+  popup = await browser.newPage();
+  popup.on('pageerror', (error) => popupErrors.push(error.message));
+  popup.on('console', (message) => {
+    if (message.type() === 'error') popupErrors.push(message.text());
+  });
+  await popup.goto(`chrome-extension://${extensionId}/popup.html`);
+  await poll(async () => (await popup.locator('#connection-label').textContent()) === '已连接');
+  const chipsJob = await poll(async () => popup.evaluate(async () => {
+    const stored = await chrome.storage.session.get('loginSyncJob');
+    return stored.loginSyncJob?.state === 'succeeded' ? stored.loginSyncJob : null;
+  }));
+  assert.equal(chipsJob.site.url, chipsOrigin);
+  assert.equal(chipsJob.result.cookieCount, 2);
+
+  destinationVerify = await chromium.launchPersistentContext(internalProfile.userDataDir, {
+    channel: 'chromium',
+    headless: true
+  });
+  const importedChips = (await destinationVerify.cookies()).filter((cookie) => (
+    cookie.domain.replace(/^\./, '').endsWith('example.test') &&
+    cookie.name.startsWith('chips_')
+  ));
+  assert.deepEqual(
+    importedChips.map((cookie) => cookie.name).sort(),
+    ['chips_ordinary', 'chips_unrelated_top_level']
+  );
+  const importedPartition = importedChips.find((cookie) => cookie.name === 'chips_unrelated_top_level');
+  assert.equal(importedPartition.partitionKey, 'https://unrelated.test');
+  assert.ok(
+    Math.abs(importedPartition.expires - chipsSeed.unrelatedTopLevelPartition.expirationDate) < 2,
+    JSON.stringify({ imported: importedPartition.expires, source: chipsSeed.unrelatedTopLevelPartition.expirationDate })
+  );
+  assert.equal((await destinationVerify.cookies()).some((cookie) => cookie.name === 'outside_partition'), false);
+  assert.equal(await closeProfileBrowserSession(destinationVerify, 5_000), true);
+  destinationVerify = null;
+
+  // Refresh from the saved row after the broad domain cookies disappear. The
+  // pending row must carry example.test all the way into the background job;
+  // otherwise a root-page refresh would silently narrow to www.chips.example.test.
+  await popup.evaluate(async ({ chipsOrigin: origin }) => {
+    await chrome.cookies.remove({
+      url: `${origin}/private/source-account`,
+      name: 'chips_ordinary'
+    });
+    await chrome.cookies.remove({
+      url: `${origin}/private/source-account`,
+      name: 'chips_unrelated_top_level',
+      partitionKey: {
+        topLevelSite: 'https://unrelated.test',
+        hasCrossSiteAncestor: true
+      }
+    });
+    await chrome.cookies.set({
+      url: `${origin}/`,
+      name: 'chips_host_refresh',
+      value: 'chips-host-refresh-secret',
+      path: '/',
+      secure: true,
+      sameSite: 'no_restriction',
+      expirationDate: Date.now() / 1000 + 86_400
+    });
+  }, { chipsOrigin });
+  await poll(async () => {
+    const list = await api(manager, '/v1/profiles');
+    return list.profiles.find((item) => item.id === profile.id)?.state === 'idle';
+  });
+  const unrelatedSite = await browser.newPage();
+  await unrelatedSite.goto('data:text/html,<title>Unrelated site</title>');
+  await unrelatedSite.bringToFront();
+  await popup.reload({ waitUntil: 'domcontentloaded' });
+  await poll(async () => (await popup.locator('#connection-label').textContent()) === '已连接');
+  const refreshItem = popup.locator('.profile-item').filter({ hasText: profileName });
+  await refreshItem.locator('.login-sites summary').click();
+  const openChipsButton = refreshItem.locator('.login-site').filter({ hasText: chipsLoginSite.host })
+    .getByRole('button', { name: '打开', exact: true });
+  assert.equal(await openChipsButton.isEnabled(), true, JSON.stringify({
+    message: await popup.locator('#status-message').textContent(),
+    panel: await refreshItem.innerText(),
+    profiles: (await api(manager, '/v1/profiles')).profiles
+  }));
+  const openedSitePromise = browser.waitForEvent('page');
+  await openChipsButton.click();
+  const openedSite = await openedSitePromise;
+  await openedSite.waitForLoadState('domcontentloaded');
+  await openedSite.bringToFront();
+  await popup.reload({ waitUntil: 'domcontentloaded' });
+  await poll(async () => (await popup.locator('#current-origin').textContent()) === chipsOrigin);
+  await poll(async () => (await popup.locator('#status-message').textContent())?.includes('已选中'));
+  assert.equal(await popup.locator('#session-profile').inputValue(), profile.id);
+  const pendingRefresh = await popup.evaluate(() => chrome.storage.session.get('pendingLoginRefresh'));
+  assert.equal(pendingRefresh.pendingLoginRefresh.profileId, profile.id);
+  assert.equal(pendingRefresh.pendingLoginRefresh.scopeDomain, 'example.test');
+  await popup.getByRole('button', { name: '完整同步当前网站', exact: true }).click();
+  const refreshJob = await popup.evaluate(() => chrome.storage.session.get('loginSyncJob'));
+  assert.equal(refreshJob.loginSyncJob.expectedScopeDomain, 'example.test');
+  await popup.close();
+  popup = null;
+  const completedRefreshJob = await poll(async () => worker.evaluate(async () => {
+    const stored = await chrome.storage.session.get('loginSyncJob');
+    return stored.loginSyncJob?.state === 'succeeded' ? stored.loginSyncJob : null;
+  }), 60_000);
+  assert.equal(completedRefreshJob.expectedScopeDomain, 'example.test');
+  assert.equal(completedRefreshJob.result.cookieCount, 1);
+  loginSites = await api(manager, `/v1/profiles/${encodeURIComponent(profile.id)}/login-sites`);
+  const refreshedChipsSites = loginSites.loginSites.filter((site) => site.origin === chipsOrigin);
+  assert.equal(refreshedChipsSites.length, 1);
+  [chipsLoginSite] = refreshedChipsSites;
+  assert.equal(chipsLoginSite.scopeDomain, 'example.test');
+  assert.equal(chipsLoginSite.cookieCount, 1);
+  await api(
+    manager,
+    `/v1/profiles/${encodeURIComponent(profile.id)}/login-sites/${encodeURIComponent(chipsLoginSite.id)}`,
+    { method: 'DELETE' }
+  );
+  await unrelatedSite.close();
+  await openedSite.close();
+  await chipsSourceSite.close();
+  loginSites = await poll(async () => {
+    const payload = await api(manager, `/v1/profiles/${encodeURIComponent(profile.id)}/login-sites`);
+    return payload.loginSites?.length === 2 ? payload : null;
+  });
+  popup = await browser.newPage();
+  popup.on('pageerror', (error) => popupErrors.push(error.message));
+  popup.on('console', (message) => {
+    if (message.type() === 'error') popupErrors.push(message.text());
+  });
+  await popup.goto(`chrome-extension://${extensionId}/popup.html`);
+  await poll(async () => (await popup.locator('#connection-label').textContent()) === '已连接');
+  row = popup.locator('.profile-row').filter({ hasText: profileName });
   profile = await manager.profileStore.get(profile.id);
   assert.equal(profile.state, 'idle');
   assert.equal(profile.lease, null);
+  const primaryLoginSite = loginSites.loginSites.find((site) => site.origin === fixture.origin);
+  assert.equal(primaryLoginSite.sessionStorageCount, 1);
+  assert.equal(primaryLoginSite.indexedDbCount, 1);
+  assert.equal(
+    primaryLoginSite.coverage.includes('indexedDB'),
+    true,
+    JSON.stringify(primaryLoginSite)
+  );
 
-  const destinationVerify = await chromium.launchPersistentContext(internalProfile.userDataDir, {
+  destinationVerify = await chromium.launchPersistentContext(internalProfile.userDataDir, {
     channel: 'chromium',
     headless: true
   });
@@ -274,15 +627,53 @@ test('the real MV3 panel pairs, manages a Playwright Profile, and opens a scoped
       return [key, localStorage.getItem(key)];
     })
   ));
-  assert.deepEqual(
-    destinationCookies.map((cookie) => [cookie.name, cookie.value, cookie.path]).sort(),
-    [
-      ['new_account', 'new-cookie-value', '/'],
-      ['new_path', 'new-path-cookie-value', '/private']
-    ]
-  );
+  const destinationIndexedDb = await destinationVerifyPage.evaluate(() => new Promise((resolve, reject) => {
+    const request = indexedDB.open('taskmaster-auth');
+    request.onerror = () => reject(request.error);
+    request.onblocked = () => reject(new Error('destination IndexedDB open blocked'));
+    request.onupgradeneeded = () => reject(new Error('destination IndexedDB was not imported'));
+    request.onsuccess = () => {
+      const database = request.result;
+      try {
+        const transaction = database.transaction('sessions', 'readonly');
+        const get = transaction.objectStore('sessions').get('current');
+        get.onerror = () => reject(get.error);
+        let output;
+        get.onsuccess = () => {
+          const value = get.result;
+          output = {
+            token: value.token,
+            issuedAt: value.issuedAt.toISOString(),
+            bytes: [...value.bytes],
+            roles: [...value.roles],
+            cyclePreserved: value.self === value
+          };
+        };
+        transaction.onerror = () => reject(transaction.error);
+        transaction.oncomplete = () => {
+          database.close();
+          resolve(output);
+        };
+      } catch (error) {
+        database.close();
+        reject(error);
+      };
+    };
+  }));
+  // Browser-session cookies intentionally remain session cookies. A raw
+  // Chromium launch bypasses Task Master and therefore does not receive the
+  // encrypted vault replay that every normal Profile/task launch performs.
+  assert.deepEqual(destinationCookies, []);
   assert.deepEqual(destinationStorage, { 'new-account': 'new-storage-value' });
-  await destinationVerify.close();
+  assert.deepEqual(destinationIndexedDb, {
+    token: 'indexed-db-value',
+    issuedAt: '2030-01-02T03:04:05.000Z',
+    bytes: [3, 1, 4],
+    roles: ['reader', 'writer'],
+    cyclePreserved: true
+  });
+  assert.equal(await closeProfileBrowserSession(destinationVerify, 5_000), true);
+  destinationVerify = null;
 
   await row.locator('select').selectOption('human');
   profile = await poll(async () => {
@@ -305,6 +696,10 @@ test('the real MV3 panel pairs, manages a Playwright Profile, and opens a scoped
     return list.profiles.find((item) => item.id === profile.id)?.state === 'open';
   });
   await popup.locator('#refresh-profiles').click();
+  assert.equal(
+    await popup.locator('#session-profile option').filter({ hasText: profileName }).isDisabled(),
+    true
+  );
   row = popup.locator('.profile-row').filter({ hasText: profileName });
   const closeButton = row.getByRole('button', { name: '关闭', exact: true });
   try {

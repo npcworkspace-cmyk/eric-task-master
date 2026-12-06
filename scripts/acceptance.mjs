@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -37,6 +38,35 @@ async function api(baseUrl, pathname, {
     });
   }
   return payload;
+}
+
+async function waitForSessionImport(baseUrl, token, origin, submission, timeoutMs = 90_000) {
+  const deadline = Date.now() + timeoutMs;
+  let operation = submission?.operation;
+  const statusUrl = submission?.statusUrl;
+  if (!statusUrl || typeof statusUrl !== 'string') {
+    throw Object.assign(new Error('Session import did not return a status URL'), {
+      code: 'SESSION_IMPORT_STATUS_URL_MISSING'
+    });
+  }
+  while (Date.now() < deadline) {
+    if (operation?.state === 'succeeded') return operation.result;
+    if (operation?.state === 'failed' || operation?.state === 'outcome_unknown') {
+      throw Object.assign(new Error(`Session import ended in ${operation.state}`), {
+        code: operation?.error?.code || 'SESSION_IMPORT_FAILED',
+        operation
+      });
+    }
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    ({ operation } = await api(baseUrl, statusUrl, {
+      token,
+      headers: { Origin: origin }
+    }));
+  }
+  throw Object.assign(new Error('Session import did not finish in time'), {
+    code: 'SESSION_IMPORT_TIMEOUT',
+    operation
+  });
 }
 
 async function fixtureServer() {
@@ -208,11 +238,14 @@ export async function runAcceptance({ baseUrl, token, stateDir } = {}) {
 
     const fixtureOrigin = new URL(fixture.url).origin;
     const secretMarker = 'secret-must-not-echo';
-    const imported = await api(baseUrl, `/v1/profiles/${encodeURIComponent(profile.id)}/session`, {
+    const submittedImport = await api(baseUrl, `/v1/profiles/${encodeURIComponent(profile.id)}/session`, {
       method: 'POST',
       token: paired.token,
-      headers: { Origin: extensionOrigin },
-      timeoutMs: 60_000,
+      headers: {
+        Origin: extensionOrigin,
+        'Idempotency-Key': randomUUID()
+      },
+      timeoutMs: 20_000,
       body: {
         origin: fixtureOrigin,
         cookies: [{
@@ -240,13 +273,22 @@ export async function runAcceptance({ baseUrl, token, stateDir } = {}) {
         source: { extensionId: 'ignored-by-manager', tabUrl: fixtureOrigin }
       }
     });
+    const imported = await waitForSessionImport(
+      baseUrl,
+      paired.token,
+      extensionOrigin,
+      submittedImport
+    );
     add(
       'session bridge privacy and import',
       imported.status === 'partial' &&
       imported.verification === 'storage_replaced_not_login_verified' &&
       imported.cookieCount === 2 &&
       imported.localStorageCount === 1 &&
-      imported.sessionCookieRetentionHours === 12 &&
+      imported.sessionStorageCount === 0 &&
+      imported.indexedDbCount === 0 &&
+      !Object.hasOwn(imported, 'sessionCookieRetentionHours') &&
+      imported.loginSite?.cookieState === 'session_only' &&
       !JSON.stringify(imported).includes(secretMarker)
     );
 

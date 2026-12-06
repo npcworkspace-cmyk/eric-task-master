@@ -37,6 +37,34 @@ const profile = {
   lease: { token: 'do-not-return' }
 };
 
+const loginSite = {
+  id: 'login_fixture',
+  origin: 'https://example.com',
+  scopeDomain: 'example.com',
+  host: 'example.com',
+  cookieState: 'expiring_soon',
+  cookieCount: 3,
+  sessionCookieCount: 1,
+  persistentCookieCount: 2,
+  expiredCookieCount: 0,
+  expiringSoonCookieCount: 1,
+  originCount: 1,
+  localStorageCount: 2,
+  sessionStorageCount: 1,
+  indexedDbCount: 1,
+  earliestExpiryAt: '2026-08-26T00:00:00.000Z',
+  latestExpiryAt: '2026-09-01T00:00:00.000Z',
+  coverage: ['cookies', 'localStorage', 'sessionStorage', 'indexedDB'],
+  capturedAt: '2026-08-24T00:00:00.000Z',
+  updatedAt: '2026-08-25T00:00:00.000Z',
+  lastAppliedAt: '2026-08-25T00:01:00.000Z',
+  lastVerifiedAt: null,
+  verification: 'unverified',
+  cookies: [{ name: 'reddit_session', value: 'do-not-return' }],
+  localStorage: [{ key: 'access_token', value: 'do-not-return' }],
+  secret: 'do-not-return'
+};
+
 const client = {
   async getStatus() {
     return {
@@ -49,6 +77,7 @@ const client = {
     };
   },
   async listProfiles() { return [profile]; },
+  async listProfileLoginSites() { return [loginSite]; },
   async createProfile(input) { return { ...profile, name: input.name }; },
   async updateProfile(_profileId, patch) { return { ...profile, ...patch }; },
   async openProfile() { return profile; },

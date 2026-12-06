@@ -26,6 +26,8 @@ If registration reports `registered_pending_restart`, ask the user to reload tha
 - choose `persistent` for login state or recurring account work;
 - choose `ephemeral` for no-login temporary work. It starts clean for every task and retains no browser state after cleanup. It cannot receive session transfer or be opened manually.
 
+Do not ask the user to log in again inside Playwright before trying the built-in bridge. For a persistent Profile, the extension can copy the active site's reusable login state from the user's already signed-in Chromium browser with one user click. One Profile may keep multiple sites and refresh them independently. Call `taskmaster_profiles_login_sites` with the selected `profileId` to inspect each site's expiry, counts, capture coverage, and verification timestamps; this tool never returns Cookie or browser-storage values. Read [references/profiles-and-sessions.md](references/profiles-and-sessions.md) when account state matters.
+
 An Agent-created Profile is private to that stable Agent client ID by default. Set `access: "shared"` only when the user explicitly wants other registered local Agents to use the same browser state. Sharing a Profile never shares task status, results, or artifacts.
 
 Treat one registered MCP client ID as one local Agent principal. Different registered hosts/client IDs are isolated; parallel conversations using the same host registration intentionally share that principal's task ledger. Use a distinct registration/client ID when strict tenant separation is required.

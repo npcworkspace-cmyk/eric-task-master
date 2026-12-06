@@ -72,6 +72,16 @@ test('HTTP client matches the scoped Manager task and artifact APIs', async (t) 
   const status = await client.getStatus();
   assert.equal(status.service, 'eric-task-master');
 
+  const profile = await client.createProfile({ name: 'MCP login metadata fixture', headless: true });
+  assert.deepEqual(await client.listProfileLoginSites(profile.id), []);
+  const otherAgent = new HttpTaskMasterClient({
+    baseUrl: manager.baseUrl,
+    stateDir: manager.dataDir,
+    clientId: 'mcp.manager.other',
+    clientName: 'Other MCP Manager fixture'
+  });
+  await assert.rejects(otherAgent.listProfileLoginSites(profile.id), { code: 'PROFILE_ACCESS_DENIED' });
+
   const taskTypes = await client.listTaskTypes();
   assert.equal(taskTypes[0].name, 'fixture.read');
   assert.equal(calls.find((entry) => entry[0] === 'types')[1].clientId, 'mcp.manager.fixture');
@@ -92,4 +102,5 @@ test('HTTP client matches the scoped Manager task and artifact APIs', async (t) 
 
   assert.deepEqual(await client.listArtifacts(task.id), []);
   assert.equal(calls.find((entry) => entry[0] === 'artifacts')[2].clientId, 'mcp.manager.fixture');
+  await manager.profileStore.remove(profile.id);
 });

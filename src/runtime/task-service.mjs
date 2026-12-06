@@ -8,6 +8,7 @@ import { redactSensitiveText, redactSensitiveValue } from '../lib/redaction.mjs'
 import { isReservedAgentClientId } from '../lib/principal.mjs';
 import { TaskTypeRegistry } from '../lib/task-type-registry.mjs';
 import { removeCleanupReceipt, verifyCleanupReceipt } from '../lib/cleanup-receipt.mjs';
+import { SessionImportOperationStore } from '../lib/session-import-operation-store.mjs';
 import { SESSION_IMPORT_DEADLINES } from './session-import-deadlines.mjs';
 
 const TASK_WORKER = fileURLToPath(new URL('./task-worker.mjs', import.meta.url));
@@ -37,6 +38,9 @@ const PROFILE_CLEANUP_QUEUE_REASON = 'Waiting for confirmed Profile cleanup';
 const PROFILE_BUSY_QUEUE_REASON = 'Waiting for Profile to become idle';
 const CLEANUP_RECONCILE_INTERVAL_MS = 2_000;
 const CLEANUP_RECONCILE_GRACE_MS = 60_000;
+const SESSION_IMPORT_OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const SESSION_IMPORT_FINGERPRINT = /^[a-f0-9]{64}$/u;
+const TERMINAL_SESSION_IMPORT_STATES = new Set(['succeeded', 'failed', 'outcome_unknown']);
 
 export const TASK_SERVICE_DEADLINES = Object.freeze({
   workerCleanupGraceMs: 30_000,
@@ -258,6 +262,41 @@ function requestHash(value) {
   return createHash('sha256').update(JSON.stringify(stableValue(value))).digest('hex');
 }
 
+function sessionImportIdentity(options = {}) {
+  const operationId = typeof options.operationId === 'string'
+    ? options.operationId.toLowerCase()
+    : '';
+  if (!SESSION_IMPORT_OPERATION_ID.test(operationId)) {
+    throw new TaskServiceError('SESSION_IMPORT_OPERATION_ID_INVALID', 'Session import operationId must be a UUID');
+  }
+  const requesterId = options.requesterId;
+  if (
+    typeof requesterId !== 'string' || requesterId.length < 1 || requesterId.length > 256 ||
+    /[\u0000-\u001f\u007f]/u.test(requesterId)
+  ) {
+    throw new TaskServiceError('SESSION_IMPORT_REQUESTER_INVALID', 'Session import requesterId is invalid');
+  }
+  const bundleFingerprint = options.bundleFingerprint;
+  if (typeof bundleFingerprint !== 'string' || !SESSION_IMPORT_FINGERPRINT.test(bundleFingerprint)) {
+    throw new TaskServiceError(
+      'SESSION_IMPORT_FINGERPRINT_INVALID',
+      'Session import bundleFingerprint must be a HMAC-SHA256 digest'
+    );
+  }
+  return { operationId, requesterId, bundleFingerprint };
+}
+
+function sessionImportOwnerId(profileId, { operationId, requesterId }) {
+  const digest = createHash('sha256')
+    .update(requesterId, 'utf8')
+    .update('\0')
+    .update(profileId, 'utf8')
+    .update('\0')
+    .update(operationId, 'utf8')
+    .digest('hex');
+  return `session-import:${digest}`;
+}
+
 function encodeCursor(task) {
   return Buffer.from(JSON.stringify({ id: task.id }), 'utf8').toString('base64url');
 }
@@ -385,6 +424,35 @@ export function sendChildMessageConfirmed(child, message) {
   });
 }
 
+async function prepareSessionImportWorker(child, config, timeoutMs) {
+  let finish;
+  const ready = new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => complete(false), timeoutMs);
+    const onMessage = (message) => {
+      if (message?.type === 'ready') complete(true);
+    };
+    const onUnavailable = () => complete(false);
+    const complete = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off?.('message', onMessage);
+      child.off?.('error', onUnavailable);
+      child.off?.('exit', onUnavailable);
+      resolve(value);
+    };
+    finish = complete;
+    child.on('message', onMessage);
+    child.once('error', onUnavailable);
+    child.once('exit', onUnavailable);
+  });
+  if (!(await sendChildMessageConfirmed(child, { type: 'prepare', config }))) {
+    finish(false);
+  }
+  return ready;
+}
+
 async function atomicJson(filePath, value) {
   const temporaryPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   await writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
@@ -427,6 +495,8 @@ function defaultProcessAlive(pid) {
 export function createTaskService({
   stateDir,
   profileStore,
+  loginStateVault = null,
+  sessionImportOperationStore = null,
   workerFactory = defaultWorkerFactory,
   heartbeatTimeoutMs = HEARTBEAT_TIMEOUT_MS,
   profileLeaseRenewalMs = 20_000,
@@ -460,6 +530,17 @@ export function createTaskService({
   if (!stateDir) throw new TypeError('stateDir is required');
   if (!profileStore?.get || !profileStore?.acquireLease || !profileStore?.releaseLease) {
     throw new TypeError('profileStore with get/acquireLease/releaseLease is required');
+  }
+  if (
+    loginStateVault !== null &&
+    (
+      typeof loginStateVault.restore !== 'function' ||
+      typeof loginStateVault.markApplied !== 'function' ||
+      typeof loginStateVault.prepareImport !== 'function' ||
+      typeof loginStateVault.settleImport !== 'function'
+    )
+  ) {
+    throw new TypeError('loginStateVault must implement restore, prepareImport, settleImport, and markApplied');
   }
   if (artifactValidationHook !== null && typeof artifactValidationHook !== 'function') {
     throw new TypeError('artifactValidationHook must be a function when provided');
@@ -507,11 +588,35 @@ export function createTaskService({
 
   const root = path.resolve(stateDir);
   const cleanupReceiptsRoot = path.join(path.dirname(root), 'cleanup-receipts');
+  const operationStore = sessionImportOperationStore || new SessionImportOperationStore({
+    filePath: path.join(path.dirname(root), 'session-import-operations.json')
+  });
   const tasks = new Map();
+
+  async function profileForLaunch(profile) {
+    if (loginStateVault === null || (profile.kind || 'persistent') !== 'persistent') return profile;
+    const loginStates = (await loginStateVault.restore(profile)).map((site) => ({
+      id: site.id,
+      origin: site.origin,
+      scopeDomain: site.scopeDomain,
+      updatedAt: site.updatedAt,
+      cookies: Array.isArray(site.cookies) ? site.cookies : [],
+      sessionStorage: Array.isArray(site.sessionStorage) ? site.sessionStorage : [],
+      originSnapshots: Array.isArray(site.originSnapshots)
+        ? site.originSnapshots.map((snapshot) => ({
+            origin: snapshot.origin,
+            sessionStorage: Array.isArray(snapshot.sessionStorage) ? snapshot.sessionStorage : []
+          }))
+        : []
+    }));
+    return loginStates.length ? { ...profile, loginStates } : profile;
+  }
   const children = new Map();
   const openProfiles = new Map();
   const openingProfiles = new Map();
   const activeSessionImports = new Map();
+  const sessionImportRunners = new Map();
+  const sessionImportWorkers = new Map();
   const persistChains = new Map();
   const cleanupReconcileTails = new Map();
   const artifactDigestCache = new Map();
@@ -523,6 +628,7 @@ export function createTaskService({
     seedTypes: seedTaskTypes
   });
   let createTail = Promise.resolve();
+  let sessionImportCreateTail = Promise.resolve();
   let queueTail = Promise.resolve();
   let cleanupReconcileTimer = null;
   let closing = false;
@@ -538,6 +644,120 @@ export function createTaskService({
         503
       );
     }
+  }
+
+  function persistSessionImportOperation(operation, patch = {}) {
+    return operationStore.upsert({
+      operationId: operation.operationId,
+      profileId: operation.profileId,
+      requesterId: operation.requesterId,
+      bundleFingerprint: operation.bundleFingerprint,
+      ...patch
+    });
+  }
+
+  function sessionImportCounts(value = {}) {
+    return {
+      cookieCount: Number(value.cookieCount) || 0,
+      localStorageCount: Number(value.localStorageCount) || 0,
+      sessionStorageCount: Number(value.sessionStorageCount) || 0,
+      indexedDbCount: Number(value.indexedDbCount) || 0
+    };
+  }
+
+  function sessionImportErrorCode(error, fallback = 'SESSION_IMPORT_FAILED') {
+    const code = String(error?.code || fallback).toUpperCase().replace(/[^A-Z0-9_]/gu, '_').slice(0, 64);
+    return /^[A-Z][A-Z0-9_]{0,63}$/u.test(code) ? code : fallback;
+  }
+
+  function publicSessionImportOperation(record) {
+    const operation = {
+      operationId: record.operationId,
+      profileId: record.profileId,
+      state: TERMINAL_SESSION_IMPORT_STATES.has(record.state) || ['queued', 'running'].includes(record.state)
+        ? record.state
+        : 'outcome_unknown',
+      stage: record.stage,
+      createdAt: record.createdAt,
+      updatedAt: record.updatedAt,
+      ...(record.startedAt ? { startedAt: record.startedAt } : {}),
+      ...(record.completedAt ? { completedAt: record.completedAt } : {}),
+      ...(record.error ? { error: record.error } : {})
+    };
+    if (record.state === 'succeeded') {
+      const counts = sessionImportCounts(record.counts);
+      operation.result = {
+        status: record.verification === 'verified' ? 'verified' : 'partial',
+        ...counts,
+        ...(record.loginSite ? { loginSite: record.loginSite } : {}),
+        verification: record.verification || 'storage_replaced_not_login_verified',
+        message: record.verification === 'verified'
+          ? 'Session was imported and verified'
+          : 'Session material was imported; account login still requires site-level verification'
+      };
+    }
+    return operation;
+  }
+
+  async function reconcileSessionImportOperationRecord(record, identity) {
+    if (TERMINAL_SESSION_IMPORT_STATES.has(record?.state) || loginStateVault === null) {
+      return publicSessionImportOperation(record);
+    }
+    let profile;
+    let journal;
+    try {
+      profile = await profileStore.get(identity.profileId);
+      journal = await loginStateVault.inspectImportJournal(profile);
+    } catch {
+      return publicSessionImportOperation(record);
+    }
+    const settled = journal?.lastImport;
+    if (
+      !settled || settled.operationId !== identity.operationId ||
+      settled.requesterId !== identity.requesterId ||
+      (identity.bundleFingerprint && settled.bundleFingerprint !== identity.bundleFingerprint)
+    ) {
+      return publicSessionImportOperation(record);
+    }
+    if (profile.lease?.ownerId === settled.ownerId) {
+      if (profile.lease.cleanupRequired === true && !(await processAlive(profile.lease.pid))) {
+        await reconcileSessionCleanup(profile).catch(() => false);
+        const refreshed = await operationStore.get(identity.operationId).catch(() => null);
+        if (TERMINAL_SESSION_IMPORT_STATES.has(refreshed?.state)) {
+          return publicSessionImportOperation(refreshed);
+        }
+        profile = await profileStore.get(identity.profileId).catch(() => profile);
+      }
+      if (profile.lease?.ownerId === settled.ownerId) return publicSessionImportOperation(record);
+    }
+    const operation = {
+      operationId: settled.operationId,
+      profileId: identity.profileId,
+      requesterId: settled.requesterId,
+      bundleFingerprint: settled.bundleFingerprint,
+      ownerId: settled.ownerId
+    };
+    const state = settled.outcome === 'committed' ? 'succeeded' : 'failed';
+    let loginSite = null;
+    if (state === 'succeeded' && settled.targetSiteId) {
+      loginSite = (await loginStateVault.list(profile).catch(() => []))
+        .find((site) => site.id === settled.targetSiteId) || null;
+    }
+    const patch = {
+      state,
+      stage: state === 'succeeded' ? 'completed' : 'rolled_back',
+      completedAt: settled.settledAt || nowIso(),
+      counts: sessionImportCounts(settled.publicSummary),
+      verification: state === 'succeeded' ? 'storage_replaced_not_login_verified' : 'unverified',
+      loginSite,
+      error: state === 'succeeded' ? null : { code: 'SESSION_IMPORT_INTERRUPTED' }
+    };
+    const persisted = await persistSessionImportOperation(operation, patch).catch(() => null);
+    return publicSessionImportOperation(persisted || {
+      ...record,
+      ...patch,
+      updatedAt: nowIso()
+    });
   }
 
   function taskCleanupReceiptPath(task) {
@@ -596,19 +816,64 @@ export function createTaskService({
     if (!lease || !/^session-import:/u.test(lease.ownerId || '')) return false;
     if (await processAlive(lease.pid)) return false;
     const receiptPath = sessionCleanupReceiptPath(lease.ownerId);
-    const confirmed = await verifyCleanupReceipt(receiptPath, {
-      kind: 'session',
-      profileId: profile.id,
-      ownerId: lease.ownerId,
-      workerPid: lease.pid
-    });
-    if (!confirmed) {
+    let outcome = null;
+    for (const candidate of ['committed', 'rolled_back']) {
+      const confirmed = await verifyCleanupReceipt(receiptPath, {
+        kind: 'session',
+        profileId: profile.id,
+        ownerId: lease.ownerId,
+        workerPid: lease.pid,
+        outcome: candidate
+      });
+      if (confirmed) {
+        outcome = candidate;
+        break;
+      }
+    }
+    if (!outcome) {
       await markCleanupUnknown(profile.id, lease.ownerId);
       return false;
+    }
+    let journalOperation = null;
+    if (loginStateVault !== null) {
+      try {
+        const journal = typeof loginStateVault.inspectImportJournal === 'function'
+          ? await loginStateVault.inspectImportJournal(profile)
+          : null;
+        const entry = journal?.pendingImport?.ownerId === lease.ownerId
+          ? journal.pendingImport
+          : journal?.lastImport?.ownerId === lease.ownerId
+            ? journal.lastImport
+            : null;
+        if (entry?.operationId && entry?.requesterId && entry?.bundleFingerprint) {
+          journalOperation = {
+            operationId: entry.operationId,
+            profileId: profile.id,
+            requesterId: entry.requesterId,
+            bundleFingerprint: entry.bundleFingerprint,
+            ownerId: lease.ownerId,
+            counts: entry.publicSummary
+          };
+        }
+        await loginStateVault.settleImport(profile, lease.ownerId, outcome);
+      } catch {
+        await markCleanupUnknown(profile.id, lease.ownerId);
+        return false;
+      }
     }
     if (!(await profileStore.releaseLease(profile.id, lease.ownerId, { cleanupConfirmed: true }))) {
       await markCleanupUnknown(profile.id, lease.ownerId);
       return false;
+    }
+    if (journalOperation) {
+      await persistSessionImportOperation(journalOperation, {
+        state: outcome === 'committed' ? 'succeeded' : 'failed',
+        stage: outcome === 'committed' ? 'completed' : 'rolled_back',
+        completedAt: nowIso(),
+        counts: sessionImportCounts(journalOperation.counts),
+        verification: outcome === 'committed' ? 'storage_replaced_not_login_verified' : 'unverified',
+        error: outcome === 'committed' ? null : { code: 'SESSION_IMPORT_INTERRUPTED' }
+      });
     }
     await removeCleanupReceipt(receiptPath).catch(() => {});
     return true;
@@ -736,10 +1001,171 @@ export function createTaskService({
     return true;
   }
 
+  async function recoverSessionImportOperations() {
+    if (
+      loginStateVault === null ||
+      typeof loginStateVault.inspectImportJournal !== 'function' ||
+      typeof profileStore.list !== 'function'
+    ) return;
+    const recoveredIds = new Set();
+    const resumable = [];
+    for (let profile of await profileStore.list()) {
+      if ((profile.kind || 'persistent') === 'ephemeral') continue;
+      let journal;
+      try {
+        journal = await loginStateVault.inspectImportJournal(profile);
+      } catch {
+        continue;
+      }
+      const entry = journal.pendingImport || journal.lastImport;
+      if (!entry?.operationId || !entry?.requesterId || !entry?.bundleFingerprint) continue;
+      recoveredIds.add(entry.operationId);
+      const operation = {
+        operationId: entry.operationId,
+        profileId: profile.id,
+        requesterId: entry.requesterId,
+        bundleFingerprint: entry.bundleFingerprint,
+        ownerId: entry.ownerId,
+        counts: entry.publicSummary
+      };
+      const expectedOwner = sessionImportOwnerId(profile.id, operation);
+      if (expectedOwner !== entry.ownerId) {
+        await markCleanupUnknown(profile.id, profile.lease?.ownerId || entry.ownerId);
+        continue;
+      }
+      const authorization = await operationStore.authorize({
+        operationId: operation.operationId,
+        profileId: operation.profileId,
+        requesterId: operation.requesterId,
+        bundleFingerprint: operation.bundleFingerprint
+      });
+      if (authorization.found && (!authorization.authorized || !authorization.sameBundle)) {
+        await markCleanupUnknown(profile.id, entry.ownerId);
+        continue;
+      }
+
+      if (journal.pendingImport) {
+        if (!authorization.found) {
+          await persistSessionImportOperation(operation, {
+            state: profile.lease?.cleanupRequired === true ? 'running' : 'queued',
+            stage: profile.lease?.cleanupRequired === true ? 'importing' : 'vault_prepared',
+            counts: sessionImportCounts(entry.publicSummary),
+            verification: 'unverified',
+            error: null
+          });
+        }
+        profile = await profileStore.get(profile.id);
+        if (!profile.lease || profile.lease.ownerId !== entry.ownerId) {
+          if (!profile.lease) {
+            await profileStore.acquireLease(profile.id, entry.ownerId, {
+              pid: process.pid,
+              ttlMs: sessionImportTimeoutMs + 60_000,
+              cleanupRequired: true
+            }).catch(() => {});
+            await markCleanupUnknown(profile.id, entry.ownerId);
+          }
+          await persistSessionImportOperation(operation, {
+            state: 'outcome_unknown',
+            stage: 'cleanup_unknown',
+            completedAt: nowIso(),
+            error: { code: 'SESSION_IMPORT_RESERVATION_LOST' }
+          });
+          continue;
+        }
+        if (profile.lease.cleanupRequired === true) {
+          if (!(await processAlive(profile.lease.pid))) {
+            await reconcileSessionCleanup(profile);
+          }
+          continue;
+        }
+        await profileStore.acquireLease(profile.id, entry.ownerId, {
+          pid: process.pid,
+          ttlMs: sessionImportTimeoutMs + effectiveSessionImportCleanupGraceMs +
+            (2 * sessionImportHardKillGraceMs) + 60_000,
+          cleanupRequired: false
+        });
+        await persistSessionImportOperation(operation, {
+          state: 'queued',
+          stage: 'vault_prepared',
+          counts: sessionImportCounts(entry.publicSummary),
+          verification: 'unverified',
+          error: null
+        });
+        resumable.push(operation);
+        continue;
+      }
+
+      let current = await profileStore.get(profile.id);
+      if (current.lease?.ownerId === entry.ownerId) {
+        if (current.lease.cleanupRequired === true && !(await processAlive(current.lease.pid))) {
+          await reconcileSessionCleanup(current);
+          current = await profileStore.get(profile.id);
+        } else if (current.lease.cleanupRequired !== true) {
+          await profileStore.releaseLease(profile.id, entry.ownerId, { cleanupConfirmed: true });
+          current = await profileStore.get(profile.id);
+        }
+      }
+      if (!current.lease || current.lease.ownerId !== entry.ownerId) {
+        await persistSessionImportOperation(operation, {
+          state: entry.outcome === 'committed' ? 'succeeded' : 'failed',
+          stage: entry.outcome === 'committed' ? 'completed' : 'rolled_back',
+          completedAt: entry.settledAt || nowIso(),
+          counts: sessionImportCounts(entry.publicSummary),
+          verification: entry.outcome === 'committed'
+            ? 'storage_replaced_not_login_verified'
+            : 'unverified',
+          error: entry.outcome === 'committed' ? null : { code: 'SESSION_IMPORT_INTERRUPTED' }
+        });
+      }
+    }
+
+    if (typeof operationStore.inspectInternal === 'function') {
+      for (const record of await operationStore.inspectInternal()) {
+        if (TERMINAL_SESSION_IMPORT_STATES.has(record.state) || recoveredIds.has(record.operationId)) continue;
+        const operation = {
+          operationId: record.operationId,
+          profileId: record.profileId,
+          requesterId: record.internalRequesterId,
+          bundleFingerprint: record.internalBundleFingerprint
+        };
+        const profile = await profileStore.get(record.profileId).catch(() => null);
+        const ownerId = sessionImportOwnerId(record.profileId, operation);
+        let reservationOnly = false;
+        if (profile?.lease?.ownerId === ownerId && profile.lease.cleanupRequired !== true) {
+          reservationOnly = await profileStore.releaseLease(
+            record.profileId,
+            ownerId,
+            { cleanupConfirmed: true }
+          ).catch(() => false);
+        } else if (profile?.lease?.ownerId === ownerId) {
+          await markCleanupUnknown(record.profileId, ownerId);
+        } else if (profile && !profile.lease) {
+          await profileStore.acquireLease(record.profileId, ownerId, {
+            pid: process.pid,
+            ttlMs: sessionImportTimeoutMs + 60_000,
+            cleanupRequired: true
+          }).catch(() => {});
+          await markCleanupUnknown(record.profileId, ownerId);
+        }
+        await persistSessionImportOperation(operation, {
+          state: reservationOnly ? 'failed' : 'outcome_unknown',
+          stage: reservationOnly ? 'acceptance_incomplete' : 'cleanup_unknown',
+          completedAt: nowIso(),
+          error: reservationOnly
+            ? { code: 'SESSION_IMPORT_ACCEPTANCE_INCOMPLETE', retryable: true }
+            : { code: 'SESSION_IMPORT_OUTCOME_UNKNOWN' }
+        });
+      }
+    }
+    for (const operation of resumable) void launchSessionImportRunner(operation);
+  }
+
   async function initialize() {
     await mkdir(root, { recursive: true, mode: 0o700 });
     await mkdir(cleanupReceiptsRoot, { recursive: true, mode: 0o700 });
     await registry.list();
+    await operationStore.init();
+    await recoverSessionImportOperations();
     await reconcileProfileCleanups();
     const entries = await readdir(root, { withFileTypes: true });
     for (const entry of entries) {
@@ -1349,6 +1775,17 @@ export function createTaskService({
       child.on('message', (message) => {
       if (!entry.attached) return;
       if (!message || typeof message !== 'object') return;
+      if (message.type === 'login-states-applied' && loginStateVault !== null) {
+        const ids = Array.isArray(message.ids)
+          ? message.ids.filter((id) => /^login_[a-f0-9]{24}$/u.test(id)).slice(0, 256)
+          : [];
+        if (ids.length) {
+          void profileStore.get(task.profileId)
+            .then((profile) => loginStateVault.markApplied(profile, ids))
+            .catch(() => {});
+        }
+        return;
+      }
       if (message.type === 'heartbeat') {
         if (TERMINAL_TASK_STATES.has(task.state)) {
           scheduleForcedStop(task, entry);
@@ -1747,11 +2184,12 @@ export function createTaskService({
       if (task.state === 'cancelled') {
         throw new TaskServiceError('TASK_LAUNCH_CANCELLED', 'Queued task was cancelled before its start command', 409);
       }
+      const launchProfile = await profileForLaunch(profile);
       startSent = await sendChildMessageConfirmed(child, {
         type: 'start',
         config: {
           taskId: task.id,
-          profile,
+          profile: launchProfile,
           modulePath: task.modulePath,
           input: clone(task.input),
           behavior: task.behavior,
@@ -2882,32 +3320,228 @@ export function createTaskService({
     return registry.describe(name);
   }
 
-  async function importSession(profileId, bundle) {
+  function launchSessionImportRunner(operation) {
+    const existing = sessionImportRunners.get(operation.operationId);
+    if (existing) return existing;
+    const runner = Promise.resolve()
+      .then(() => runSessionImportOperation(operation))
+      .catch(async (error) => {
+        const current = await operationStore.get(operation.operationId).catch(() => null);
+        if (!TERMINAL_SESSION_IMPORT_STATES.has(current?.state)) {
+          await persistSessionImportOperation(operation, {
+            state: 'outcome_unknown',
+            stage: 'cleanup_unknown',
+            completedAt: nowIso(),
+            error: { code: sessionImportErrorCode(error) }
+          }).catch(() => {});
+        }
+      })
+      .finally(() => {
+        if (sessionImportRunners.get(operation.operationId) === runner) {
+          sessionImportRunners.delete(operation.operationId);
+        }
+      });
+    sessionImportRunners.set(operation.operationId, runner);
+    return runner;
+  }
+
+  async function startSessionImport(profileId, bundle, options = {}) {
     await ready;
     requireServiceOpen();
-    let profile = await profileStore.get(profileId);
-    profile = await reconcileAnyCleanup(profile);
-    if ((profile.kind || 'persistent') === 'ephemeral') {
+    if (Array.isArray(bundle?.coverage) && bundle.coverage.includes('indexedDB_partial')) {
       throw new TaskServiceError(
-        'EPHEMERAL_PROFILE_SESSION_UNSUPPORTED',
-        'Ephemeral Profiles never accept or retain browser sessions',
+        'SESSION_IMPORT_INDEXEDDB_PARTIAL',
+        'Session import requires a complete IndexedDB snapshot before any Profile state is changed',
+        422
+      );
+    }
+    if (
+      loginStateVault === null ||
+      typeof loginStateVault.readPreparedImport !== 'function' ||
+      typeof loginStateVault.inspectImportJournal !== 'function'
+    ) {
+      throw new TaskServiceError(
+        'SESSION_IMPORT_VAULT_UNAVAILABLE',
+        'Asynchronous session import requires the encrypted login-state Vault',
+        500
+      );
+    }
+    const identity = sessionImportIdentity(options);
+    let accepted;
+    const createOperation = sessionImportCreateTail.catch(() => {}).then(async () => {
+      const authorization = await operationStore.authorize({
+        profileId,
+        ...identity
+      });
+      if (authorization.found) {
+        if (!authorization.authorized) {
+          throw new TaskServiceError('SESSION_IMPORT_OPERATION_NOT_FOUND', 'Session import operation was not found', 404);
+        }
+        if (!authorization.sameBundle) {
+          throw new TaskServiceError(
+            'SESSION_IMPORT_IDEMPOTENCY_CONFLICT',
+            'operationId is already bound to a different session bundle',
+            409
+          );
+        }
+        return {
+          record: authorization.record,
+          operation: null,
+          publicRecord: await reconcileSessionImportOperationRecord(authorization.record, {
+            profileId,
+            ...identity
+          })
+        };
+      }
+
+      let profile = await profileStore.get(profileId);
+      profile = await reconcileAnyCleanup(profile);
+      if ((profile.kind || 'persistent') === 'ephemeral') {
+        throw new TaskServiceError(
+          'EPHEMERAL_PROFILE_SESSION_UNSUPPORTED',
+          'Ephemeral Profiles never accept or retain browser sessions',
+          409
+        );
+      }
+      if (profile.state !== 'idle' || profile.lease) {
+        throw new TaskServiceError('PROFILE_IN_USE', 'Target profile must be idle before session import', 409);
+      }
+      const ownerId = sessionImportOwnerId(profileId, identity);
+      const operation = { profileId, ownerId, ...identity };
+      await profileStore.acquireLease(profileId, ownerId, {
+        pid: process.pid,
+        ttlMs: sessionImportTimeoutMs + effectiveSessionImportCleanupGraceMs +
+          (2 * sessionImportHardKillGraceMs) + 60_000,
+        cleanupRequired: false
+      });
+      let vaultPrepared = false;
+      try {
+        const loginSite = await loginStateVault.prepareImport(profile, ownerId, bundle, {
+          verification: 'unverified',
+          ...identity
+        });
+        vaultPrepared = true;
+        const record = await persistSessionImportOperation(operation, {
+          state: 'queued',
+          stage: 'vault_prepared',
+          counts: sessionImportCounts({
+            cookieCount: bundle?.cookies?.length,
+            localStorageCount: bundle?.localStorage?.length,
+            sessionStorageCount: bundle?.sessionStorage?.length,
+            indexedDbCount: bundle?.indexedDB?.length
+          }),
+          verification: 'unverified',
+          loginSite,
+          error: null
+        });
+        return { record, operation: { ...operation, loginSite } };
+      } catch (error) {
+        let rollbackSettled = !vaultPrepared;
+        if (vaultPrepared) {
+          try {
+            await loginStateVault.settleImport(profile, ownerId, 'rolled_back');
+            rollbackSettled = true;
+          } catch {
+            await markCleanupUnknown(profileId, ownerId);
+            throw new TaskServiceError(
+              'LOGIN_STATE_VAULT_SETTLEMENT_FAILED',
+              'Session import acceptance failed and its encrypted Vault journal could not be rolled back',
+              500
+            );
+          }
+        }
+        if (rollbackSettled) {
+          await profileStore.releaseLease(profileId, ownerId, { cleanupConfirmed: true }).catch(() => {});
+        }
+        throw error;
+      }
+    });
+    sessionImportCreateTail = createOperation.catch(() => {});
+    accepted = await createOperation;
+    if (accepted.operation) void launchSessionImportRunner(accepted.operation);
+    return accepted.publicRecord || publicSessionImportOperation(accepted.record);
+  }
+
+  async function getSessionImportOperation(profileId, options = {}) {
+    await ready;
+    const operationId = typeof options.operationId === 'string' ? options.operationId.toLowerCase() : '';
+    const requesterId = options.requesterId;
+    if (!SESSION_IMPORT_OPERATION_ID.test(operationId)) {
+      throw new TaskServiceError('SESSION_IMPORT_OPERATION_ID_INVALID', 'Session import operationId must be a UUID');
+    }
+    if (
+      typeof requesterId !== 'string' || requesterId.length < 1 || requesterId.length > 256 ||
+      /[\u0000-\u001f\u007f]/u.test(requesterId)
+    ) {
+      throw new TaskServiceError('SESSION_IMPORT_REQUESTER_INVALID', 'Session import requesterId is invalid');
+    }
+    const authorization = await operationStore.authorize({ operationId, profileId, requesterId });
+    if (!authorization.authorized) {
+      throw new TaskServiceError('SESSION_IMPORT_OPERATION_NOT_FOUND', 'Session import operation was not found', 404);
+    }
+    return reconcileSessionImportOperationRecord(authorization.record, {
+      operationId,
+      profileId,
+      requesterId
+    });
+  }
+
+  async function importSession(profileId, bundle) {
+    const operationId = randomUUID();
+    const requesterId = 'legacy-sync';
+    await startSessionImport(profileId, bundle, {
+      operationId,
+      requesterId,
+      bundleFingerprint: requestHash(bundle)
+    });
+    const deadline = Date.now() + TASK_SERVICE_DEADLINES.sessionImportWorstCaseMs + 5_000;
+    while (Date.now() < deadline) {
+      const operation = await getSessionImportOperation(profileId, { operationId, requesterId });
+      if (operation.state === 'succeeded') {
+        return operation.result;
+      }
+      if (operation.state === 'failed') {
+        throw new TaskServiceError(
+          operation.error?.code || 'SESSION_IMPORT_FAILED',
+          'Session import failed and the previous browser state was restored',
+          500
+        );
+      }
+      if (operation.state === 'outcome_unknown') {
+        throw new TaskServiceError(
+          operation.error?.code || 'SESSION_IMPORT_CLEANUP_UNCONFIRMED',
+          'Session import outcome could not be proven; the Profile remains blocked',
+          500
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new TaskServiceError('SESSION_IMPORT_TIMEOUT', 'Session import timed out', 504);
+  }
+
+  async function runSessionImportOperation(operation) {
+    const { profileId, operationId, ownerId } = operation;
+    let profile = await profileStore.get(profileId);
+    if (profile.lease?.ownerId !== ownerId) {
+      throw new TaskServiceError(
+        'SESSION_IMPORT_RESERVATION_LOST',
+        'Session import reservation is no longer held by this operation',
         409
       );
     }
-    if (profile.state !== 'idle' || profile.lease) {
-      throw new TaskServiceError('PROFILE_IN_USE', 'Target profile must be idle before session import', 409);
-    }
-    const ownerId = `session-import:${randomUUID().replaceAll('-', '')}`;
     const cleanupReceiptPath = sessionCleanupReceiptPath(ownerId);
     await rm(cleanupReceiptPath, { force: true });
+    let bundle = null;
     let child = null;
-    let leaseAcquired = false;
+    let leaseAcquired = true;
     let workerExited = false;
     let workerExit = null;
     let hardKilled = false;
     let cleanupHandled = false;
     let workerTerminationHandled = false;
     let importSent = false;
+    let vaultPrepared = false;
+    let loginSite = operation.loginSite || null;
     let resolveExit;
     const exitPromise = new Promise((resolve) => { resolveExit = resolve; });
     try {
@@ -2921,19 +3555,21 @@ export function createTaskService({
       ) {
         throw new TaskServiceError('SESSION_IMPORT_WORKER_INVALID', 'Session import worker could not be initialized', 500);
       }
+      sessionImportWorkers.set(operationId, child);
       child.once('exit', (code, signal) => {
         workerExited = true;
         workerExit = { code, signal: signal || null };
         resolveExit(workerExit);
       });
-      await profileStore.acquireLease(profileId, ownerId, {
-        pid: child.pid,
-        ttlMs: sessionImportTimeoutMs + effectiveSessionImportCleanupGraceMs +
-          (2 * sessionImportHardKillGraceMs) + 60_000,
-        cleanupRequired: true
-      });
-      leaseAcquired = true;
+      if (closing) {
+        throw new TaskServiceError(
+          'SERVICE_CLOSING',
+          'Task service is stopping before this session import can open a browser',
+          503
+        );
+      }
       activeSessionImports.set(profileId, ownerId);
+      vaultPrepared = loginStateVault !== null;
       let finishTerminal;
       const terminalPromise = new Promise((resolve) => {
         let terminalSettled = false;
@@ -2968,19 +3604,63 @@ export function createTaskService({
         }
       });
       if (!workerExited) {
+        await persistSessionImportOperation(operation, {
+          state: 'running',
+          stage: 'worker_starting',
+          startedAt: operation.startedAt || nowIso(),
+          error: null
+        });
+        const workerReady = await prepareSessionImportWorker(child, {
+          operationId,
+          ownerId,
+          profileId,
+          cleanupReceiptPath,
+          cleanupReceipt: { kind: 'session', profileId, ownerId }
+        }, Math.min(sessionImportTimeoutMs, 10_000));
+        if (!workerReady) {
+          send(child, { type: 'cancel' });
+          finishTerminal({
+            kind: 'worker-error',
+            error: new TaskServiceError(
+              'SESSION_IMPORT_WORKER_NOT_READY',
+              'Session import worker did not complete its safe startup handshake',
+              500
+            )
+          });
+        } else {
+          await profileStore.acquireLease(profileId, ownerId, {
+            pid: child.pid,
+            ttlMs: sessionImportTimeoutMs + effectiveSessionImportCleanupGraceMs +
+              (2 * sessionImportHardKillGraceMs) + 60_000,
+            cleanupRequired: true
+          });
+          profile = await profileStore.get(profileId);
+          await persistSessionImportOperation(operation, {
+            state: 'running',
+            stage: 'worker_ready',
+            startedAt: operation.startedAt || nowIso()
+          });
+          bundle = await loginStateVault.readPreparedImport(profile, ownerId);
+        }
+      }
+      if (!workerExited && bundle) {
         importSent = await sendChildMessageConfirmed(child, {
           type: 'import',
           config: {
             profile,
-            bundle,
-            cleanupReceiptPath,
-            cleanupReceipt: { kind: 'session', profileId, ownerId }
+            bundle
           }
         });
         if (!importSent) {
           finishTerminal({
             kind: 'worker-error',
             error: new TaskServiceError('SESSION_IMPORT_SEND_FAILED', 'Session import worker is unavailable', 500)
+          });
+        } else {
+          await persistSessionImportOperation(operation, {
+            state: 'running',
+            stage: 'importing',
+            startedAt: operation.startedAt || nowIso()
           });
         }
       }
@@ -3004,6 +3684,7 @@ export function createTaskService({
           ? ['rolled_back']
           : ['committed', 'rolled_back'];
       let receiptConfirmed = false;
+      let receiptOutcome = null;
       if (workerExited && !hardKilled && rawErrorCode !== 'SESSION_IMPORT_ROLLBACK_FAILED') {
         for (const outcome of expectedOutcomes) {
           receiptConfirmed = await verifyCleanupReceipt(cleanupReceiptPath, {
@@ -3013,14 +3694,34 @@ export function createTaskService({
             workerPid: child.pid,
             outcome
           });
-          if (receiptConfirmed) break;
+          if (receiptConfirmed) {
+            receiptOutcome = outcome;
+            break;
+          }
+        }
+      }
+      if (vaultPrepared && receiptConfirmed) {
+        try {
+          await loginStateVault.settleImport(profile, ownerId, receiptOutcome);
+          vaultPrepared = false;
+          if (receiptOutcome === 'rolled_back') loginSite = null;
+        } catch {
+          // Keep the receipt and durable journal so a later reconciliation can
+          // retry. Releasing this Profile would expose split browser/Vault state.
+          receiptConfirmed = false;
+          await markCleanupUnknown(profileId, ownerId);
+          cleanupHandled = true;
+          throw new TaskServiceError(
+            'LOGIN_STATE_VAULT_SETTLEMENT_FAILED',
+            'Session import browser cleanup was verified but its login-state journal could not be settled',
+            500
+          );
         }
       }
       if (receiptConfirmed) {
         receiptConfirmed = await profileStore.releaseLease(profileId, ownerId, {
           cleanupConfirmed: true
         }).catch(() => false);
-        if (receiptConfirmed) await removeCleanupReceipt(cleanupReceiptPath).catch(() => {});
       }
       if (!receiptConfirmed) await markCleanupUnknown(profileId, ownerId);
       cleanupHandled = true;
@@ -3034,11 +3735,13 @@ export function createTaskService({
           );
         }
         const result = terminal.result || {};
-        return {
+        const response = {
           status: result.status === 'verified' ? 'verified' : 'partial',
           cookieCount: Number(result.cookieCount) || 0,
           localStorageCount: Number(result.localStorageCount) || 0,
-          sessionCookieRetentionHours: Number(result.sessionCookieRetentionHours) || 0,
+          sessionStorageCount: Number(result.sessionStorageCount) || 0,
+          indexedDbCount: Number(result.indexedDbCount) || 0,
+          ...(loginSite ? { loginSite } : {}),
           verification: typeof result.verification === 'string'
             ? result.verification
             : 'storage_replaced_not_login_verified',
@@ -3046,27 +3749,66 @@ export function createTaskService({
             ? 'Session was imported and verified'
             : 'Session material was imported; account login still requires site-level verification'
         };
+        await persistSessionImportOperation(operation, {
+          state: 'succeeded',
+          stage: 'completed',
+          completedAt: nowIso(),
+          counts: sessionImportCounts(response),
+          verification: response.verification,
+          loginSite: response.loginSite || null,
+          error: null
+        });
+        await removeCleanupReceipt(cleanupReceiptPath).catch(() => {});
+        return response;
       }
+      let terminalError;
       if (terminal.kind === 'error') {
         if (terminal.timeoutRequested && rawErrorCode !== 'SESSION_IMPORT_ROLLBACK_FAILED') {
-          throw new TaskServiceError('SESSION_IMPORT_TIMEOUT', 'Session import timed out', 504);
+          terminalError = new TaskServiceError('SESSION_IMPORT_TIMEOUT', 'Session import timed out', 504);
+        } else {
+          terminalError = Object.assign(new Error(terminal.error?.message), terminal.error);
         }
-        throw Object.assign(new Error(terminal.error?.message), terminal.error);
-      }
-      if (terminal.timeoutRequested || terminal.kind === 'hard-kill') {
-        throw new TaskServiceError(
+      } else if (terminal.timeoutRequested || terminal.kind === 'hard-kill') {
+        terminalError = new TaskServiceError(
           'SESSION_IMPORT_ROLLBACK_FAILED',
           'Session import timed out and rollback could not be confirmed',
           500
         );
+      } else if (terminal.kind === 'worker-error') {
+        terminalError = terminal.error;
+      } else {
+        terminalError = new TaskServiceError(
+          'SESSION_IMPORT_EXITED',
+          'Session import worker exited before returning a result',
+          500
+        );
       }
-      if (terminal.kind === 'worker-error') throw terminal.error;
-      throw new TaskServiceError(
-        'SESSION_IMPORT_EXITED',
-        'Session import worker exited before returning a result',
-        500
-      );
+      if (receiptConfirmed) {
+        await persistSessionImportOperation(operation, {
+          state: 'failed',
+          stage: 'rolled_back',
+          completedAt: nowIso(),
+          error: { code: sessionImportErrorCode(terminalError) }
+        });
+        await removeCleanupReceipt(cleanupReceiptPath).catch(() => {});
+      }
+      throw terminalError;
     } catch (error) {
+      if (vaultPrepared && !importSent) {
+        try {
+          await loginStateVault.settleImport(profile, ownerId, 'rolled_back');
+          vaultPrepared = false;
+          loginSite = null;
+        } catch {
+          await markCleanupUnknown(profileId, ownerId);
+          cleanupHandled = true;
+          error = new TaskServiceError(
+            'LOGIN_STATE_VAULT_SETTLEMENT_FAILED',
+            'Session import did not start and its login-state journal could not be rolled back',
+            500
+          );
+        }
+      }
       if (child && !leaseAcquired && !importSent) {
         child.kill?.('SIGKILL');
         workerTerminationHandled = true;
@@ -3092,10 +3834,23 @@ export function createTaskService({
         }
       }
       if (!cleanupHandled) await markCleanupUnknown(profileId, ownerId);
+      const currentOperation = await operationStore.get(operationId).catch(() => null);
+      if (!TERMINAL_SESSION_IMPORT_STATES.has(currentOperation?.state)) {
+        const safelyRolledBack = !importSent && cleanupHandled &&
+          error?.code !== 'LOGIN_STATE_VAULT_SETTLEMENT_FAILED';
+        await persistSessionImportOperation(operation, {
+          state: safelyRolledBack ? 'failed' : 'outcome_unknown',
+          stage: safelyRolledBack ? 'rolled_back' : 'cleanup_unknown',
+          completedAt: nowIso(),
+          error: { code: sessionImportErrorCode(error) }
+        }).catch(() => {});
+        if (safelyRolledBack) await removeCleanupReceipt(cleanupReceiptPath).catch(() => {});
+      }
       throw error;
     } finally {
       bundle = null;
       if (activeSessionImports.get(profileId) === ownerId) activeSessionImports.delete(profileId);
+      if (sessionImportWorkers.get(operationId) === child) sessionImportWorkers.delete(operationId);
       void scheduleQueuedTasks().catch(() => {});
     }
   }
@@ -3315,9 +4070,10 @@ export function createTaskService({
         });
       });
       openResult.catch(() => {});
+      const launchProfile = await profileForLaunch(profile);
       entry.browserStartSent = await sendChildMessageConfirmed(child, {
         type: 'open',
-        profile,
+        profile: launchProfile,
         cleanupReceiptPath,
         cleanupReceipt: { kind: 'profile', profileId, ownerId }
       });
@@ -3326,7 +4082,12 @@ export function createTaskService({
         throw new TaskServiceError('PROFILE_OPEN_SEND_FAILED', 'Profile worker is unavailable', 500);
       }
       const result = await openResult;
-      void result;
+      if (loginStateVault !== null && Array.isArray(result?.loginStateIds)) {
+        const ids = result.loginStateIds
+          .filter((id) => /^login_[a-f0-9]{24}$/u.test(id))
+          .slice(0, 256);
+        if (ids.length) await loginStateVault.markApplied(profile, ids);
+      }
       if (entry.exited) throw new TaskServiceError('PROFILE_OPEN_FAILED', 'Profile worker exited while opening', 500);
       entry.renewal = setInterval(() => {
         if (entry.closing || entry.released) return;
@@ -3471,6 +4232,10 @@ export function createTaskService({
       // Let an already-running queue drain reach a stable claim boundary.
       // `closing` prevents any subsequent drain from launching more work.
       await queueTail.catch(() => {});
+      for (const child of sessionImportWorkers.values()) send(child, { type: 'cancel' });
+      if (sessionImportRunners.size > 0) {
+        await Promise.allSettled([...sessionImportRunners.values()]);
+      }
       const exitingWorkers = [...children.values()].map((entry) => entry.exitPromise);
       const shutdownResults = await Promise.allSettled([
         ...[...tasks.values()]
@@ -3525,6 +4290,8 @@ export function createTaskService({
       if (
         shutdownResults.some((result) => result.status === 'rejected') ||
         children.size > 0 ||
+        sessionImportRunners.size > 0 ||
+        sessionImportWorkers.size > 0 ||
         openProfiles.size > 0 ||
         cleanupUnconfirmed ||
         taskCleanupUnconfirmed ||
@@ -3568,6 +4335,8 @@ export function createTaskService({
     installTaskPack,
     listTaskTypes,
     describeTaskType,
+    startSessionImport,
+    getSessionImportOperation,
     importSession,
     openProfile,
     closeProfile,

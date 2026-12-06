@@ -30,9 +30,10 @@ async function managerFixture(t) {
   await writeFile(join(dashboardDir, 'index.html'), '<!doctype html><title>Task Master</title>');
 
   const tasks = new Map();
+  const sessionOperations = new Map();
   const calls = { open: [], close: [], imports: [], resumes: [] };
   let taskService;
-  const buildTaskService = ({ profileStore }) => taskService = {
+  const buildTaskService = ({ profileStore, loginStateVault }) => taskService = {
     async list() {
       return [...tasks.values()];
     },
@@ -86,12 +87,70 @@ async function managerFixture(t) {
           statusCode: 400
         });
       }
+      const profile = await profileStore.get(id);
+      const loginSite = await loginStateVault.upsert(profile, bundle, {
+        verification: 'unverified'
+      });
       return {
         status: 'partial',
         verification: 'storage_replaced_not_login_verified',
         cookieCount: bundle.cookies.length,
-        localStorageCount: bundle.localStorage.length
+        localStorageCount: bundle.localStorage.length,
+        loginSite
       };
+    },
+    async startSessionImport(id, bundle, identity) {
+      const key = `${identity.requesterId}\0${id}\0${identity.operationId}`;
+      const existing = sessionOperations.get(key);
+      if (existing) {
+        if (existing.bundleFingerprint !== identity.bundleFingerprint) {
+          throw Object.assign(new Error('Idempotency conflict'), {
+            code: 'SESSION_IMPORT_IDEMPOTENCY_CONFLICT',
+            statusCode: 409
+          });
+        }
+        return existing.public;
+      }
+      const now = new Date().toISOString();
+      const record = {
+        bundleFingerprint: identity.bundleFingerprint,
+        public: {
+          operationId: identity.operationId,
+          profileId: id,
+          state: 'running',
+          stage: 'browser_import',
+          createdAt: now,
+          updatedAt: now,
+          completedAt: null
+        }
+      };
+      sessionOperations.set(key, record);
+      try {
+        const result = await this.importSession(id, bundle);
+        record.public = {
+          ...record.public,
+          state: 'succeeded',
+          stage: 'completed',
+          updatedAt: new Date().toISOString(),
+          completedAt: new Date().toISOString(),
+          result
+        };
+      } catch (error) {
+        sessionOperations.delete(key);
+        throw error;
+      }
+      return record.public;
+    },
+    async getSessionImportOperation(id, identity) {
+      const key = `${identity.requesterId}\0${id}\0${identity.operationId}`;
+      const record = sessionOperations.get(key);
+      if (!record) {
+        throw Object.assign(new Error('Session import operation not found'), {
+          code: 'SESSION_IMPORT_OPERATION_NOT_FOUND',
+          statusCode: 404
+        });
+      }
+      return record.public;
     },
     async close() {
       for (const profile of await profileStore.list()) {
@@ -400,7 +459,7 @@ test('Agent-created Profiles are private until their owner explicitly shares the
   assert.equal(privateAgain.body.profile.access, 'private');
 });
 
-test('session import is extension-only, origin scoped, and never echoes authentication data', async (t) => {
+test('session import is extension-only, site-family scoped, and never echoes authentication data', async (t) => {
   const { manager, baseUrl, calls } = await managerFixture(t);
   const profileResult = await json(await fetch(`${baseUrl}/v1/profiles`, {
     method: 'POST',
@@ -415,6 +474,7 @@ test('session import is extension-only, origin scoped, and never echoes authenti
     localStorage: [{ name: 'access_token', value: 'also-secret' }],
     source: { extensionId: 'untrusted', tabUrl: 'https://example.com/account' }
   };
+  const importOperationId = '00000000-0000-4000-8000-000000000001';
 
   const managerAttempt = await json(await fetch(`${baseUrl}/v1/profiles/${profileId}/session`, {
     method: 'POST',
@@ -425,24 +485,79 @@ test('session import is extension-only, origin scoped, and never echoes authenti
 
   const imported = await json(await fetch(`${baseUrl}/v1/profiles/${profileId}/session`, {
     method: 'POST',
-    headers: headers(extensionToken, EXTENSION_ORIGIN),
+    headers: {
+      ...headers(extensionToken, EXTENSION_ORIGIN),
+      'idempotency-key': importOperationId
+    },
     body: JSON.stringify(bundle)
   }));
-  assert.equal(imported.response.status, 200);
-  assert.deepEqual(imported.body, {
-    profileId,
-    status: 'partial',
-    verification: 'storage_replaced_not_login_verified',
-    cookieCount: 1,
-    localStorageCount: 1
-  });
+  assert.equal(imported.response.status, 202);
+  assert.equal(imported.response.headers.get('location'), imported.body.statusUrl);
+  assert.equal(imported.body.operation.operationId, importOperationId);
+  assert.equal(imported.body.operation.profileId, profileId);
+  assert.equal(imported.body.operation.state, 'succeeded');
+  assert.equal(imported.body.operation.result.status, 'partial');
+  assert.equal(imported.body.operation.result.verification, 'storage_replaced_not_login_verified');
+  assert.equal(imported.body.operation.result.cookieCount, 1);
+  assert.equal(imported.body.operation.result.localStorageCount, 1);
+  assert.equal(imported.body.operation.result.loginSite.origin, 'https://example.com');
+  assert.equal(imported.body.operation.result.loginSite.scopeDomain, 'example.com');
+  assert.equal(imported.body.operation.result.loginSite.cookieState, 'session_only');
+  assert.equal(imported.body.operation.result.loginSite.verification, 'unverified');
+  assert.deepEqual(imported.body.operation.result.loginSite.coverage, ['cookies', 'localStorage']);
   assert.equal(JSON.stringify(imported.body).includes('top-secret'), false);
   assert.equal(calls.imports[0].bundle.source.extensionId, 'a'.repeat(32));
   assert.equal(calls.imports[0].bundle.cookies[0].value, 'top-secret');
 
+  const operation = await json(await fetch(
+    `${baseUrl}/v1/profiles/${profileId}/session-operations/${importOperationId}`,
+    { headers: headers(extensionToken, EXTENSION_ORIGIN) }
+  ));
+  assert.equal(operation.response.status, 200);
+  assert.deepEqual(operation.body.operation, imported.body.operation);
+
+  const duplicate = await json(await fetch(`${baseUrl}/v1/profiles/${profileId}/session`, {
+    method: 'POST',
+    headers: {
+      ...headers(extensionToken, EXTENSION_ORIGIN),
+      'idempotency-key': importOperationId
+    },
+    body: JSON.stringify(bundle)
+  }));
+  assert.equal(duplicate.response.status, 202);
+  assert.equal(duplicate.body.operation.operationId, importOperationId);
+  assert.equal(calls.imports.length, 1);
+
+  const conflict = await json(await fetch(`${baseUrl}/v1/profiles/${profileId}/session`, {
+    method: 'POST',
+    headers: {
+      ...headers(extensionToken, EXTENSION_ORIGIN),
+      'idempotency-key': importOperationId
+    },
+    body: JSON.stringify({
+      ...bundle,
+      cookies: [{ ...bundle.cookies[0], value: 'different-secret' }]
+    })
+  }));
+  assert.equal(conflict.response.status, 409);
+  assert.equal(conflict.body.error.code, 'SESSION_IMPORT_IDEMPOTENCY_CONFLICT');
+  assert.doesNotMatch(JSON.stringify(conflict.body), /different-secret|top-secret/);
+
+  const loginSites = await json(await fetch(`${baseUrl}/v1/profiles/${profileId}/login-sites`, {
+    headers: headers(extensionToken, EXTENSION_ORIGIN)
+  }));
+  assert.equal(loginSites.response.status, 200);
+  assert.equal(loginSites.body.loginSites.length, 1);
+  assert.equal(loginSites.body.loginSites[0].origin, 'https://example.com');
+  assert.equal(loginSites.body.loginSites[0].cookieCount, 1);
+  assert.doesNotMatch(JSON.stringify(loginSites.body), /top-secret|also-secret|access_token/);
+
   const mismatch = await json(await fetch(`${baseUrl}/v1/profiles/${profileId}/session`, {
     method: 'POST',
-    headers: headers(extensionToken, EXTENSION_ORIGIN),
+    headers: {
+      ...headers(extensionToken, EXTENSION_ORIGIN),
+      'idempotency-key': '00000000-0000-4000-8000-000000000002'
+    },
     body: JSON.stringify({ ...bundle, source: { tabUrl: 'https://other.example/page' } })
   }));
   assert.equal(mismatch.response.status, 400);
@@ -450,15 +565,65 @@ test('session import is extension-only, origin scoped, and never echoes authenti
 
   const rejected = await json(await fetch(`${baseUrl}/v1/profiles/${profileId}/session`, {
     method: 'POST',
-    headers: headers(extensionToken, EXTENSION_ORIGIN),
+    headers: {
+      ...headers(extensionToken, EXTENSION_ORIGIN),
+      'idempotency-key': '00000000-0000-4000-8000-000000000003'
+    },
     body: JSON.stringify({
       ...bundle,
       cookies: [{ ...bundle.cookies[0], value: 'throw-secret' }]
     })
   }));
   assert.equal(rejected.response.status, 400);
-  assert.equal(rejected.body.message, 'Session import failed');
+  assert.equal(rejected.body.message, 'Session import could not be accepted');
   assert.equal(JSON.stringify(rejected.body).includes('throw-secret'), false);
+});
+
+test('one unreadable login-state vault does not hide otherwise healthy Profiles', async (t) => {
+  const { manager, baseUrl } = await managerFixture(t);
+  const created = [];
+  for (const name of ['Unreadable vault', 'Healthy vault']) {
+    const result = await json(await fetch(`${baseUrl}/v1/profiles`, {
+      method: 'POST',
+      headers: headers(manager.token),
+      body: JSON.stringify({ name })
+    }));
+    assert.equal(result.response.status, 201);
+    created.push(result.body.profile);
+  }
+  const unreadable = await manager.profileStore.get(created[0].id);
+  await writeFile(join(unreadable.userDataDir, '.taskmaster-login-state.vault'), '{not-valid-json\n');
+
+  const listed = await json(await fetch(`${baseUrl}/v1/profiles`, {
+    headers: headers(manager.token)
+  }));
+  assert.equal(listed.response.status, 200);
+  assert.equal(listed.body.profiles.length, 2);
+  const failedProfile = listed.body.profiles.find((profile) => profile.id === created[0].id);
+  const healthyProfile = listed.body.profiles.find((profile) => profile.id === created[1].id);
+  assert.deepEqual(failedProfile.loginStateSummary, {
+    siteCount: 0,
+    expiredSiteCount: 0,
+    attentionSiteCount: 0,
+    lastUpdatedAt: null,
+    status: 'unreadable',
+    errorCode: 'LOGIN_STATE_VAULT_UNREADABLE'
+  });
+  assert.equal(healthyProfile.loginStateSummary.status, 'ready');
+  assert.equal(healthyProfile.loginStateSummary.siteCount, 0);
+
+  const unreadableSites = await json(await fetch(
+    `${baseUrl}/v1/profiles/${created[0].id}/login-sites`,
+    { headers: headers(manager.token) }
+  ));
+  assert.equal(unreadableSites.response.status, 500);
+  assert.equal(unreadableSites.body.error.code, 'LOGIN_STATE_VAULT_UNREADABLE');
+  const healthySites = await json(await fetch(
+    `${baseUrl}/v1/profiles/${created[1].id}/login-sites`,
+    { headers: headers(manager.token) }
+  ));
+  assert.equal(healthySites.response.status, 200);
+  assert.deepEqual(healthySites.body.loginSites, []);
 });
 
 test('task routes delegate to taskService and strip private task fields', async (t) => {

@@ -1,4 +1,5 @@
 import { redactSensitiveText } from '../lib/redaction.mjs';
+import { restoreLoginStates } from './login-state-runtime.mjs';
 import { writeCleanupReceipt } from '../lib/cleanup-receipt.mjs';
 
 function safeSend(message) {
@@ -59,8 +60,11 @@ export async function runOpenProfile(profile, {
       ...(profile.browserChannel ? { channel: profile.browserChannel } : {}),
       ...(profile.launchOptions || {})
     });
+    const loginStates = Array.isArray(profile.loginStates) ? profile.loginStates : [];
+    const loginStateRestore = await restoreLoginStates(context, loginStates);
+    profile.loginStates = [];
     if (context.pages().length === 0) await context.newPage();
-    safeSend({ type: 'ready' });
+    safeSend({ type: 'ready', loginStateIds: loginStateRestore.applied });
     heartbeat = setInterval(() => safeSend({ type: 'heartbeat', at: new Date().toISOString() }), 20_000);
 
     if (signal?.aborted) return;

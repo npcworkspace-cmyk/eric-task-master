@@ -35,6 +35,12 @@ async function staticChecks() {
   invariant(manifest.manifest_version === 3, 'extension must use Manifest V3');
   invariant(!manifest.content_scripts, 'extension must not register content scripts');
   invariant(!(manifest.permissions || []).includes('debugger'), 'extension must not request debugger');
+  invariant(
+    (manifest.host_permissions || []).includes('http://*/*') &&
+      (manifest.host_permissions || []).includes('https://*/*') &&
+      !manifest.optional_host_permissions,
+    'one-click login-state sync requires installed HTTP/HTTPS host permission'
+  );
   invariant(manifest.action?.default_icon?.['128'] === 'icons/icon-128.png', 'extension icon contract drift');
   await access(resolve(ROOT, 'scripts', 'taskmaster.mjs'));
   const [launcher, bootstrapPolicy, taskWorker, taskService, workflow, releaseWorkflow] = await Promise.all([
@@ -109,6 +115,9 @@ async function staticChecks() {
   await Promise.all([
     access(resolve(ROOT, 'scripts', 'commercial-acceptance.mjs')),
     access(resolve(ROOT, 'src', 'lib', 'semantic-observer.mjs')),
+    access(resolve(ROOT, 'src', 'lib', 'login-state-vault.mjs')),
+    access(resolve(ROOT, 'src', 'runtime', 'login-state-runtime.mjs')),
+    access(resolve(ROOT, 'extension', 'page-state.js')),
     access(resolve(ROOT, 'src', 'lib', 'task-pack.mjs')),
     access(resolve(ROOT, 'src', 'lib', 'user-handoff.mjs')),
     access(resolve(ROOT, 'docs', 'RELEASE-GATE.md'))
@@ -123,8 +132,11 @@ async function staticChecks() {
     'src/runtime/task-worker.mjs',
     'src/runtime/profile-worker.mjs',
     'src/runtime/import-session-worker.mjs',
+    'src/runtime/login-state-runtime.mjs',
     'extension/service-worker.js',
-    'extension/popup.js'
+    'extension/popup.js',
+    'extension/page-state.js',
+    'extension/session-transfer.js'
   ];
   const forbidden = /chrome\.debugger|newCDPSession|connectOverCDP|Runtime\.evaluate|puppeteer/i;
   for (const relative of codeFiles) {
@@ -156,7 +168,7 @@ async function staticChecks() {
   );
   const popup = await readFile(resolve(ROOT, 'extension', 'popup.js'), 'utf8');
   invariant(popup.includes('http://127.0.0.1:19946'), 'extension and manager port contract drift');
-  return { passed: 30, total: 30 };
+  return { passed: 32, total: 32 };
 }
 
 function run(command, args, env = {}) {

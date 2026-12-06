@@ -172,6 +172,45 @@ test('Profile open and close keep operation deadlines beyond the generic MCP req
   assert.equal((await client.updateProfile(profile.id, { access: 'shared' })).access, 'shared');
 });
 
+test('HTTP client reads one Profile login-site metadata endpoint', async (t) => {
+  const requests = [];
+  const connection = await fixture(t, async (request, response) => {
+    requests.push({ method: request.method, url: request.url });
+    if (request.url === '/v1/agents/issue') {
+      await readJson(request);
+      reply(response, 200, {
+        agentToken: AGENT_TOKEN,
+        agent: { clientId: 'login-sites-fixture', name: 'MCP Agent' }
+      });
+      return;
+    }
+    if (request.method === 'GET' && request.url === '/v1/profiles/profile_safe/login-sites') {
+      reply(response, 200, {
+        profileId: 'profile_safe',
+        loginSites: [{
+          id: 'login_fixture',
+          origin: 'https://example.com',
+          cookieState: 'current',
+          cookieCount: 2
+        }]
+      });
+      return;
+    }
+    reply(response, 404, { error: { code: 'NOT_FOUND' } });
+  });
+  const client = new HttpTaskMasterClient({ ...connection, clientId: 'login-sites-fixture' });
+
+  assert.deepEqual(await client.listProfileLoginSites('profile_safe'), [{
+    id: 'login_fixture',
+    origin: 'https://example.com',
+    cookieState: 'current',
+    cookieCount: 2
+  }]);
+  assert.equal(requests.at(-1).url, '/v1/profiles/profile_safe/login-sites');
+  await assert.rejects(client.listProfileLoginSites('../profile_safe'), { code: 'INVALID_IDENTIFIER' });
+  assert.equal(requests.at(-1).url, '/v1/profiles/profile_safe/login-sites');
+});
+
 test('HTTP client treats authorization denial as a Profile choice error, not a credential retry', async (t) => {
   const connection = await fixture(t, async (request, response) => {
     if (request.url === '/v1/agents/issue') {

@@ -35,6 +35,7 @@ let managerToken = '';
 let profiles = [];
 let tasks = [];
 let refreshTimer = null;
+const expandedLoginProfiles = new Set();
 
 function consumeCodeFromLocation() {
   const url = new URL(location.href);
@@ -122,6 +123,82 @@ function profileMode(profile) {
   return MODES.includes(value) ? value : 'fast';
 }
 
+function loginStateLabel(site) {
+  return {
+    expired: 'Cookie 已过期',
+    partially_expired: '部分 Cookie 已过期',
+    expiring_soon: 'Cookie 即将过期',
+    session_only: '会话 Cookie · 启动时自动恢复（网站仍可撤销）',
+    current: 'Cookie 有效期内',
+    empty: '未捕获 Cookie'
+  }[site.cookieState] || '状态未知';
+}
+
+function loginVerificationLabel(site) {
+  return {
+    verified: '站点登录已验证',
+    failed: '站点登录验证失败',
+    unverified: '站点登录待验证'
+  }[site.verification] || '站点登录待验证';
+}
+
+function loginExpiryLabel(site) {
+  if (site.cookieState === 'expired') return '已全部过期';
+  if (site.cookieState === 'partially_expired') return '存在已过期 Cookie';
+  if (site.cookieState === 'session_only') return '无客户端到期时间；网站仍可随时撤销';
+  return site.earliestExpiryAt ? `最近到期 ${formatTime(site.earliestExpiryAt)}` : '无已知到期时间';
+}
+
+function renderProfileLoginSites(profile) {
+  const sites = Array.isArray(profile.loginSites) ? profile.loginSites : [];
+  const details = element('details', 'profile-login-sites');
+  details.dataset.profileId = profile.id;
+  details.open = expandedLoginProfiles.has(profile.id);
+  details.addEventListener('toggle', () => {
+    if (details.open) expandedLoginProfiles.add(profile.id);
+    else expandedLoginProfiles.delete(profile.id);
+  });
+  const summary = element('summary', '', profile.loginSitesUnreadable
+    ? '网站登录态暂时无法读取'
+    : `网站登录态 ${sites.length}`);
+  details.append(summary);
+  if (profile.loginSitesUnreadable) {
+    details.append(element(
+      'p',
+      'profile-login-empty warning',
+      '这个 Profile 的登录态索引损坏或不可读；其他 Profile 与任务不受影响。'
+    ));
+    return details;
+  }
+  if (!sites.length) {
+    details.append(element('p', 'profile-login-empty', '尚未导入网站登录态。请在已登录网站中打开扩展进行同步。'));
+    return details;
+  }
+  for (const site of sites) {
+    const row = element('div', `profile-login-site ${site.cookieState || ''}`);
+    const copy = element('div', '');
+    const coverage = Array.isArray(site.coverage) ? site.coverage : [];
+    const partial = coverage.filter((item) => String(item).endsWith('_partial'));
+    copy.append(
+      element('strong', '', site.host || site.origin),
+      element('span', '', `${loginStateLabel(site)} · ${site.cookieCount} Cookie · ${loginExpiryLabel(site)}`),
+      element('span', '', `${loginVerificationLabel(site)} · 更新 ${formatTime(site.updatedAt)}`),
+      element('span', '', `Local ${site.localStorageCount} · Session ${site.sessionStorageCount} · IndexedDB ${site.indexedDbCount}`),
+      element('span', partial.length ? 'warning' : '', coverage.length
+        ? `覆盖 ${coverage.join(' · ')}${partial.length ? ' · 存在未迁移内容' : ''}`
+        : '覆盖范围未知')
+    );
+    const link = element('a', 'result-link', '打开网站 ↗');
+    link.title = '打开网站后，在浏览器扩展中更新这个 Profile 的对应登录态';
+    link.href = site.origin;
+    link.target = '_blank';
+    link.rel = 'noreferrer';
+    row.append(copy, link);
+    details.append(row);
+  }
+  return details;
+}
+
 function renderProfiles() {
   ui.profiles.replaceChildren();
   for (const profile of profiles) {
@@ -176,6 +253,7 @@ function renderProfiles() {
     remove.disabled = profileState(profile) !== 'idle';
     controls.append(mode, headless, shared, rename, toggle, remove);
     card.append(top, meta, controls);
+    if (!isEphemeral) card.append(renderProfileLoginSites(profile));
     ui.profiles.append(card);
   }
   if (!profiles.length) ui.profiles.append(element('p', 'empty', '还没有 Profile。创建一个独立环境开始任务。'));
@@ -332,6 +410,22 @@ async function refresh() {
       request('/v1/tasks')
     ]);
     profiles = unpackList(profilePayload, 'profiles');
+    await Promise.all(profiles.map(async (profile) => {
+      if (profile.kind === 'ephemeral') return;
+      if (profile.loginStateSummary?.status === 'unreadable') {
+        profile.loginSites = [];
+        profile.loginSitesUnreadable = true;
+        return;
+      }
+      try {
+        const payload = await request(`/v1/profiles/${encodeURIComponent(profile.id)}/login-sites`);
+        profile.loginSites = unpackList(payload, 'loginSites');
+      } catch (error) {
+        if (error.status === 401 || error.status === 403) throw error;
+        profile.loginSites = [];
+        profile.loginSitesUnreadable = true;
+      }
+    }));
     tasks = unpackList(taskPayload, 'tasks');
     renderProfiles();
     renderTasks();

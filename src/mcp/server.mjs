@@ -7,6 +7,7 @@ import {
   assertResultBound,
   publicArtifact,
   publicArtifactRead,
+  publicLoginSite,
   publicProfile,
   publicStatus,
   publicTask,
@@ -42,6 +43,38 @@ const ProfileSchema = z.strictObject({
   createdAt: z.string().optional(),
   updatedAt: z.string().optional(),
   lastUsedAt: z.string().optional()
+});
+
+const LoginSiteSchema = z.strictObject({
+  id: z.string(),
+  origin: z.string().optional(),
+  scopeDomain: z.string().optional(),
+  host: z.string().optional(),
+  cookieState: z.enum([
+    'current',
+    'empty',
+    'expired',
+    'partially_expired',
+    'expiring_soon',
+    'session_only'
+  ]).optional(),
+  cookieCount: z.number().int().nonnegative().optional(),
+  sessionCookieCount: z.number().int().nonnegative().optional(),
+  persistentCookieCount: z.number().int().nonnegative().optional(),
+  expiredCookieCount: z.number().int().nonnegative().optional(),
+  expiringSoonCookieCount: z.number().int().nonnegative().optional(),
+  originCount: z.number().int().nonnegative().optional(),
+  localStorageCount: z.number().int().nonnegative().optional(),
+  sessionStorageCount: z.number().int().nonnegative().optional(),
+  indexedDbCount: z.number().int().nonnegative().optional(),
+  earliestExpiryAt: z.string().nullable().optional(),
+  latestExpiryAt: z.string().nullable().optional(),
+  coverage: z.array(z.enum(['cookies', 'localStorage', 'sessionStorage', 'indexedDB', 'indexedDB_partial'])).optional(),
+  capturedAt: z.string().nullable().optional(),
+  updatedAt: z.string().nullable().optional(),
+  lastAppliedAt: z.string().nullable().optional(),
+  lastVerifiedAt: z.string().nullable().optional(),
+  verification: z.enum(['unverified', 'verified', 'failed']).optional()
 });
 
 const ProgressSchema = z.strictObject({
@@ -341,6 +374,21 @@ export function createMcpServer({ client, version = VERSION } = {}) {
     handler: async (_args, _ctx, api) => {
       const profiles = (await api.listProfiles()).map(publicProfile).map((item) => requireId(item, 'profile'));
       return success({ profiles: profiles.slice(0, 100), truncated: profiles.length > 100 });
+    }
+  });
+
+  register(server, taskMaster, {
+    name: 'taskmaster_profiles_login_sites',
+    title: 'List Profile login-state metadata',
+    description: 'List one Profile\'s saved website login-state metadata, including expiry and capture coverage. Credential and browser-storage values are never returned.',
+    inputSchema: z.strictObject({ profileId: IdentifierSchema }),
+    outputSchema: z.strictObject({ loginSites: z.array(LoginSiteSchema), truncated: z.boolean() }),
+    annotations: READ_ONLY,
+    handler: async ({ profileId }, _ctx, api) => {
+      const loginSites = (await api.listProfileLoginSites(profileId))
+        .map(publicLoginSite)
+        .map((item) => requireId(item, 'login site'));
+      return success({ loginSites: loginSites.slice(0, 100), truncated: loginSites.length > 100 });
     }
   });
 

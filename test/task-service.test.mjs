@@ -12,6 +12,7 @@ import {
   TASK_SERVICE_DEADLINES
 } from '../src/runtime/task-service.mjs';
 import { runSessionImport } from '../src/runtime/import-session-worker.mjs';
+import { SessionImportOperationStore } from '../src/lib/session-import-operation-store.mjs';
 
 let nextPid = 40_000;
 const ADMIN = Object.freeze({ role: 'manager-admin', clientId: 'manager-admin' });
@@ -26,7 +27,14 @@ class FakeWorker extends EventEmitter {
   }
 
   send(message, _handle, _options, callback) {
-    this.onSend?.(message, this);
+    if (message?.type === 'prepare') this.preparedConfig = message.config;
+    const delivered = message?.type === 'import' && this.preparedConfig
+      ? { ...message, config: { ...message.config, ...this.preparedConfig } }
+      : message;
+    this.onSend?.(delivered, this);
+    if (message?.type === 'prepare' && this.connected && !this.suppressReady) {
+      queueMicrotask(() => this.connected && this.emit('message', { type: 'ready' }));
+    }
     callback?.();
   }
 
@@ -127,6 +135,141 @@ function fakeProfileStore(root) {
       profile.lease.cleanupRequired = true;
       events.push(['cleanup-unknown', ownerId]);
       return true;
+    }
+  };
+}
+
+function fakeLoginStateVault(initialRecords = [], {
+  beforeUpsertCommit = null,
+  upsertError = null
+} = {}) {
+  let records = structuredClone(initialRecords);
+  let pendingImport = null;
+  let lastImport = null;
+  const events = [];
+
+  function recordFromBundle(bundle) {
+    const origin = new URL(bundle.origin).origin;
+    const scopeDomain = bundle.scopeDomain || new URL(origin).hostname;
+    const updatedAt = '2026-08-25T00:00:00.000Z';
+    return {
+      id: `login_${scopeDomain.replaceAll('.', '_')}`,
+      origin,
+      scopeDomain,
+      updatedAt,
+      cookies: structuredClone(bundle.cookies || []),
+      sessionStorage: structuredClone(bundle.sessionStorage || []).map((entry) => ({
+        ...entry,
+        origin
+      })),
+      originSnapshots: [{
+        origin,
+        sessionStorage: structuredClone(bundle.sessionStorage || [])
+      }]
+    };
+  }
+
+  function safeMetadata(record) {
+    return {
+      id: record.id,
+      origin: record.origin,
+      scopeDomain: record.scopeDomain,
+      updatedAt: record.updatedAt,
+      cookieCount: record.cookies.length,
+      sessionStorageCount: record.sessionStorage.length,
+      verification: 'unverified'
+    };
+  }
+
+  return {
+    events,
+    current() {
+      return structuredClone(records);
+    },
+    async restore(profile) {
+      events.push(['restore', profile.id]);
+      if (pendingImport) throw Object.assign(new Error('pending import'), { code: 'LOGIN_STATE_IMPORT_PENDING' });
+      return structuredClone(records);
+    },
+    async snapshot(profile) {
+      events.push(['snapshot', profile.id]);
+      return structuredClone(records);
+    },
+    async replace(profile, snapshot) {
+      records = structuredClone(snapshot);
+      events.push(['replace', profile.id, structuredClone(snapshot)]);
+      return records.map(safeMetadata);
+    },
+    async upsert(profile, bundle) {
+      events.push(['upsert:start', profile.id]);
+      if (upsertError) throw upsertError;
+      await beforeUpsertCommit?.();
+      const record = recordFromBundle(bundle);
+      records = records.filter((candidate) => !(
+        candidate.scopeDomain === record.scopeDomain &&
+        new URL(candidate.origin).protocol === new URL(record.origin).protocol
+      ));
+      records.push(record);
+      events.push(['upsert:done', profile.id]);
+      return safeMetadata(record);
+    },
+    async prepareImport(profile, ownerId, bundle, options = {}) {
+      events.push(['prepare:start', profile.id, ownerId]);
+      if (upsertError) throw upsertError;
+      await beforeUpsertCommit?.();
+      const previousRecords = structuredClone(records);
+      const record = recordFromBundle(bundle);
+      records = records.filter((candidate) => !(
+        candidate.scopeDomain === record.scopeDomain &&
+        new URL(candidate.origin).protocol === new URL(record.origin).protocol
+      ));
+      records.push(record);
+      pendingImport = {
+        ownerId,
+        previousRecords,
+        bundle: structuredClone(bundle),
+        operation: options.operationId ? {
+          operationId: options.operationId,
+          requesterId: options.requesterId,
+          bundleFingerprint: options.bundleFingerprint,
+          publicSummary: {
+            cookieCount: bundle.cookies?.length || 0,
+            localStorageCount: bundle.localStorage?.length || 0,
+            sessionStorageCount: bundle.sessionStorage?.length || 0,
+            indexedDbCount: bundle.indexedDB?.length || 0
+          }
+        } : null
+      };
+      events.push(['prepare:done', profile.id, ownerId]);
+      return safeMetadata(record);
+    },
+    async readPreparedImport(_profile, ownerId) {
+      if (!pendingImport || pendingImport.ownerId !== ownerId) throw new Error('journal mismatch');
+      return structuredClone(pendingImport.bundle);
+    },
+    async inspectImportJournal() {
+      return {
+        pendingImport: pendingImport ? {
+          ownerId: pendingImport.ownerId,
+          ...(pendingImport.operation || {})
+        } : null,
+        lastImport: lastImport ? structuredClone(lastImport) : null
+      };
+    },
+    async settleImport(profile, ownerId, outcome) {
+      events.push(['settle', profile.id, ownerId, outcome]);
+      if (!pendingImport) {
+        if (lastImport?.ownerId === ownerId && lastImport.outcome === outcome) return;
+        throw new Error('journal mismatch');
+      }
+      if (pendingImport.ownerId !== ownerId) throw new Error('journal mismatch');
+      if (outcome === 'rolled_back') records = structuredClone(pendingImport.previousRecords);
+      const operation = pendingImport.operation;
+      pendingImport = null;
+      lastImport = { ownerId, outcome, ...(operation || {}) };
+    },
+    async markApplied(profile, ids) {
+      events.push(['mark-applied', profile.id, structuredClone(ids)]);
     }
   };
 }
@@ -1487,6 +1630,7 @@ test('session import response never echoes cookie or localStorage values', async
   const service = createTaskService({
     stateDir: path.join(root, 'state'),
     profileStore: store,
+    loginStateVault: fakeLoginStateVault(),
     workerFactory(_workerPath, kind) {
       assert.equal(kind, 'session-import');
       return new FakeWorker((message, child) => {
@@ -1526,8 +1670,688 @@ test('session import response never echoes cookie or localStorage values', async
   assert.equal(result.verification, 'storage_replaced_not_login_verified');
   assert.doesNotMatch(JSON.stringify(result), /cookie-secret|storage-secret/);
   assert.equal(store.profile.state, 'idle');
-  assert.equal(store.events[0][3], true);
-  assert.equal(store.events[1][0], 'release');
+  assert.equal(store.events[0][3], false);
+  assert.equal(store.events[1][3], true);
+  assert.equal(store.events[2][0], 'release');
+  await service.close();
+});
+
+test('session import commits the login-state vault before the worker receives import', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-import-vault-order-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = fakeProfileStore(root);
+  let reportUpsertStarted;
+  let releaseUpsert;
+  const upsertStarted = new Promise((resolve) => { reportUpsertStarted = resolve; });
+  const upsertBarrier = new Promise((resolve) => { releaseUpsert = resolve; });
+  const vault = fakeLoginStateVault([], {
+    beforeUpsertCommit: async () => {
+      reportUpsertStarted();
+      await upsertBarrier;
+    }
+  });
+  let importMessages = 0;
+  let workerObservedCommittedVault = false;
+  const service = createTaskService({
+    stateDir: path.join(root, 'state'),
+    profileStore: store,
+    loginStateVault: vault,
+    workerFactory(_workerPath, kind) {
+      assert.equal(kind, 'session-import');
+      return new FakeWorker((message, child) => {
+        if (message.type !== 'import') return;
+        importMessages += 1;
+        workerObservedCommittedVault = vault.current()[0]?.cookies[0]?.value === 'new-cookie-secret';
+        setImmediate(() => void (async () => {
+          await writeSessionReceipt(message, child, 'committed');
+          child.emit('message', {
+            type: 'result',
+            result: { status: 'verified', cookieCount: 1, sessionStorageCount: 1 }
+          });
+          child.finish(0);
+        })());
+      });
+    }
+  });
+
+  const importOperation = service.importSession('profile_test', {
+    origin: 'https://example.test',
+    cookies: [{ name: 'session', value: 'new-cookie-secret' }],
+    sessionStorage: [{ name: 'session-token', value: 'new-session-secret' }]
+  });
+  await upsertStarted;
+  assert.equal(store.profile.state, 'leased');
+  assert.equal(importMessages, 0, 'worker must not receive import while vault upsert is pending');
+  releaseUpsert();
+  const result = await importOperation;
+
+  assert.equal(importMessages, 1);
+  assert.equal(workerObservedCommittedVault, true);
+  assert.deepEqual(
+    vault.events.map((event) => event[0]),
+    ['prepare:start', 'prepare:done', 'settle']
+  );
+  assert.equal(result.loginSite.cookieCount, 1);
+  assert.doesNotMatch(JSON.stringify(result), /new-cookie-secret|new-session-secret/u);
+  assert.equal(store.profile.state, 'idle');
+  await service.close();
+});
+
+test('task queued behind session import starts with the new vault state and keeps secrets private', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-import-vault-queue-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const modulePath = path.join(root, 'task.mjs');
+  await writeFile(modulePath, 'export async function run() {}\n');
+  const store = fakeProfileStore(root);
+  const vault = fakeLoginStateVault();
+  let finishImport;
+  let reportImportReady;
+  const importReady = new Promise((resolve) => { reportImportReady = resolve; });
+  let taskLaunchProfile = null;
+  let taskStarts = 0;
+  const service = createTaskService({
+    stateDir: path.join(root, 'state'),
+    profileStore: store,
+    loginStateVault: vault,
+    allowedTaskRoots: [root],
+    seedTaskTypes: [],
+    cleanupReconcileIntervalMs: 20,
+    workerFactory(_workerPath, kind) {
+      if (kind === 'session-import') {
+        return new FakeWorker((message, child) => {
+          if (message.type !== 'import') return;
+          finishImport = async () => {
+            await writeSessionReceipt(message, child, 'committed');
+            child.emit('message', {
+              type: 'result',
+              result: {
+                status: 'verified',
+                cookieCount: 1,
+                sessionStorageCount: 1
+              }
+            });
+            child.finish(0);
+          };
+          reportImportReady();
+        });
+      }
+      return new FakeWorker((message, child) => {
+        if (message.type !== 'start') return;
+        taskStarts += 1;
+        taskLaunchProfile = structuredClone(message.config.profile);
+        setImmediate(() => {
+          child.emit('message', {
+            type: 'result',
+            result: {
+              summary: 'Started with committed login state',
+              evidence: [{ kind: 'message', value: 'login state loaded internally' }]
+            }
+          });
+          child.emit('message', { type: 'state', state: 'completed' });
+          child.emit('message', { type: 'cleanup', browserClosed: true });
+          child.finish(0);
+        });
+      });
+    }
+  });
+  await service.installTaskType({ name: 'fixture', modulePath }, ADMIN);
+
+  const importOperation = service.importSession('profile_test', {
+    origin: 'https://example.test',
+    cookies: [{ name: 'session', value: 'queued-cookie-secret' }],
+    sessionStorage: [{ name: 'session-token', value: 'queued-session-secret' }]
+  });
+  await importReady;
+  const queued = await service.create({
+    profileId: 'profile_test',
+    taskType: 'fixture',
+    idempotencyKey: 'queued-behind-vault-import'
+  }, ADMIN);
+  const waiting = await service.get(queued.id, ADMIN);
+  assert.equal(waiting.state, 'queued');
+  assert.equal(taskStarts, 0);
+  assert.doesNotMatch(JSON.stringify(waiting), /queued-cookie-secret|queued-session-secret/u);
+
+  await finishImport();
+  const importResult = await importOperation;
+  const completed = await waitFor(async () => {
+    const current = await service.get(queued.id, ADMIN);
+    return current.cleanup.settled ? current : null;
+  }, 2_000);
+
+  assert.equal(taskStarts, 1);
+  assert.equal(taskLaunchProfile.loginStates[0].cookies[0].value, 'queued-cookie-secret');
+  assert.equal(taskLaunchProfile.loginStates[0].sessionStorage[0].value, 'queued-session-secret');
+  assert.equal(
+    taskLaunchProfile.loginStates[0].originSnapshots[0].sessionStorage[0].value,
+    'queued-session-secret'
+  );
+  const leaseEvents = store.events.filter((event) => ['acquire', 'release'].includes(event[0]));
+  assert.deepEqual(leaseEvents.map((event) => event[0]), [
+    'acquire', 'acquire', 'release', 'acquire', 'release'
+  ]);
+  assert.match(leaseEvents[0][1], /^session-import:/u);
+  assert.match(leaseEvents[3][1], /^task:/u);
+  assert.doesNotMatch(JSON.stringify(importResult), /queued-cookie-secret|queued-session-secret/u);
+  assert.doesNotMatch(JSON.stringify(completed), /queued-cookie-secret|queued-session-secret/u);
+  assert.doesNotMatch(
+    JSON.stringify(await service.list({ caller: ADMIN })),
+    /queued-cookie-secret|queued-session-secret/u
+  );
+  await service.close();
+});
+
+test('rolled-back session import restores the previous login-state vault before release', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-import-vault-rollback-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = fakeProfileStore(root);
+  const oldRecords = [{
+    id: 'login_example_test',
+    origin: 'https://example.test',
+    scopeDomain: 'example.test',
+    updatedAt: '2026-08-24T00:00:00.000Z',
+    cookies: [{ name: 'session', value: 'old-cookie-secret' }],
+    sessionStorage: [{
+      name: 'session-token',
+      value: 'old-session-secret',
+      origin: 'https://example.test'
+    }],
+    originSnapshots: [{
+      origin: 'https://example.test',
+      sessionStorage: [{ name: 'session-token', value: 'old-session-secret' }]
+    }]
+  }];
+  const vault = fakeLoginStateVault(oldRecords);
+  const service = createTaskService({
+    stateDir: path.join(root, 'state'),
+    profileStore: store,
+    loginStateVault: vault,
+    workerFactory(_workerPath, kind) {
+      assert.equal(kind, 'session-import');
+      return new FakeWorker((message, child) => {
+        if (message.type !== 'import') return;
+        setImmediate(() => void (async () => {
+          await writeSessionReceipt(message, child, 'rolled_back');
+          child.emit('message', {
+            type: 'error',
+            error: { code: 'SESSION_IMPORT_CANCELLED', message: 'fixture rollback' }
+          });
+          child.finish(0);
+        })());
+      });
+    }
+  });
+
+  await assert.rejects(service.importSession('profile_test', {
+    origin: 'https://example.test',
+    cookies: [{ name: 'session', value: 'new-cookie-secret' }],
+    sessionStorage: [{ name: 'session-token', value: 'new-session-secret' }]
+  }), { code: 'SESSION_IMPORT_CANCELLED' });
+
+  assert.deepEqual(vault.current(), oldRecords);
+  const eventNames = vault.events.map((event) => event[0]);
+  assert.deepEqual(eventNames, ['prepare:start', 'prepare:done', 'settle']);
+  assert.equal(store.events.at(-1)[0], 'release');
+  assert.equal(store.profile.state, 'idle');
+  await service.close();
+});
+
+test('vault prepare failure never starts the import worker and releases the Profile lease', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-import-vault-upsert-failure-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = fakeProfileStore(root);
+  const vaultError = Object.assign(new Error('fixture vault write failed'), {
+    code: 'LOGIN_STATE_VAULT_WRITE_FAILED'
+  });
+  const vault = fakeLoginStateVault([], { upsertError: vaultError });
+  const workerMessages = [];
+  let worker;
+  const service = createTaskService({
+    stateDir: path.join(root, 'state'),
+    profileStore: store,
+    loginStateVault: vault,
+    sessionImportHardKillGraceMs: 10,
+    workerFactory(_workerPath, kind) {
+      assert.equal(kind, 'session-import');
+      worker = new FakeWorker((message) => workerMessages.push(message.type));
+      return worker;
+    }
+  });
+
+  await assert.rejects(service.importSession('profile_test', {
+    origin: 'https://example.test',
+    cookies: [{ name: 'session', value: 'never-imported-cookie-secret' }],
+    sessionStorage: [{ name: 'session-token', value: 'never-imported-session-secret' }]
+  }), { code: 'LOGIN_STATE_VAULT_WRITE_FAILED' });
+
+  assert.deepEqual(workerMessages, []);
+  assert.equal(worker, undefined, 'worker must not be spawned before durable Vault preparation succeeds');
+  assert.deepEqual(store.events.map((event) => event[0]), ['acquire', 'release']);
+  assert.equal(store.profile.state, 'idle');
+  assert.equal(store.profile.lease, null);
+  assert.deepEqual(vault.current(), []);
+  await service.close();
+});
+
+test('partial IndexedDB session import is rejected before Vault, worker, or lease mutation', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-import-partial-indexeddb-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = fakeProfileStore(root);
+  const vault = fakeLoginStateVault();
+  let workerStarts = 0;
+  const service = createTaskService({
+    stateDir: path.join(root, 'state'),
+    profileStore: store,
+    loginStateVault: vault,
+    workerFactory() {
+      workerStarts += 1;
+      return new FakeWorker();
+    }
+  });
+
+  await assert.rejects(service.importSession('profile_test', {
+    origin: 'https://example.test',
+    cookies: [{ name: 'session', value: 'not-imported', domain: '.example.test' }],
+    localStorage: [],
+    sessionStorage: [],
+    indexedDB: [{ name: 'partial-auth', version: 1, stores: [] }],
+    coverage: ['cookies', 'localStorage', 'sessionStorage', 'indexedDB_partial']
+  }), { code: 'SESSION_IMPORT_INDEXEDDB_PARTIAL' });
+
+  assert.equal(workerStarts, 0);
+  assert.deepEqual(vault.events, []);
+  assert.deepEqual(store.events, []);
+  assert.equal(store.profile.state, 'idle');
+  assert.equal(store.profile.lease, null);
+  await service.close();
+});
+
+test('asynchronous session import is durable, idempotent, requester-scoped, and publicly secret-free', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-import-operation-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = fakeProfileStore(root);
+  const vault = fakeLoginStateVault();
+  let importMessages = 0;
+  let finishImport;
+  const service = createTaskService({
+    stateDir: path.join(root, 'state'),
+    profileStore: store,
+    loginStateVault: vault,
+    workerFactory(_workerPath, kind) {
+      assert.equal(kind, 'session-import');
+      return new FakeWorker((message, child) => {
+        if (message.type !== 'import') return;
+        importMessages += 1;
+        finishImport = async () => {
+          await writeSessionReceipt(message, child, 'committed');
+          child.emit('message', {
+            type: 'result',
+            result: {
+              status: 'partial',
+              cookieCount: 1,
+              localStorageCount: 1,
+              sessionStorageCount: 1,
+              indexedDbCount: 0,
+              verification: 'storage_replaced_not_login_verified'
+            }
+          });
+          child.finish(0);
+        };
+      });
+    }
+  });
+  const operationId = '123e4567-e89b-42d3-a456-426614174001';
+  const requesterId = 'extension-async-fixture';
+  const bundleFingerprint = 'b'.repeat(64);
+  const bundle = {
+    origin: 'https://example.test',
+    cookies: [{ name: 'session-name-secret', value: 'cookie-value-secret' }],
+    localStorage: [{ name: 'storage-name-secret', value: 'storage-value-secret' }],
+    sessionStorage: [{ name: 'tab-name-secret', value: 'tab-value-secret' }]
+  };
+
+  const accepted = await service.startSessionImport('profile_test', bundle, {
+    operationId,
+    requesterId,
+    bundleFingerprint
+  });
+  assert.equal(accepted.operationId, operationId);
+  assert.ok(['queued', 'running'].includes(accepted.state));
+  assert.equal('requesterId' in accepted, false);
+  assert.equal('bundleFingerprint' in accepted, false);
+  assert.doesNotMatch(JSON.stringify(accepted), /session-name-secret|cookie-value-secret|storage-name-secret|storage-value-secret/u);
+  const duplicate = await service.startSessionImport('profile_test', bundle, {
+    operationId,
+    requesterId,
+    bundleFingerprint
+  });
+  assert.equal(duplicate.operationId, operationId);
+  await waitFor(() => importMessages === 1);
+  assert.equal(importMessages, 1);
+  const expectedOwner = `session-import:${createHash('sha256')
+    .update(requesterId)
+    .update('\0')
+    .update('profile_test')
+    .update('\0')
+    .update(operationId)
+    .digest('hex')}`;
+  assert.equal(store.events[0][1], expectedOwner);
+  assert.equal(store.events[1][1], expectedOwner);
+  await assert.rejects(() => service.startSessionImport('profile_test', bundle, {
+    operationId,
+    requesterId,
+    bundleFingerprint: 'c'.repeat(64)
+  }), { code: 'SESSION_IMPORT_IDEMPOTENCY_CONFLICT' });
+  await assert.rejects(() => service.getSessionImportOperation('profile_test', {
+    operationId,
+    requesterId: 'another-extension'
+  }), { code: 'SESSION_IMPORT_OPERATION_NOT_FOUND' });
+
+  await finishImport();
+  const completed = await waitFor(async () => {
+    const current = await service.getSessionImportOperation('profile_test', { operationId, requesterId });
+    return current.state === 'succeeded' ? current : null;
+  });
+  assert.equal(completed.result.cookieCount, 1);
+  assert.equal(completed.result.sessionStorageCount, 1);
+  assert.doesNotMatch(JSON.stringify(completed), /session-name-secret|cookie-value-secret|tab-value-secret/u);
+  const persisted = await readFile(path.join(root, 'session-import-operations.json'), 'utf8');
+  assert.doesNotMatch(persisted, /session-name-secret|cookie-value-secret|storage-name-secret|storage-value-secret/u);
+  await service.close();
+});
+
+test('close drains an accepted session import before its worker can open a browser', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-import-close-race-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = fakeProfileStore(root);
+  const originalGet = store.get.bind(store);
+  let releaseRunnerGet;
+  const runnerGetReleased = new Promise((resolve) => { releaseRunnerGet = resolve; });
+  store.get = async (profileId) => {
+    const profile = await originalGet(profileId);
+    if (profile.lease?.ownerId?.startsWith('session-import:')) await runnerGetReleased;
+    return profile;
+  };
+  const vault = fakeLoginStateVault();
+  const sentTypes = [];
+  const service = createTaskService({
+    stateDir: path.join(root, 'state'),
+    profileStore: store,
+    loginStateVault: vault,
+    sessionImportHardKillGraceMs: 5,
+    workerFactory(_workerPath, kind) {
+      assert.equal(kind, 'session-import');
+      return new FakeWorker((message) => sentTypes.push(message.type));
+    }
+  });
+  const options = {
+    operationId: '123e4567-e89b-42d3-a456-426614174007',
+    requesterId: 'extension-close-race',
+    bundleFingerprint: '3'.repeat(64)
+  };
+
+  await service.startSessionImport('profile_test', {
+    origin: 'https://example.test',
+    cookies: [{ name: 'close-race-cookie', value: 'close-race-secret' }],
+    localStorage: []
+  }, options);
+  const closing = service.close();
+  releaseRunnerGet();
+
+  assert.deepEqual(await closing, { clean: true });
+  assert.deepEqual(sentTypes, []);
+  assert.equal(store.profile.state, 'idle');
+  assert.equal(store.profile.lease, null);
+  const operation = await service.getSessionImportOperation('profile_test', options);
+  assert.equal(operation.state, 'failed');
+  assert.equal(operation.stage, 'rolled_back');
+  assert.doesNotMatch(JSON.stringify(operation), /close-race-cookie|close-race-secret/u);
+});
+
+test('operation persistence plus Vault rollback failure keeps the reservation blocked', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-import-acceptance-rollback-fail-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = fakeProfileStore(root);
+  const vault = fakeLoginStateVault();
+  vault.settleImport = async () => {
+    throw Object.assign(new Error('fixture settlement failed'), {
+      code: 'LOGIN_STATE_VAULT_SETTLEMENT_FAILED'
+    });
+  };
+  const operationStore = {
+    async init() {},
+    async authorize() { return { found: false, authorized: false, sameBundle: false, record: null }; },
+    async upsert() { throw new Error('fixture operation store failed'); },
+    async get() { return null; },
+    async inspectInternal() { return []; }
+  };
+  let workerCalls = 0;
+  const service = createTaskService({
+    stateDir: path.join(root, 'state'),
+    profileStore: store,
+    loginStateVault: vault,
+    sessionImportOperationStore: operationStore,
+    workerFactory() {
+      workerCalls += 1;
+      return new FakeWorker();
+    }
+  });
+
+  await assert.rejects(() => service.startSessionImport('profile_test', {
+    origin: 'https://example.test', cookies: [], localStorage: []
+  }, {
+    operationId: '123e4567-e89b-42d3-a456-426614174002',
+    requesterId: 'extension-store-failure',
+    bundleFingerprint: 'd'.repeat(64)
+  }), { code: 'LOGIN_STATE_VAULT_SETTLEMENT_FAILED' });
+  assert.equal(workerCalls, 0);
+  assert.equal(store.profile.state, 'error');
+  assert.equal(store.profile.lease.cleanupRequired, true);
+  assert.equal(store.events.some((event) => event[0] === 'release'), false);
+  await assert.rejects(service.close(), { code: 'SERVICE_SHUTDOWN_UNCONFIRMED' });
+});
+
+test('restart fails only a proven reservation-only operation and blocks an executed unknown operation', async (t) => {
+  async function fixture(cleanupRequired, suffix) {
+    const root = await mkdtemp(path.join(os.tmpdir(), `taskmaster-import-recovery-${suffix}-`));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const store = fakeProfileStore(root);
+    const vault = fakeLoginStateVault();
+    const operationId = cleanupRequired
+      ? '123e4567-e89b-42d3-a456-426614174003'
+      : '123e4567-e89b-42d3-a456-426614174004';
+    const requesterId = `extension-recovery-${suffix}`;
+    const bundleFingerprint = cleanupRequired ? 'e'.repeat(64) : 'f'.repeat(64);
+    const ownerId = `session-import:${createHash('sha256')
+      .update(requesterId)
+      .update('\0')
+      .update('profile_test')
+      .update('\0')
+      .update(operationId)
+      .digest('hex')}`;
+    if (cleanupRequired !== null) {
+      await store.acquireLease('profile_test', ownerId, {
+        pid: 987_654,
+        cleanupRequired
+      });
+    }
+    const operationStore = new SessionImportOperationStore({
+      filePath: path.join(root, 'session-import-operations.json')
+    });
+    await operationStore.upsert({
+      operationId,
+      profileId: 'profile_test',
+      requesterId,
+      bundleFingerprint,
+      state: cleanupRequired === false ? 'queued' : 'running',
+      stage: cleanupRequired === false ? 'vault_prepared' : 'importing',
+      counts: { cookieCount: 0, localStorageCount: 0, sessionStorageCount: 0, indexedDbCount: 0 }
+    });
+    const service = createTaskService({
+      stateDir: path.join(root, 'state'),
+      profileStore: store,
+      loginStateVault: vault,
+      sessionImportOperationStore: operationStore,
+      processAlive: async () => false,
+      workerFactory() { throw new Error('recovery must not launch without a Vault journal'); }
+    });
+    const operation = await service.getSessionImportOperation('profile_test', { operationId, requesterId });
+    return { service, store, operation };
+  }
+
+  const unknown = await fixture(true, 'unknown');
+  assert.equal(unknown.operation.state, 'outcome_unknown');
+  assert.equal(unknown.operation.stage, 'cleanup_unknown');
+  assert.equal(unknown.store.profile.state, 'error');
+  assert.equal(unknown.store.profile.lease.cleanupRequired, true);
+  assert.equal(unknown.store.events.some((event) => event[0] === 'release'), false);
+  await assert.rejects(unknown.service.close(), { code: 'SERVICE_SHUTDOWN_UNCONFIRMED' });
+
+  const missingLease = await fixture(null, 'missing-lease');
+  assert.equal(missingLease.operation.state, 'outcome_unknown');
+  assert.equal(missingLease.store.profile.state, 'error');
+  assert.equal(missingLease.store.profile.lease.cleanupRequired, true);
+  await assert.rejects(missingLease.service.close(), { code: 'SERVICE_SHUTDOWN_UNCONFIRMED' });
+
+  const reservation = await fixture(false, 'reservation');
+  assert.equal(reservation.operation.state, 'failed');
+  assert.equal(reservation.operation.stage, 'acceptance_incomplete');
+  assert.equal(reservation.store.profile.state, 'idle');
+  assert.equal(reservation.store.profile.lease, null);
+  assert.equal(reservation.store.events.at(-1)[0], 'release');
+  await reservation.service.close();
+});
+
+test('Manager restart rebuilds a missing operation record from the encrypted pending journal and resumes once', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-import-restart-resume-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = fakeProfileStore(root);
+  const vault = fakeLoginStateVault();
+  const operationId = '123e4567-e89b-42d3-a456-426614174005';
+  const requesterId = 'extension-restart-resume';
+  const bundleFingerprint = '1'.repeat(64);
+  const ownerId = `session-import:${createHash('sha256')
+    .update(requesterId)
+    .update('\0')
+    .update('profile_test')
+    .update('\0')
+    .update(operationId)
+    .digest('hex')}`;
+  const bundle = {
+    origin: 'https://example.test',
+    cookies: [{ name: 'restart-cookie', value: 'restart-secret' }],
+    localStorage: [],
+    sessionStorage: []
+  };
+  await store.acquireLease('profile_test', ownerId, { pid: 999_999, cleanupRequired: false });
+  await vault.prepareImport(await store.get('profile_test'), ownerId, bundle, {
+    operationId,
+    requesterId,
+    bundleFingerprint
+  });
+  let importMessages = 0;
+  const service = createTaskService({
+    stateDir: path.join(root, 'state'),
+    profileStore: store,
+    loginStateVault: vault,
+    processAlive: async () => false,
+    workerFactory(_workerPath, kind) {
+      assert.equal(kind, 'session-import');
+      return new FakeWorker((message, child) => {
+        if (message.type !== 'import') return;
+        importMessages += 1;
+        setImmediate(() => void (async () => {
+          await writeSessionReceipt(message, child, 'committed');
+          child.emit('message', {
+            type: 'result',
+            result: {
+              status: 'partial', cookieCount: 1, localStorageCount: 0,
+              sessionStorageCount: 0, indexedDbCount: 0,
+              verification: 'storage_replaced_not_login_verified'
+            }
+          });
+          child.finish(0);
+        })());
+      });
+    }
+  });
+
+  const completed = await waitFor(async () => {
+    const operation = await service.getSessionImportOperation('profile_test', { operationId, requesterId });
+    return operation.state === 'succeeded' ? operation : null;
+  }, 3_000);
+  assert.equal(completed.result.cookieCount, 1);
+  assert.equal(importMessages, 1);
+  assert.equal(store.profile.state, 'idle');
+  assert.doesNotMatch(JSON.stringify(completed), /restart-cookie|restart-secret/u);
+  await service.close();
+});
+
+test('GET and duplicate start reconcile a committed Vault when terminal operation persistence keeps failing', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-import-terminal-persist-fail-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = fakeProfileStore(root);
+  const vault = fakeLoginStateVault();
+  const durableStore = new SessionImportOperationStore({
+    filePath: path.join(root, 'session-import-operations.json')
+  });
+  const operationStore = {
+    init: (...args) => durableStore.init(...args),
+    authorize: (...args) => durableStore.authorize(...args),
+    get: (...args) => durableStore.get(...args),
+    inspectInternal: (...args) => durableStore.inspectInternal(...args),
+    async upsert(value) {
+      if (['succeeded', 'outcome_unknown'].includes(value.state)) {
+        throw new Error('fixture terminal operation persistence failed');
+      }
+      return durableStore.upsert(value);
+    }
+  };
+  let importMessages = 0;
+  const service = createTaskService({
+    stateDir: path.join(root, 'state'),
+    profileStore: store,
+    loginStateVault: vault,
+    sessionImportOperationStore: operationStore,
+    workerFactory() {
+      return new FakeWorker((message, child) => {
+        if (message.type !== 'import') return;
+        importMessages += 1;
+        setImmediate(() => void (async () => {
+          await writeSessionReceipt(message, child, 'committed');
+          child.emit('message', {
+            type: 'result',
+            result: {
+              status: 'partial', cookieCount: 1, localStorageCount: 0,
+              sessionStorageCount: 0, indexedDbCount: 0,
+              verification: 'storage_replaced_not_login_verified'
+            }
+          });
+          child.finish(0);
+        })());
+      });
+    }
+  });
+  const options = {
+    operationId: '123e4567-e89b-42d3-a456-426614174006',
+    requesterId: 'extension-terminal-failure',
+    bundleFingerprint: '2'.repeat(64)
+  };
+  const bundle = {
+    origin: 'https://example.test',
+    cookies: [{ name: 'terminal-cookie', value: 'terminal-secret' }],
+    localStorage: []
+  };
+  await service.startSessionImport('profile_test', bundle, options);
+  await waitFor(() => store.profile.state === 'idle', 3_000);
+
+  const reconciled = await service.getSessionImportOperation('profile_test', options);
+  assert.equal(reconciled.state, 'succeeded');
+  assert.equal(reconciled.result.cookieCount, 1);
+  const duplicate = await service.startSessionImport('profile_test', bundle, options);
+  assert.equal(duplicate.state, 'succeeded');
+  assert.equal(importMessages, 1);
+  assert.doesNotMatch(JSON.stringify(reconciled), /terminal-cookie|terminal-secret/u);
   await service.close();
 });
 
@@ -1544,6 +2368,7 @@ test('a task queued behind a live session import wakes when the Profile becomes 
   const service = createTaskService({
     stateDir: path.join(root, 'state'),
     profileStore: store,
+    loginStateVault: fakeLoginStateVault(),
     allowedTaskRoots: [root],
     seedTaskTypes: [],
     cleanupReconcileIntervalMs: 20,
@@ -1610,6 +2435,7 @@ test('session import timeout requests rollback before releasing the Profile leas
   const service = createTaskService({
     stateDir: path.join(root, 'state'),
     profileStore: store,
+    loginStateVault: fakeLoginStateVault(),
     sessionImportTimeoutMs: 20,
     sessionImportRollbackGraceMs: 100,
     workerFactory(_workerPath, kind) {
@@ -1638,7 +2464,7 @@ test('session import timeout requests rollback before releasing the Profile leas
     localStorage: [{ name: 'token', value: 'storage-secret' }],
     source: { extensionId: 'fixture', tabUrl: 'https://example.test/' }
   }), { code: 'SESSION_IMPORT_TIMEOUT' });
-  assert.deepEqual(messages, ['import', 'cancel']);
+  assert.deepEqual(messages, ['prepare', 'import', 'cancel']);
   assert.equal(store.profile.state, 'idle');
   await service.close();
 });
@@ -1650,6 +2476,7 @@ test('session import hard kill without a receipt keeps the Profile blocked', asy
   const service = createTaskService({
     stateDir: path.join(root, 'state'),
     profileStore: store,
+    loginStateVault: fakeLoginStateVault(),
     sessionImportTimeoutMs: 20,
     sessionImportRollbackGraceMs: 20,
     workerFactory(_workerPath, kind) {
@@ -1680,6 +2507,7 @@ test('session import rollback failure never releases even when a close receipt e
   const service = createTaskService({
     stateDir: path.join(root, 'state'),
     profileStore: store,
+    loginStateVault: fakeLoginStateVault(),
     workerFactory(_workerPath, kind) {
       assert.equal(kind, 'session-import');
       return new FakeWorker((message, child) => {
@@ -1717,6 +2545,14 @@ test('Manager restart reconciles only a valid session cleanup receipt', async (t
   const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-import-restart-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const store = fakeProfileStore(root);
+  const vault = fakeLoginStateVault();
+  const sessionBundle = (value) => ({
+    origin: 'https://www.reddit.test',
+    scopeDomain: 'reddit.test',
+    cookies: [{ name: 'session', value, domain: '.reddit.test', session: true }],
+    sessionStorage: [{ name: 'tab', value }]
+  });
+  await vault.upsert(await store.get('profile_test'), sessionBundle('old-secret'));
   const stateDir = path.join(root, 'state');
   const ownerId = 'session-import:restart-confirmed';
   const workerPid = 50_501;
@@ -1725,6 +2561,7 @@ test('Manager restart reconciles only a valid session cleanup receipt', async (t
     ttlMs: 1_000,
     cleanupRequired: true
   });
+  await vault.prepareImport(await store.get('profile_test'), ownerId, sessionBundle('new-secret'));
   const receiptPath = path.join(
     root,
     'cleanup-receipts',
@@ -1743,11 +2580,15 @@ test('Manager restart reconciles only a valid session cleanup receipt', async (t
   const recovered = createTaskService({
     stateDir,
     profileStore: store,
+    loginStateVault: vault,
     processAlive: async () => false
   });
   await recovered.list({ caller: ADMIN });
   assert.equal(store.profile.state, 'idle');
   assert.equal(store.profile.lease, null);
+  assert.equal(vault.current()[0].cookies[0].value, 'old-secret');
+  assert.deepEqual(vault.events.at(-1).slice(0, 1), ['settle']);
+  assert.equal(vault.events.at(-1)[3], 'rolled_back');
   await assert.rejects(readFile(receiptPath, 'utf8'), { code: 'ENOENT' });
   await recovered.close();
 
@@ -1757,15 +2598,24 @@ test('Manager restart reconciles only a valid session cleanup receipt', async (t
     ttlMs: 1_000,
     cleanupRequired: true
   });
+  await vault.prepareImport(
+    await store.get('profile_test'),
+    missingOwnerId,
+    sessionBundle('unproven-secret')
+  );
   const blocked = createTaskService({
     stateDir,
     profileStore: store,
+    loginStateVault: vault,
     processAlive: async () => false
   });
   await blocked.list({ caller: ADMIN });
   assert.equal(store.profile.state, 'error');
   assert.equal(store.profile.lease.ownerId, missingOwnerId);
   assert.equal(store.profile.lease.cleanupRequired, true);
+  await assert.rejects(async () => vault.restore(await store.get('profile_test')), {
+    code: 'LOGIN_STATE_IMPORT_PENDING'
+  });
   await assert.rejects(blocked.close(), { code: 'SERVICE_SHUTDOWN_UNCONFIRMED' });
 });
 
@@ -1950,9 +2800,8 @@ test('session import worker maps Chrome state into a persistent context without 
   assert.equal(importedCookie.sameSite, 'None');
   assert.equal(importedCookie.expires, 2_000_000_000);
   const importedSessionCookie = importedCookies.find((cookie) => cookie.name === 'session');
-  const twelveHoursFromNow = Math.floor(Date.now() / 1_000) + 12 * 60 * 60;
-  assert.ok(Math.abs(importedSessionCookie.expires - twelveHoursFromNow) <= 2);
-  assert.equal(result.sessionCookieRetentionHours, 12);
+  assert.equal('expires' in importedSessionCookie, false);
+  assert.equal('sessionCookieRetentionHours' in result, false);
   assert.equal(calls.find((item) => item[0] === 'launch')[2].headless, true);
   assert.equal(calls.find((item) => item[0] === 'launch')[2].serviceWorkers, 'block');
   assert.deepEqual(storedEntries, [{ name: 'state', value: 'private' }]);

@@ -17,6 +17,7 @@ import {
   validateManagerIdentity
 } from './lib/manager-identity.mjs';
 import { ProfileStore, ProfileStoreError } from './lib/profile-store.mjs';
+import { LoginStateVault } from './lib/login-state-vault.mjs';
 import { redactSensitiveText, redactSensitiveValue } from './lib/redaction.mjs';
 import { isReservedAgentClientId } from './lib/principal.mjs';
 import {
@@ -47,6 +48,7 @@ const MANAGER_NAME = MANAGER_SERVICE;
 const MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url));
 const RESUME_NOTICE = 'Resume is explicit: the task module must inspect its checkpoint and current site state before repeating any action whose external outcome is unknown.';
 const AGENT_TOKEN_VERSION = 'ETMA1';
+const SESSION_OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
 function defaultDataDirectory() {
   if (process.env.ERIC_TASK_MASTER_HOME) return resolve(process.env.ERIC_TASK_MASTER_HOME);
@@ -203,7 +205,16 @@ function requireTaskMethod(service, name) {
 }
 
 function validatedSessionBundle(body, extension) {
-  const allowed = new Set(['origin', 'cookies', 'localStorage', 'source']);
+  const allowed = new Set([
+    'origin',
+    'scopeDomain',
+    'cookies',
+    'localStorage',
+    'sessionStorage',
+    'indexedDB',
+    'coverage',
+    'source'
+  ]);
   const unknown = Object.keys(body).filter((key) => !allowed.has(key));
   if (unknown.length) {
     throw new HttpError(400, 'INVALID_SESSION_BUNDLE', `Unsupported fields: ${unknown.join(', ')}`);
@@ -215,6 +226,20 @@ function validatedSessionBundle(body, extension) {
     origin = parsed.origin;
   } catch {
     throw new HttpError(400, 'INVALID_SESSION_ORIGIN', 'origin must be an HTTP(S) origin');
+  }
+  const originHostname = new URL(origin).hostname.toLowerCase();
+  const inferredScope = Array.isArray(body.cookies)
+    ? body.cookies
+      .map((cookie) => String(cookie?.domain || '').replace(/^\./, '').toLowerCase())
+      .filter((domain) => domain && (originHostname === domain || originHostname.endsWith(`.${domain}`)))
+      .sort((left, right) => left.split('.').length - right.split('.').length)[0]
+    : null;
+  const scopeDomain = String(body.scopeDomain || inferredScope || originHostname).replace(/^\./, '').toLowerCase();
+  if (
+    !scopeDomain || scopeDomain.length > 253 ||
+    (originHostname !== scopeDomain && !originHostname.endsWith(`.${scopeDomain}`))
+  ) {
+    throw new HttpError(400, 'INVALID_SESSION_SCOPE', 'scopeDomain must contain the selected origin');
   }
   if (!Array.isArray(body.cookies) || body.cookies.length > 5_000) {
     throw new HttpError(400, 'INVALID_SESSION_COOKIES', 'cookies must be an array of at most 5000 items');
@@ -245,6 +270,30 @@ function validatedSessionBundle(body, extension) {
       );
     }
   }
+  const sessionStorage = body.sessionStorage ?? [];
+  if (!Array.isArray(sessionStorage) || sessionStorage.length > 10_000) {
+    throw new HttpError(400, 'INVALID_SESSION_STORAGE', 'sessionStorage must be an array of at most 10000 items');
+  }
+  for (const item of sessionStorage) {
+    if (!item || typeof item.name !== 'string' || typeof item.value !== 'string') {
+      throw new HttpError(
+        400,
+        'INVALID_SESSION_STORAGE_ITEM',
+        'Each sessionStorage item must contain string name and value'
+      );
+    }
+  }
+  const indexedDB = body.indexedDB ?? [];
+  if (!Array.isArray(indexedDB) || indexedDB.length > 256) {
+    throw new HttpError(400, 'INVALID_INDEXED_DB', 'indexedDB must be an array of at most 256 databases');
+  }
+  const coverage = body.coverage ?? ['cookies', 'localStorage'];
+  if (
+    !Array.isArray(coverage) || coverage.length > 16 ||
+    coverage.some((item) => typeof item !== 'string' || item.length > 40)
+  ) {
+    throw new HttpError(400, 'INVALID_SESSION_COVERAGE', 'coverage must contain at most 16 short strings');
+  }
   if (!body.source || typeof body.source !== 'object' || typeof body.source.tabUrl !== 'string') {
     throw new HttpError(400, 'INVALID_SESSION_SOURCE', 'source.tabUrl is required');
   }
@@ -256,8 +305,12 @@ function validatedSessionBundle(body, extension) {
 
   return {
     origin,
+    scopeDomain,
     cookies: body.cookies,
     localStorage: body.localStorage,
+    sessionStorage,
+    indexedDB,
+    coverage,
     source: {
       extensionId: extension.id,
       tabUrl: body.source.tabUrl
@@ -266,7 +319,7 @@ function validatedSessionBundle(body, extension) {
 }
 
 function safeSessionResult(profileId, result) {
-  const allowedStatuses = new Set(['partial', 'manual_login_required', 'failed']);
+  const allowedStatuses = new Set(['verified', 'partial', 'manual_login_required', 'failed']);
   const status = allowedStatuses.has(result?.status) ? result.status : 'failed';
   const response = {
     profileId,
@@ -281,14 +334,72 @@ function safeSessionResult(profileId, result) {
   if (Number.isSafeInteger(result?.localStorageCount) && result.localStorageCount >= 0) {
     response.localStorageCount = result.localStorageCount;
   }
-  if (
-    Number.isSafeInteger(result?.sessionCookieRetentionHours) &&
-    result.sessionCookieRetentionHours >= 0 &&
-    result.sessionCookieRetentionHours <= 24
-  ) {
-    response.sessionCookieRetentionHours = result.sessionCookieRetentionHours;
+  if (Number.isSafeInteger(result?.sessionStorageCount) && result.sessionStorageCount >= 0) {
+    response.sessionStorageCount = result.sessionStorageCount;
+  }
+  if (Number.isSafeInteger(result?.indexedDbCount) && result.indexedDbCount >= 0) {
+    response.indexedDbCount = result.indexedDbCount;
+  }
+  if (result?.loginSite && typeof result.loginSite === 'object') {
+    const site = result.loginSite;
+    response.loginSite = {
+      id: typeof site.id === 'string' ? site.id.slice(0, 64) : undefined,
+      origin: typeof site.origin === 'string' ? site.origin.slice(0, 2048) : undefined,
+      scopeDomain: typeof site.scopeDomain === 'string' ? site.scopeDomain.slice(0, 253) : undefined,
+      cookieState: typeof site.cookieState === 'string' ? site.cookieState.slice(0, 40) : undefined,
+      updatedAt: typeof site.updatedAt === 'string' ? site.updatedAt.slice(0, 64) : undefined,
+      verification: typeof site.verification === 'string' ? site.verification.slice(0, 40) : undefined,
+      coverage: Array.isArray(site.coverage)
+        ? site.coverage.filter((item) => typeof item === 'string').slice(0, 16)
+        : []
+    };
   }
   return response;
+}
+
+function validatedSessionOperationId(value) {
+  if (typeof value !== 'string' || !SESSION_OPERATION_ID.test(value)) {
+    throw new HttpError(
+      400,
+      'SESSION_IMPORT_OPERATION_ID_REQUIRED',
+      'Idempotency-Key must contain one UUID operation id'
+    );
+  }
+  return value.toLowerCase();
+}
+
+function sessionBundleFingerprint(secret, bundle) {
+  return createHmac('sha256', secret).update(JSON.stringify(bundle), 'utf8').digest('hex');
+}
+
+function safeSessionImportOperation(profileId, operation) {
+  const allowedStates = new Set(['queued', 'running', 'succeeded', 'failed', 'outcome_unknown']);
+  const state = allowedStates.has(operation?.state) ? operation.state : 'outcome_unknown';
+  const output = {
+    operationId: validatedSessionOperationId(operation?.operationId),
+    profileId,
+    state,
+    stage: typeof operation?.stage === 'string' && /^[a-z0-9_:-]{1,80}$/u.test(operation.stage)
+      ? operation.stage
+      : state,
+    createdAt: typeof operation?.createdAt === 'string' ? operation.createdAt.slice(0, 64) : null,
+    updatedAt: typeof operation?.updatedAt === 'string' ? operation.updatedAt.slice(0, 64) : null,
+    completedAt: typeof operation?.completedAt === 'string' ? operation.completedAt.slice(0, 64) : null
+  };
+  if (operation?.result && state === 'succeeded') {
+    output.result = safeSessionResult(profileId, operation.result);
+  }
+  if (operation?.error && ['failed', 'outcome_unknown'].includes(state)) {
+    output.error = {
+      code: typeof operation.error.code === 'string' && /^[A-Z0-9_]{1,80}$/u.test(operation.error.code)
+        ? operation.error.code
+        : 'SESSION_IMPORT_FAILED',
+      message: state === 'outcome_unknown'
+        ? 'Session import outcome could not be proven; the Profile remains blocked'
+        : 'Session import failed without changing the public credential boundary'
+    };
+  }
+  return output;
 }
 
 function errorResponse(error) {
@@ -399,6 +510,7 @@ export async function createManager({
     ...(profileProcessAlive ? { processAlive: profileProcessAlive } : {})
   });
   await profileStore.init();
+  const loginStateVault = new LoginStateVault({ secret: config.managerToken, now });
 
   const stateDir = join(resolvedDataDir, 'tasks');
   const taskInboxRoot = join(resolvedDataDir, 'task-inbox');
@@ -406,6 +518,7 @@ export async function createManager({
   const createdTaskService = suppliedTaskService === undefined && typeof taskServiceFactory === 'function'
     ? await taskServiceFactory({
       profileStore,
+      loginStateVault,
       stateDir,
       taskTypesFile: join(resolvedDataDir, 'task-types.json'),
       taskTypesRoot: join(resolvedDataDir, 'task-types'),
@@ -743,6 +856,8 @@ export async function createManager({
 
     const profileMatch = /^\/v1\/profiles\/([^/]+)$/.exec(url.pathname);
     const profileActionMatch = /^\/v1\/profiles\/([^/]+)\/(open|close|session)$/.exec(url.pathname);
+    const profileSessionOperationMatch = /^\/v1\/profiles\/([^/]+)\/session-operations\/([^/]+)$/.exec(url.pathname);
+    const profileLoginSitesMatch = /^\/v1\/profiles\/([^/]+)\/login-sites(?:\/([^/]+))?$/.exec(url.pathname);
     const taskTypeMatch = /^\/v1\/task-types\/([^/]+)$/.exec(url.pathname);
     const taskMatch = /^\/v1\/tasks\/([^/]+)$/.exec(url.pathname);
     const taskActionMatch = /^\/v1\/tasks\/([^/]+)\/(cancel|resume|continue)$/.exec(url.pathname);
@@ -752,9 +867,30 @@ export async function createManager({
     if (request.method === 'GET' && url.pathname === '/v1/profiles') {
       const auth = await authenticate(request);
       requireRole(auth, 'manager-admin', 'agent', 'extension', 'dashboard');
-      const profiles = (await profileStore.list())
-        .filter((profile) => canUseProfile(profile, auth))
-        .map(publicProfile);
+      const visibleProfiles = (await profileStore.list()).filter((profile) => canUseProfile(profile, auth));
+      const profiles = await Promise.all(visibleProfiles.map(async (profile) => {
+        let loginStateSummary = {
+          siteCount: 0,
+          expiredSiteCount: 0,
+          attentionSiteCount: 0,
+          lastUpdatedAt: null,
+          status: 'ready'
+        };
+        if ((profile.kind || 'persistent') === 'persistent') {
+          try {
+            loginStateSummary = { ...await loginStateVault.summary(profile), status: 'ready' };
+          } catch {
+            // One corrupt/unreadable Profile vault must not make every other
+            // Profile disappear from the extension, Dashboard, or Agent.
+            loginStateSummary = {
+              ...loginStateSummary,
+              status: 'unreadable',
+              errorCode: 'LOGIN_STATE_VAULT_UNREADABLE'
+            };
+          }
+        }
+        return publicProfile({ ...profile, loginStateSummary });
+      }));
       sendJson(response, 200, { profiles }, cors);
       return;
     }
@@ -790,26 +926,90 @@ export async function createManager({
       sendJson(response, 200, { removed: publicProfile(removed) }, cors);
       return;
     }
+    if (profileLoginSitesMatch && request.method === 'GET') {
+      const auth = await authenticate(request);
+      requireRole(auth, 'manager-admin', 'agent', 'extension', 'dashboard');
+      const profileId = decodeURIComponent(profileLoginSitesMatch[1]);
+      const profile = requireProfileAccess(await profileStore.get(profileId), auth);
+      let loginSites;
+      try {
+        loginSites = await loginStateVault.list(profile);
+      } catch {
+        throw new HttpError(
+          500,
+          'LOGIN_STATE_VAULT_UNREADABLE',
+          'Profile login-state metadata could not be read'
+        );
+      }
+      sendJson(response, 200, { profileId, loginSites }, cors);
+      return;
+    }
+    if (profileLoginSitesMatch && profileLoginSitesMatch[2] && request.method === 'DELETE') {
+      const auth = await authenticate(request);
+      requireRole(auth, 'manager-admin', 'extension', 'dashboard');
+      const profileId = decodeURIComponent(profileLoginSitesMatch[1]);
+      const loginSiteId = decodeURIComponent(profileLoginSitesMatch[2]);
+      const profile = requireProfileAccess(await profileStore.get(profileId), auth, { manage: true });
+      const removed = await loginStateVault.remove(profile, loginSiteId);
+      if (!removed) throw new HttpError(404, 'LOGIN_SITE_NOT_FOUND', 'Profile login site was not found');
+      sendJson(response, 200, { profileId, removed: loginSiteId }, cors);
+      return;
+    }
+    if (profileSessionOperationMatch && request.method === 'GET') {
+      const auth = await authenticate(request);
+      requireRole(auth, 'extension');
+      const profileId = decodeURIComponent(profileSessionOperationMatch[1]);
+      const operationId = validatedSessionOperationId(decodeURIComponent(profileSessionOperationMatch[2]));
+      requireProfileAccess(await profileStore.get(profileId), auth);
+      const getSessionImportOperation = requireTaskMethod(taskService, 'getSessionImportOperation');
+      let operation;
+      try {
+        operation = await getSessionImportOperation(profileId, {
+          operationId,
+          requesterId: auth.clientId
+        });
+      } catch (error) {
+        throw new HttpError(
+          Number.isInteger(error?.statusCode) ? error.statusCode : 500,
+          typeof error?.code === 'string' ? error.code : 'SESSION_IMPORT_OPERATION_FAILED',
+          'Session import operation could not be read'
+        );
+      }
+      sendJson(response, 200, { operation: safeSessionImportOperation(profileId, operation) }, cors);
+      return;
+    }
     if (profileActionMatch && request.method === 'POST') {
       const profileId = decodeURIComponent(profileActionMatch[1]);
       const actionName = profileActionMatch[2];
       const auth = await authenticate(request);
       if (actionName === 'session') {
         requireRole(auth, 'extension');
-        const bundle = validatedSessionBundle(await readJson(request), auth.extension);
-        const importSession = requireTaskMethod(taskService, 'importSession');
+        const operationId = validatedSessionOperationId(request.headers['idempotency-key']);
+        const bundle = validatedSessionBundle(
+          await readJson(request, { maxBytes: 64 * 1024 * 1024 }),
+          auth.extension
+        );
+        const startSessionImport = requireTaskMethod(taskService, 'startSessionImport');
         requireProfileAccess(await profileStore.get(profileId), auth);
-        let result;
+        let operation;
         try {
-          result = await importSession(profileId, bundle);
+          operation = await startSessionImport(profileId, bundle, {
+            operationId,
+            requesterId: auth.clientId,
+            bundleFingerprint: sessionBundleFingerprint(config.managerToken, bundle)
+          });
         } catch (error) {
           throw new HttpError(
             Number.isInteger(error?.statusCode) ? error.statusCode : 500,
             typeof error?.code === 'string' ? error.code : 'SESSION_IMPORT_FAILED',
-            'Session import failed'
+            'Session import could not be accepted'
           );
         }
-        sendJson(response, 200, safeSessionResult(profileId, result), cors);
+        const statusUrl = `/v1/profiles/${encodeURIComponent(profileId)}/session-operations/${encodeURIComponent(operationId)}`;
+        sendJson(response, 202, {
+          operation: safeSessionImportOperation(profileId, operation),
+          statusUrl
+        }, { ...cors, location: statusUrl });
         return;
       }
 

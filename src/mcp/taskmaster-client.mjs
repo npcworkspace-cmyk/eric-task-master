@@ -28,6 +28,7 @@ const PROJECT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..'
 export const TASKMASTER_CLIENT_METHODS = Object.freeze([
   'getStatus',
   'listProfiles',
+  'listProfileLoginSites',
   'createProfile',
   'updateProfile',
   'openProfile',
@@ -292,6 +293,12 @@ export class HttpTaskMasterClient {
   async listProfiles() {
     const payload = await this.#request('/v1/profiles');
     return Array.isArray(payload.profiles) ? payload.profiles : [];
+  }
+
+  async listProfileLoginSites(profileId) {
+    assertIdentifier(profileId, 'profileId');
+    const payload = await this.#request(`/v1/profiles/${encodeURIComponent(profileId)}/login-sites`);
+    return Array.isArray(payload.loginSites) ? payload.loginSites : [];
   }
 
   async createProfile(input) {

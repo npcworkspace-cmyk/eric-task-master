@@ -10,6 +10,7 @@ import { createOutputBudget } from '../lib/output-budget.mjs';
 import { redactSensitiveText, redactSensitiveValue } from '../lib/redaction.mjs';
 import { createSemanticObserver } from '../lib/semantic-observer.mjs';
 import { createUserHandoff } from '../lib/user-handoff.mjs';
+import { restoreLoginStates } from './login-state-runtime.mjs';
 import { writeCleanupReceipt } from '../lib/cleanup-receipt.mjs';
 
 const DEFAULT_HEARTBEAT_MS = 20_000;
@@ -468,6 +469,10 @@ export async function runTaskWorker(config, {
       }));
     } else {
       context = await awaitExecution(browserType.launchPersistentContext(config.profile.userDataDir, launchOptions));
+      const loginStates = Array.isArray(config.profile.loginStates) ? config.profile.loginStates : [];
+      const loginStateRestore = await awaitExecution(restoreLoginStates(context, loginStates));
+      config.profile.loginStates = [];
+      safeSend({ type: 'login-states-applied', ids: loginStateRestore.applied });
     }
     const pages = context.pages();
     const page = pages[0] || await awaitExecution(context.newPage());

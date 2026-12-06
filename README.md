@@ -4,7 +4,7 @@
 
 **A durable browser automation task system for AI agents.**
 
-Version: **1.0.4**
+Version: **1.1.0**
 
 AI agents can reason, plan, and write code, but browser execution is often their weakest link. Built-in agent browsers are convenient for short sessions yet commonly lose login state, task continuity, and recovery context. Thin CDP controllers offer fast low-level access, but leave every Agent to rebuild orchestration, progress tracking, cleanup, and error recovery for each job.
 
@@ -18,7 +18,7 @@ Task Master is a general execution base, not a site-specific bot. Combined with 
 
 - unattended research, monitoring, and source-backed web collection;
 - long-running batch work across hundreds of pages without keeping an Agent turn open;
-- authenticated back-office, portal, CMS, CRM, and account workflows through isolated persistent Profiles;
+- authenticated back-office, portal, CMS, CRM, and account workflows through isolated persistent Profiles, with one-click reuse of a site already signed in in the user's Chromium browser;
 - clean no-login jobs through disposable ephemeral Profiles;
 - parallel multi-Agent operations without tabs, login state, or task records colliding;
 - recurring operational workflows invoked by an Agent, scheduler, or business system;
@@ -40,7 +40,7 @@ Task Master does not replace Agent reasoning. It gives that reasoning a dependab
 ## The three-layer model
 
 1. **Task Master runtime** — pure Playwright execution, persistent and ephemeral Profiles, queues, durable tasks, progress, recovery, evidence, and cleanup.
-2. **Real-browser control panel** — the Chromium extension manages Profiles, opens the Dashboard, and transfers the current site's login only after an explicit user click. It never becomes the page-automation engine.
+2. **Real-browser control panel** — the Chromium extension manages Profiles, opens the Dashboard, and copies the active site's reusable login state into a selected Profile with one click. Each Profile can keep multiple sites, show Cookie expiry, and refresh them independently. The extension never becomes the page-automation engine.
 3. **MCP + Skills + Task Packs** — Agents receive a compact, high-level task interface while reusable domain capabilities stay independent from the core runtime.
 
 This separation keeps the base universal: improve one execution engine, then define many specialized automation workers above it.
@@ -81,7 +81,7 @@ The Agent then uses one durable loop: discover a task type, start once with an i
 
 ### Profiles
 
-- **persistent** — isolated reusable state for logged-in and recurring work;
+- **persistent** — isolated reusable state for logged-in and recurring work; multiple website logins can be synced, inspected, and refreshed independently from the extension;
 - **ephemeral / 隐身临时** — a clean non-persistent browser for each no-login task, destroyed after cleanup.
 
 ### Behavior

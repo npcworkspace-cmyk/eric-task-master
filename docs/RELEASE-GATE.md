@@ -14,7 +14,7 @@ npm run check
 
 1. static version, dependency, Manifest V3, pure-Playwright, icon, launcher, and Skill-boundary checks;
 2. serial unit, integration, security, registration, protocol, recovery, and real-browser tests;
-3. real Chromium feature acceptance across fast/human/adaptive behavior, session import, click/input/select, upload/download, storage, screenshot, progress, checkpoint, artifacts, ephemeral isolation, user handoff, and cleanup;
+3. real Chromium feature acceptance across fast/human/adaptive behavior, multi-site login-state import and replay, structured IndexedDB transfer, click/input/select, upload/download, storage, screenshot, progress, checkpoint, artifacts, ephemeral isolation, user handoff, and cleanup;
 4. a commercial acceptance workload with bounded concurrency, same-Profile FIFO pressure, queued cancellation, browser timeout diagnostics, ephemeral zero-state verification, quiescence, and Manager restart history recovery.
 
 Any failed assertion blocks release. The commercial workload report can be persisted with:
@@ -63,7 +63,7 @@ Before dispatch, an authenticated repository administrator must verify Release i
 - missing, changed, hard-linked, or unstable artifacts;
 - wrong/replayed Manager identity, role violations, and credential redaction;
 - task-module inspection timeout/exit/error and transactional Task Pack conflicts;
-- extension session-transfer drift, permission revocation, rollback, and cleanup.
+- extension login-state drift, site-family replacement, encrypted replay, rollback, and cleanup.
 
 ## Honest boundary
 

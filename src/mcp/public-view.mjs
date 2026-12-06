@@ -8,6 +8,16 @@ export const MAX_ARTIFACT_CHUNK_BYTES = 48 * 1024;
 
 const FORBIDDEN_KEY = /(?:token|cookie|authorization|header|password|secret|modulepath|userdata|outputdir|checkpoint|session|lease|\bpath\b|pid)/i;
 const SAFE_EVIDENCE_KINDS = new Set(['artifact', 'count', 'hash', 'message', 'note', 'url']);
+const LOGIN_COOKIE_STATES = new Set([
+  'current',
+  'empty',
+  'expired',
+  'partially_expired',
+  'expiring_soon',
+  'session_only'
+]);
+const LOGIN_COVERAGE = new Set(['cookies', 'localStorage', 'sessionStorage', 'indexedDB', 'indexedDB_partial']);
+const LOGIN_VERIFICATION_STATES = new Set(['unverified', 'verified', 'failed']);
 
 function stringValue(value, maxLength = 256) {
   if (typeof value !== 'string') return undefined;
@@ -92,6 +102,45 @@ export function publicStatus(status) {
 
 export function publicProfile(profile) {
   return safeJson(publicManagerProfile(profile)) || {};
+}
+
+export function publicLoginSite(site) {
+  let origin;
+  try {
+    const parsed = new URL(site?.origin);
+    origin = ['http:', 'https:'].includes(parsed.protocol) ? parsed.origin : undefined;
+  } catch {
+    origin = undefined;
+  }
+  const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  const timestamp = (value) => value === null ? null : stringValue(value, 64);
+  const coverage = Array.isArray(site?.coverage)
+    ? site.coverage.slice(0, 16).filter((item) => LOGIN_COVERAGE.has(item))
+    : undefined;
+  return definedEntries([
+    ['id', stringValue(site?.id, 128)],
+    ['origin', origin],
+    ['scopeDomain', stringValue(site?.scopeDomain, 253)],
+    ['host', stringValue(site?.host, 253)],
+    ['cookieState', LOGIN_COOKIE_STATES.has(site?.cookieState) ? site.cookieState : undefined],
+    ['cookieCount', count(site?.cookieCount)],
+    ['sessionCookieCount', count(site?.sessionCookieCount)],
+    ['persistentCookieCount', count(site?.persistentCookieCount)],
+    ['expiredCookieCount', count(site?.expiredCookieCount)],
+    ['expiringSoonCookieCount', count(site?.expiringSoonCookieCount)],
+    ['originCount', count(site?.originCount)],
+    ['localStorageCount', count(site?.localStorageCount)],
+    ['sessionStorageCount', count(site?.sessionStorageCount)],
+    ['indexedDbCount', count(site?.indexedDbCount)],
+    ['earliestExpiryAt', timestamp(site?.earliestExpiryAt)],
+    ['latestExpiryAt', timestamp(site?.latestExpiryAt)],
+    ['coverage', coverage],
+    ['capturedAt', timestamp(site?.capturedAt)],
+    ['updatedAt', timestamp(site?.updatedAt)],
+    ['lastAppliedAt', timestamp(site?.lastAppliedAt)],
+    ['lastVerifiedAt', timestamp(site?.lastVerifiedAt)],
+    ['verification', LOGIN_VERIFICATION_STATES.has(site?.verification) ? site.verification : undefined]
+  ]);
 }
 
 function publicProgress(progress) {
