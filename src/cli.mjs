@@ -36,6 +36,8 @@ Profiles:
   taskmaster profiles default NAME_OR_ID
   taskmaster profiles rename NAME_OR_ID --name NEW_NAME
   taskmaster profiles open|close|delete NAME_OR_ID
+  taskmaster profiles proxy NAME_OR_ID --input @proxy.json
+  taskmaster profiles proxy-test|proxy-rotate NAME_OR_ID
 
 Manager:
   taskmaster panel
@@ -902,14 +904,22 @@ async function profileCommand(action, args, options, json) {
     result = await requestJson(context.config, `/v1/profiles/${encodeURIComponent(identifier)}`, {
       method: 'PATCH', body, token: context.token
     });
+  } else if (action === 'proxy') {
+    if (typeof options.input !== 'string' || !options.input.startsWith('@')) {
+      throw cliError('PROXY_INPUT_FILE_REQUIRED', 'Use --input @proxy.json to keep proxy credentials out of command-line arguments');
+    }
+    result = await requestJson(context.config, `/v1/profiles/${encodeURIComponent(identifier)}`, {
+      method: 'PATCH', body: { proxy: await parseJsonInput(options.input, 'proxy settings') }, token: context.token
+    });
   } else if (action === 'delete') {
     result = await requestJson(context.config, `/v1/profiles/${encodeURIComponent(identifier)}`, {
       method: 'DELETE', token: context.token, timeoutMs: 30_000
     });
-  } else if (action === 'open' || action === 'close') {
+  } else if (['open', 'close', 'proxy-test', 'proxy-rotate'].includes(action)) {
     result = await requestJson(context.config, `/v1/profiles/${encodeURIComponent(identifier)}/actions`, {
       method: 'POST', body: { action }, token: context.token,
-      timeoutMs: action === 'open' ? PROFILE_ACTION_TIMEOUT_MS : 45_000
+      timeoutMs: action === 'open' ? PROFILE_ACTION_TIMEOUT_MS
+        : action.startsWith('proxy-') ? 180_000 : 45_000
     });
   } else {
     throw cliError('UNKNOWN_COMMAND', `Unknown profiles command: ${action}`);
@@ -1174,7 +1184,7 @@ async function main() {
   }
   if (command === 'profiles') {
     const action = args.shift() || 'list';
-    assertAllowedOptions(options, action === 'create' || action === 'rename' ? ['name'] : []);
+    assertAllowedOptions(options, action === 'create' || action === 'rename' ? ['name'] : action === 'proxy' ? ['input'] : []);
     return profileCommand(action, args, options, json);
   }
   if (command === 'manager') {

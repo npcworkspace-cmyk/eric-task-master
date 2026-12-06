@@ -6,6 +6,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { probeChromeProfileUsage } from '../lib/process-tree.mjs';
+import { proxyChromeArguments } from './browser-engine.mjs';
 
 const execute = promisify(execFile);
 
@@ -54,6 +55,7 @@ export async function createNativeChrome(profile, {
   requestClose = requestNativeClose,
   platform = process.platform,
   initialUrl = 'about:blank',
+  proxyServer,
   pollMs = 250,
   pause = sleep,
   now = Date.now,
@@ -70,7 +72,8 @@ export async function createNativeChrome(profile, {
   }
   const executable = await findExecutable();
   if (signal?.aborted) throw signal.reason;
-  const child = spawnProcess(executable, [`--user-data-dir=${directory}`, '--no-first-run', '--new-window', initialUrl], {
+  const proxyArguments = proxyServer ? proxyChromeArguments(proxyServer) : [];
+  const child = spawnProcess(executable, [`--user-data-dir=${directory}`, '--no-first-run', '--new-window', ...proxyArguments, initialUrl], {
     // Keep Chrome in the supervisor's process tree for the Manager's bounded cleanup.
     detached: false, windowsHide: true, stdio: 'ignore', shell: false
   });

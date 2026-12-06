@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { PROFILE_LAUNCH_TIMEOUT_MS } from '../contracts.mjs';
+import { PROFILE_LAUNCH_TIMEOUT_MS, PROFILE_OPEN_TIMEOUT_MS } from '../contracts.mjs';
 import { createNativeChrome } from './native-chrome.mjs';
 import { probeChromeProfileUsage } from '../lib/process-tree.mjs';
 import { redactSensitiveText } from '../lib/redaction.mjs';
+import { closeProxyAttempt, createProfileProxyRuntime, createProxyRetryState, receiveProxyAck } from './proxy-runtime.mjs';
 
 let processCleanupConfirmed = true;
 let activeCleanupAck = null;
@@ -41,12 +42,12 @@ function sendCleanupWithAck(message, timeoutMs = 2_000) {
   });
 }
 
-async function closeBrowser(browser, profile, probeProfile, timeoutMs = 10_000) {
+async function closeBrowser(browser, profile, probeProfile, timeoutMs = 10_000, closeOperation = () => browser.close()) {
   if (!browser) return await probeProfile(profile.userDataDir).catch(() => 'unknown') === 'inactive';
   let timer;
   try {
     return await Promise.race([
-      browser.close(),
+      closeOperation(),
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('close timeout')), timeoutMs);
       })
@@ -63,22 +64,69 @@ export async function runProfileWorker(profile, {
   probeProfile = probeChromeProfileUsage,
   sendMessage = send,
   sendCleanup = sendCleanupWithAck,
+  prepareProxy = createProfileProxyRuntime,
+  proxyOptions = {},
+  openTimeoutMs = PROFILE_OPEN_TIMEOUT_MS,
   signal
 } = {}) {
   processCleanupConfirmed = false;
   let browser;
+  let browserClosePromise;
+  let proxyRuntime;
   let heartbeat;
   let stage = 'launch-native-chrome';
+  const controller = new AbortController();
+  const stop = () => controller.abort(signal?.reason);
+  if (signal?.aborted) stop();
+  else signal?.addEventListener('abort', stop, { once: true });
+  const startupTimer = setTimeout(() => controller.abort(Object.assign(new Error('Profile did not open in time'),
+    { code: 'PROFILE_OPEN_TIMEOUT' })), openTimeoutMs);
+  startupTimer.unref?.();
   const sendHeartbeat = () => sendMessage({ type: 'heartbeat', stage, at: new Date().toISOString() });
   try {
     sendHeartbeat();
     heartbeat = setInterval(sendHeartbeat, 10_000);
     heartbeat.unref?.();
-    browser = await openChrome(profile, { signal });
-    await browser.ready({ timeoutMs: PROFILE_LAUNCH_TIMEOUT_MS, signal });
+    const retryState = createProxyRetryState(profile);
+    let forceNew = false;
+    while (true) {
+      if (controller.signal.aborted) throw controller.signal.reason;
+      stage = 'launch-native-chrome';
+      proxyRuntime = await prepareProxy(profile, { ...proxyOptions, forceNew, signal: controller.signal, sendMessage });
+      retryState.note(proxyRuntime);
+      if (controller.signal.aborted) throw controller.signal.reason;
+      browser = await openChrome(profile, { signal: controller.signal,
+        ...(proxyRuntime ? { proxyServer: proxyRuntime.server, initialUrl: proxyRuntime.initialUrl } : {}) });
+      await browser.ready({ timeoutMs: PROFILE_LAUNCH_TIMEOUT_MS, signal: controller.signal });
+      try {
+        if (proxyRuntime) {
+          stage = 'verify-profile-proxy';
+          await proxyRuntime.verifyBrowser();
+        }
+        break;
+      } catch (error) {
+        if (!retryState.retry(error, proxyRuntime, controller.signal)) {
+          const failure = retryState.failure(error, proxyRuntime, controller.signal);
+          if (failure !== error) await proxyRuntime?.recordFailure?.(failure);
+          if (controller.signal.aborted) throw controller.signal.reason;
+          throw failure;
+        }
+        browserClosePromise ||= Promise.resolve().then(() => browser.close());
+        await closeProxyAttempt(async () => await browserClosePromise === true, proxyRuntime, {
+          timeoutMs: proxyOptions.attemptCloseTimeoutMs || 10_000
+        });
+        if (controller.signal.aborted) throw controller.signal.reason;
+        browser = null;
+        browserClosePromise = null;
+        proxyRuntime = null;
+        forceNew = true;
+      }
+    }
+    if (controller.signal.aborted) throw controller.signal.reason;
+    clearTimeout(startupTimer);
     stage = 'ready';
     sendMessage({ type: 'ready', at: new Date().toISOString() });
-    await browser.waitForClose(signal);
+    await browser.waitForClose(controller.signal);
     return { ok: true };
   } catch (error) {
     sendMessage({
@@ -98,7 +146,11 @@ export async function runProfileWorker(profile, {
     return { ok: false, error };
   } finally {
     clearInterval(heartbeat);
-    const browserClosed = await closeBrowser(browser, profile, probeProfile);
+    clearTimeout(startupTimer);
+    signal?.removeEventListener('abort', stop);
+    const browserClosed = await closeBrowser(browser, profile, probeProfile, 10_000,
+      () => browserClosePromise || browser.close());
+    if (browserClosed) await proxyRuntime?.close().catch(() => {});
     const cleanupAcknowledged = await sendCleanup({
       type: 'closed', browserClosed, at: new Date().toISOString()
     });
@@ -110,6 +162,7 @@ if (typeof process.send === 'function') {
   const controller = new AbortController();
   let started = false;
   process.on('message', (message) => {
+    if (receiveProxyAck(message)) return;
     if (message?.type === 'open' && !started) {
       started = true;
       void runProfileWorker(message.profile, { signal: controller.signal }).finally(() => {

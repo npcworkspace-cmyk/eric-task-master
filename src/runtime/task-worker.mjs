@@ -4,7 +4,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createOutputBudget } from '../lib/output-budget.mjs';
 import { redactSensitiveText, redactSensitiveValue } from '../lib/redaction.mjs';
-import { launchChromeProfile } from './browser-engine.mjs';
+import { launchChromeProfile, profileProxyChromeOptions } from './browser-engine.mjs';
+import { closeProxyAttempt, createProfileProxyRuntime, createProxyRetryState, receiveProxyAck } from './proxy-runtime.mjs';
 
 const notWaiting = () => ({ accepted: false, waitId: null, reason: 'TASK_NOT_WAITING' });
 let externalResume = notWaiting;
@@ -104,13 +105,13 @@ function normalizeProgress(update = {}) {
   };
 }
 
-function closeContext(context, reportCleanup, timeoutMs = 10_000) {
+function closeContext(context, reportCleanup, timeoutMs = 10_000, closeOperation = () => context.close()) {
   // No context handle is not cleanup proof: a failed launch can still have
   // started a Chrome child. Let the Manager contain the owned process tree.
   if (!context) return reportCleanup(false, { phase: 'close', reason: 'missing_context' });
   const startedAt = Date.now();
   let timer;
-  const closing = Promise.resolve().then(() => context.close()).then(() => {
+  const closing = Promise.resolve().then(closeOperation).then(() => {
     clearTimeout(timer);
     return reportCleanup(true);
   }, (error) => {
@@ -239,6 +240,8 @@ export async function runTaskWorker(config, {
   verificationProbeIntervalMs = 5 * 60_000,
   verificationPauseAfterMs = 20 * 60_000,
   heartbeatIntervalMs = 10_000,
+  prepareProxy = createProfileProxyRuntime,
+  proxyOptions = {},
   signal
 } = {}) {
   const controller = new AbortController();
@@ -249,6 +252,8 @@ export async function runTaskWorker(config, {
   else signal?.addEventListener('abort', stop, { once: true });
 
   let context;
+  let contextClosePromise;
+  let proxyRuntime;
   let launchPromise;
   let cleanupPromise;
   let cleanupTimer;
@@ -299,6 +304,9 @@ export async function runTaskWorker(config, {
 
   const reportCleanup = async (browserClosed, details) => {
     if (browserClosed ? cleanupSucceededReported : cleanupFailedReported || cleanupSucceededReported) return;
+    // Keep the adapter alive until the owned Chrome is actually closed. A stop
+    // request or a timed-out close is not browser cleanup proof.
+    if (browserClosed) await proxyRuntime?.close().catch(() => {});
     if (browserClosed) cleanupSucceededReported = true;
     else cleanupFailedReported = true;
     const acknowledged = await sendCleanup({
@@ -311,7 +319,7 @@ export async function runTaskWorker(config, {
     cleanupPromise ||= closeContext(ownedContext, async (browserClosed, details) => {
       clearTimeout(cleanupTimer);
       await reportCleanup(browserClosed, details);
-    });
+    }, 10_000, () => contextClosePromise || ownedContext.close());
     return cleanupPromise;
   };
 
@@ -367,12 +375,45 @@ export async function runTaskWorker(config, {
     heartbeat = setInterval(() => sendMessage({ type: 'heartbeat', at: new Date().toISOString() }), heartbeatIntervalMs);
     heartbeat.unref?.();
     sendMessage({ type: 'heartbeat', at: new Date().toISOString() });
-    const playwright = await abortable(loadPlaywright);
-    context = await abortable(() => {
-      launchPromise = launchChromeProfile(playwright, config.profile);
-      return launchPromise;
-    });
-    assertActive();
+    const retryState = createProxyRetryState(config.profile);
+    let forceNew = false;
+    let playwright;
+    while (true) {
+      proxyRuntime = await abortable(() => prepareProxy(config.profile, {
+        ...proxyOptions, forceNew, sendMessage, signal: controller.signal
+      }));
+      retryState.note(proxyRuntime);
+      playwright ||= await abortable(loadPlaywright);
+      context = await abortable(() => {
+        launchPromise = launchChromeProfile(playwright, config.profile,
+          proxyRuntime ? profileProxyChromeOptions(proxyRuntime.server) : {});
+        return launchPromise;
+      });
+      assertActive();
+      try {
+        if (proxyRuntime) await abortable(() => proxyRuntime.verifyBrowser(context));
+        break;
+      } catch (error) {
+        if (!retryState.retry(error, proxyRuntime, controller.signal)) {
+          const failure = retryState.failure(error, proxyRuntime, controller.signal);
+          if (failure !== error) await proxyRuntime?.recordFailure?.(failure);
+          assertActive();
+          throw failure;
+        }
+        // Attempt cleanup deliberately does not release the Profile lease or
+        // disconnect the worker. An uncertain close goes to final containment.
+        contextClosePromise ||= Promise.resolve().then(() => context.close());
+        await closeProxyAttempt(() => contextClosePromise, proxyRuntime, {
+          timeoutMs: proxyOptions.attemptCloseTimeoutMs || 10_000
+        });
+        assertActive();
+        context = null;
+        contextClosePromise = null;
+        launchPromise = null;
+        proxyRuntime = null;
+        forceNew = true;
+      }
+    }
     const page = context.pages()[0] || await abortable(() => context.newPage());
     const browser = context.browser?.() || null;
 
@@ -585,6 +626,7 @@ if (typeof process.send === 'function') {
     setTimeout(() => process.exit(0), 25);
   };
   process.on('message', (message) => {
+    if (receiveProxyAck(message)) return;
     if (message?.type === 'start' && !started) {
       started = true;
       // This callback also handles cleanup completed by a late launch handle

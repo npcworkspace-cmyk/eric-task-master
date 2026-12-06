@@ -68,8 +68,8 @@ async function staticChecks() {
   invariant(lock.version === VERSION && lock.packages?.['']?.version === VERSION, 'package-lock version differs');
   invariant(/^3\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(VERSION), 'v3 release must use a stable semantic version');
   invariant(packageJson.bin?.taskmaster === './src/cli.mjs', 'CLI binary contract changed');
-  invariant(JSON.stringify(Object.keys(packageJson.dependencies || {})) === JSON.stringify(['playwright']),
-    'Playwright must be the only production dependency');
+  invariant(JSON.stringify(Object.keys(packageJson.dependencies || {})) === JSON.stringify(['playwright', 'proxy-chain']),
+    'Production dependencies must remain limited to Playwright and the authenticated proxy adapter');
   invariant(Object.keys(packageJson.devDependencies || {}).length === 0, 'v3 has no development dependency requirement');
   invariant(changelog.replaceAll('\r\n', '\n').startsWith(`# Changelog\n\n## ${VERSION} - `),
     'Changelog does not lead with the current release version');
@@ -133,12 +133,14 @@ invariant(testFiles.length >= 5, 'v3 test suite is unexpectedly small');
 await run('v3 unit and integration tests', process.execPath, ['--test', '--test-concurrency=1', ...testFiles]);
 await run('native manual Profile handoff acceptance', process.execPath, [path.join(ROOT, 'scripts', 'acceptance-native-profile.mjs')]);
 await run('real Chrome acceptance', process.execPath, [path.join(ROOT, 'scripts', 'acceptance.mjs')]);
+await run('authenticated Profile proxy Chrome acceptance', process.execPath, [path.join(ROOT, 'scripts', 'acceptance-proxy.mjs')]);
 await run('real Dashboard acceptance', process.execPath, [path.join(ROOT, 'scripts', 'dashboard-acceptance.mjs')]);
+await run('Profile proxy Dashboard acceptance', process.execPath, [path.join(ROOT, 'scripts', 'proxy-dashboard-acceptance.mjs')]);
 await run('verification wait acceptance', process.execPath, [path.join(ROOT, 'scripts', 'acceptance-verification.mjs')]);
 await run('distribution policy', process.execPath, [path.join(ROOT, 'scripts', 'build', 'check-distribution.mjs')]);
 
 process.stdout.write(`\n${JSON.stringify({
   ok: true,
   version: VERSION,
-  stages: ['static', 'syntax', 'tests', 'native-profile', 'real-chrome', 'dashboard', 'verification-wait', 'distribution']
+  stages: ['static', 'syntax', 'tests', 'native-profile', 'real-chrome', 'profile-proxy', 'dashboard', 'proxy-dashboard', 'verification-wait', 'distribution']
 })}\n`);

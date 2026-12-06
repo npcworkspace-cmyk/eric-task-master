@@ -6,7 +6,9 @@ const QUERY_SECRET = /([?&](?:authorization|auth|token|access_token|refresh_toke
 const AUTH_HEADER = /((?:^|[^a-z0-9_-])(?:authorization|proxy[-_]?authorization)\s*[:=]\s*)(?:bearer\s+|basic\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;\r\n}]+)/gi;
 const COOKIE_HEADER = /((?:^|[\r\n])\s*(?:cookie|set-cookie)\s*:\s*)[^\r\n]*/gi;
 const BEARER_VALUE = /(\bbearer\s+)[a-z0-9._~+/=-]+/gi;
-const HTTP_URL = /https?:\/\/[^\s"'<>]+/gi;
+const HTTP_URL = /(?:https?|socks5):\/\/[^\s"'<>]+/gi;
+const URL_CREDENTIALS = /((?:https?|socks5):\/\/)[^\s/"'<>]*@/gi;
+const URL_SIGNATURE = /([?&](?:sign|signature)=)[^&#\s]*/gi;
 const FILE_URL = /file:\/\/\/[^\s"'<>]+/gi;
 const WINDOWS_ABSOLUTE_PATH = /(^|[^A-Za-z0-9+.-])([A-Za-z]:[\\/][^\s"'<>]*)/gm;
 const UNC_ABSOLUTE_PATH = /(^|[\s("'=,:;])(\\\\[^\s"'<>]+)/gm;
@@ -15,6 +17,7 @@ const POSIX_ABSOLUTE_PATH = /(^|[\s("'=,:;])(\/(?!\/)[^\s"'<>),;}:]+)/gm;
 export function isSensitiveKey(key) {
   const normalized = String(key ?? '').trim();
   if (!normalized) return false;
+  if (/^(?:sign|signature|extract[-_]?url|proxy[-_]?record)$/iu.test(normalized)) return true;
   if (SENSITIVE_KEY_PATTERN.test(normalized)) return true;
   const compact = normalized.replace(/[-_\s]/g, '').toLowerCase();
   return /^(?:authorization|proxyauthorization|headers?|cookies?|setcookie|managertoken|(?:access|refresh|id|auth|bearer|session)?tokens?|session(?:id)?|apikey|xapikey|clientsecret|privatekey|credentials?|jwt|passwords?|passwd|secrets?)$/.test(compact)
@@ -23,6 +26,8 @@ export function isSensitiveKey(key) {
 
 export function redactSensitiveText(value) {
   return String(value)
+    .replace(URL_CREDENTIALS, '$1[REDACTED]@')
+    .replace(URL_SIGNATURE, '$1[REDACTED]')
     .replace(AUTH_HEADER, '$1[REDACTED]')
     .replace(COOKIE_HEADER, '$1[REDACTED]')
     .replace(PREFIXED_SECRET, '$1[REDACTED]')
@@ -52,7 +57,7 @@ function hasSecretNamedValueShape(value) {
 function sanitizePublicHttpUrl(value) {
   try {
     const url = new URL(value);
-    if (!['http:', 'https:'].includes(url.protocol)) return value;
+    if (!['http:', 'https:', 'socks5:'].includes(url.protocol)) return value;
     url.username = '';
     url.password = '';
     url.search = '';

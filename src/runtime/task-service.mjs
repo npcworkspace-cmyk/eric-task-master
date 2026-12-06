@@ -1,6 +1,7 @@
 import { fork } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { isIP } from 'node:net';
 import {
   copyFile,
   lstat,
@@ -21,6 +22,8 @@ import { isProcessAlive, probeChromeProfileUsage, terminateProcessTree } from '.
 import { cleanManagedPath } from '../lib/space-cleanup.mjs';
 import { redactSensitiveText, redactSensitiveValue } from '../lib/redaction.mjs';
 import { ProfileStoreError } from '../lib/profile-store.mjs';
+import { ProfileProxyStore, publicProxy, validateProxyCandidate } from '../lib/profile-proxy.mjs';
+import { probeProxyRecord } from './proxy-runtime.mjs';
 import { createProfileRuntime } from './profile-runtime.mjs';
 import { TaskServiceError } from './task-service-error.mjs';
 
@@ -155,6 +158,8 @@ export function createTaskService({
   terminateTree = terminateProcessTree,
   processAlive = isProcessAlive,
   profileUsageProbe = probeChromeProfileUsage,
+  proxyStore = null,
+  proxyProbe = probeProxyRecord,
   now = Date.now,
   maxConcurrentTasks = 8,
   heartbeatTimeoutMs = HEARTBEAT_TIMEOUT_MS,
@@ -178,6 +183,8 @@ export function createTaskService({
   }
 
   const root = path.resolve(stateDir);
+  proxyStore ||= new ProfileProxyStore({ filePath: path.join(path.dirname(root), 'profile-proxies.json'), now });
+  const proxyClaims = new Map();
   const store = new JsonStore(path.join(root, 'tasks.json'), { version: 1, tasks: [], tombstones: [] });
   const tasks = new Map();
   const children = new Map();
@@ -205,6 +212,7 @@ export function createTaskService({
     stateFailure ||= error;
     store.fence();
     rawProfileStore.fence?.();
+    proxyStore.fence();
     closing = true;
     abandoningState = true;
     clearInterval(reaper);
@@ -225,7 +233,7 @@ export function createTaskService({
     if (stateFailure) throw stateFailure;
     if (!stateLoaded) return;
     try {
-      await Promise.all([store.assertUnchanged(), rawProfileStore.assertUnchanged?.()]);
+      await Promise.all([store.assertUnchanged(), rawProfileStore.assertUnchanged?.(), proxyStore.assertUnchanged()]);
       if (stateFailure) throw stateFailure;
     } catch (error) {
       throw observeFailure(error);
@@ -337,15 +345,20 @@ export function createTaskService({
     workerFactory: profileWorkerFactory,
     terminateTree,
     processAlive,
+    profileUsageProbe,
     leaseTtlMs,
     heartbeatTimeoutMs,
-    onProfileAvailable: () => background(schedule())
+    onProfileAvailable: () => background(schedule()),
+    prepareProfile: privateProxyProfile,
+    onProxyMessage: handleProxyMessage,
+    onProxyCleanup: releaseProxyClaim
   });
 
   async function initialize() {
     try {
       await mkdir(root, { recursive: true, mode: 0o700 });
       await store.init();
+      await proxyStore.init();
       const data = await store.read();
       stateLoaded = true;
       for (const record of Array.isArray(data.tombstones) ? data.tombstones : []) {
@@ -388,6 +401,13 @@ export function createTaskService({
         tasks.set(record.id, record);
       }
       await profileStore.recoverExpiredLeases();
+      const profileSnapshot = await profileStore.snapshot();
+      for (const profile of profileSnapshot.profiles) {
+        const record = await proxyStore.get(profile.id);
+        if (profile.lease && record?.config?.source !== 'none' && record) {
+          proxyClaims.set(profile.id, { generation: profile.lease.generation, ip: record.lastCheck?.ip || null });
+        }
+      }
       await persist();
       for (const id of tombstones.keys()) background(track(() => cleanupTombstone(id)));
       reaper = setInterval(() => {
@@ -558,6 +578,7 @@ export function createTaskService({
       if (abandoningState) return false;
       if (entry.cleanupConfirmed) return true;
       entry.cleanupConfirmed = await profileStore.confirmLeaseCleanup(entry.profileId, leaseIdentity(entry));
+      if (entry.cleanupConfirmed) releaseProxyClaim(entry.profileId, entry.generation);
       return entry.cleanupConfirmed;
     });
     return entry.cleanupTail;
@@ -730,7 +751,7 @@ export function createTaskService({
         type: 'start',
         config: {
           taskId: task.id,
-          profile: leased,
+          profile: await privateProxyProfile(leased),
           modulePath: task.modulePath,
           input: clone(task.input),
           outputDir: task.outputDir,
@@ -768,6 +789,10 @@ export function createTaskService({
   }
 
   async function handleWorkerMessage(taskId, entry, message) {
+    if (message?.type === 'proxy') {
+      await handleProxyMessage(entry.profileId, entry, message);
+      return;
+    }
     if (abandoningState) {
       if (message?.type === 'cleanup' && children.get(taskId) === entry) {
         entry.browserClosed = message.browserClosed === true;
@@ -1460,10 +1485,196 @@ export function createTaskService({
     };
   }
 
+  async function privateProxyProfile(profile) {
+    const proxyRecord = await proxyStore.get(profile.id);
+    return proxyRecord?.config?.source !== 'none' && proxyRecord
+      ? { ...profile, proxyRecord } : profile;
+  }
+
+  function releaseProxyClaim(profileId, generation) {
+    if (proxyClaims.get(profileId)?.generation === generation) proxyClaims.delete(profileId);
+  }
+
+  function normalizedIp(ip) {
+    if (!isIP(ip || '')) throw new TaskServiceError('PROXY_CHECK_INVALID', 'Proxy did not report a valid exit IP', 409);
+    if (isIP(ip) === 4) return ip;
+    const canonical = new URL(`http://[${ip}]/`).hostname.slice(1, -1);
+    const mapped = /^::ffff:([a-f0-9]{1,4}):([a-f0-9]{1,4})$/iu.exec(canonical);
+    if (!mapped) return canonical;
+    const first = parseInt(mapped[1], 16); const second = parseInt(mapped[2], 16);
+    return [first >> 8, first & 255, second >> 8, second & 255].join('.');
+  }
+
+  async function assertProxyIpAvailable(profileId, ip) {
+    const profiles = await profileStore.snapshot();
+    for (const [id, claim] of proxyClaims) {
+      const current = profiles.profiles.find((profile) => profile.id === id);
+      if (!current?.lease || current.lease.generation !== claim.generation) {
+        proxyClaims.delete(id);
+        continue;
+      }
+      if (id === profileId) continue;
+      if (!claim.ip) throw new TaskServiceError('PROXY_IP_UNVERIFIED', 'Another active Profile has an unconfirmed exit IP; close it before retrying', 409);
+      if (normalizedIp(claim.ip) === normalizedIp(ip)) {
+        throw new TaskServiceError('PROXY_IP_IN_USE', 'This exit IP is already used by another active Profile', 409);
+      }
+    }
+  }
+
+  async function handleProxyMessage(profileId, entry, message) {
+    if (typeof message.requestId !== 'string' || message.requestId.length > 100) return;
+    let error;
+    try {
+      await serialize(async () => {
+        const profile = await profileStore.get(profileId);
+        const lease = profile.lease;
+        const record = await proxyStore.get(profileId);
+        if (closing || entry.stopRequested || entry.stopping || entry.finalized || !lease ||
+            lease.generation !== entry.generation || lease.nonce !== entry.nonce || lease.ownerId !== entry.ownerId ||
+            !record || record.config.source === 'none' || record.revision !== message.revision) {
+          throw new TaskServiceError('PROXY_STATE_CHANGED', 'Proxy startup no longer owns this Profile', 409);
+        }
+        const resolutionId = message.resolutionId;
+        if (Object.hasOwn(message, 'cache')) {
+          if (typeof resolutionId !== 'string' || !/^[a-zA-Z0-9_-]{1,100}$/u.test(resolutionId) ||
+              typeof message.checkHistory !== 'boolean' || typeof message.freshExtract !== 'boolean' ||
+              Object.hasOwn(message, 'lastCheck')) {
+            throw new TaskServiceError('PROXY_CHECK_INVALID', 'Proxy candidate metadata is invalid', 409);
+          }
+          // An extracted line is pending until the actual Chrome exit passes
+          // both checks. Rejected candidates must not become reusable cache.
+          const candidate = validateProxyCandidate(record, message.cache);
+          const previous = entry.pendingProxyResolution;
+          if (previous?.id === resolutionId) {
+            const identity = (cache) => JSON.stringify({ ...cache, accepted: false });
+            if (identity(previous.cache) !== identity(candidate.cache) || previous.freshExtract !== message.freshExtract) {
+              throw new TaskServiceError('PROXY_CHECK_INVALID', 'A proxy candidate cannot be redefined', 409);
+            }
+            return; // Replayed cache acknowledgements preserve candidate acceptance.
+          }
+          entry.pendingProxyResolution = { id: resolutionId, cache: candidate.cache,
+            checkHistory: message.freshExtract || !candidate.reuseAccepted,
+            freshExtract: message.freshExtract, acceptedIp: null };
+          return;
+        }
+        const successful = message.lastCheck?.status === 'ok';
+        if (successful) {
+          if (message.lastCheck.verification !== 'browser') {
+            throw new TaskServiceError('PROXY_CHECK_INVALID', 'Browser exit verification is required before startup', 409);
+          }
+          const pending = entry.pendingProxyResolution;
+          const ip = normalizedIp(message.lastCheck.ip);
+          if (!pending || pending.id !== resolutionId) {
+            throw new TaskServiceError('PROXY_CHECK_INVALID', 'Browser verification has no matching proxy candidate', 409);
+          }
+          if (pending.acceptedIp && pending.acceptedIp !== ip) {
+            throw new TaskServiceError('PROXY_EXIT_CHANGED', 'The browser exit changed within one startup verification', 409);
+          }
+          await assertProxyIpAvailable(profileId, ip);
+          const accepted = await proxyStore.confirmCheck(profileId, message.revision, {
+            cache: pending.cache, lastCheck: message.lastCheck,
+            checkHistory: pending.acceptedIp ? false : pending.checkHistory, markUsed: true
+          });
+          if (!accepted) throw new TaskServiceError('PROXY_STATE_CHANGED', 'Proxy configuration changed during startup', 409);
+          pending.acceptedIp = ip;
+          proxyClaims.set(profileId, { generation: entry.generation, ip });
+          return;
+        }
+        if (resolutionId && entry.pendingProxyResolution?.id !== resolutionId) {
+          throw new TaskServiceError('PROXY_CHECK_INVALID', 'Proxy failure has no matching candidate', 409);
+        }
+        const accepted = await proxyStore.record(profileId, message.revision, {
+          ...(Object.hasOwn(message, 'lastCheck') ? { lastCheck: message.lastCheck } : {})
+        });
+        if (!accepted) throw new TaskServiceError('PROXY_STATE_CHANGED', 'Proxy configuration changed during startup', 409);
+      });
+    } catch (failure) {
+      observeFailure(failure);
+      error = { code: failure?.code || 'PROXY_STATE_FAILED', message: 'Proxy startup could not be confirmed; check Profile proxy settings and retry.' };
+    }
+    await send(entry.child, { type: 'proxy_ack', requestId: message.requestId, ok: !error, ...(error ? { error } : {}) });
+  }
+
+  async function profileView(profile, defaultProfileId) {
+    return { ...publicProfile(profile, defaultProfileId), proxy: publicProxy(await proxyStore.get(profile.id)) };
+  }
+
+  async function requireProxyIdle(profile) {
+    if (closing) throw new TaskServiceError('MANAGER_STOPPING', 'Manager is stopping', 503);
+    if (deletingProfiles.has(profile.id) || profileOperations.has(profile.id) || profile.lease || profile.state !== 'idle' ||
+        [...tasks.values()].some((task) => task.profileId === profile.id && (!isTerminalTask(task) || children.has(task.id)))) {
+      throw new TaskServiceError('PROFILE_PROXY_BUSY', 'Close this Profile and finish or stop its queued tasks before changing or testing the proxy', 409);
+    }
+    if (await profileUsageProbe(profile.userDataDir).catch(() => 'unknown') !== 'inactive') {
+      throw new TaskServiceError('PROFILE_PROXY_BUSY', 'Chrome inactivity could not be confirmed for this Profile', 409);
+    }
+  }
+
+  async function checkProfileProxy(identifier, forceNew = false, { cachedOnly = false } = {}) {
+    if (typeof cachedOnly !== 'boolean') throw new TaskServiceError('PROXY_CHECK_INVALID', 'cachedOnly must be a boolean', 400);
+    await ready;
+    const { profile, record } = await serialize(async () => {
+      const profile = await profileStore.get(identifier);
+      await requireProxyIdle(profile);
+      const record = await proxyStore.get(profile.id);
+      if (!record || record.config.source === 'none') throw new TaskServiceError('PROXY_NOT_CONFIGURED', 'Configure this Profile proxy before testing', 409);
+      if (forceNew && record.config.source !== 'dynamic') throw new TaskServiceError('PROXY_NOT_DYNAMIC', 'Only a dynamic proxy can be refreshed', 409);
+      if (cachedOnly && record.config.source === 'dynamic' &&
+          (!record.cache || !record.cache.expiresAt || Date.parse(record.cache.expiresAt) <= now())) {
+        throw new TaskServiceError('PROXY_CACHE_REQUIRED', 'Extract a current proxy line before refreshing its network information', 409);
+      }
+      profileOperations.add(profile.id);
+      return { profile, record };
+    });
+    try {
+      let result; let freshCandidates = 0; let nextForceNew = forceNew;
+      while (true) {
+        let failure;
+        try {
+          result = await proxyProbe(record, { forceNew: nextForceNew, preferCached: !nextForceNew, cachedOnly });
+          if (result.freshExtract || (nextForceNew && record.config.source === 'dynamic')) freshCandidates++;
+          await serialize(async () => {
+            await assertProxyIpAvailable(profile.id, normalizedIp(result.lastCheck?.ip));
+            if (!await proxyStore.confirmCheck(profile.id, record.revision, {
+              cache: result.cache, lastCheck: result.lastCheck, checkHistory: result.checkHistory === true, markUsed: false
+            })) throw new TaskServiceError('PROXY_STATE_CHANGED', 'Proxy settings changed during the test', 409);
+          });
+          break;
+        } catch (error) { failure = error; }
+        const duplicate = ['PROXY_IP_ALREADY_USED', 'PROXY_IP_IN_USE'].includes(failure.code);
+        if (duplicate && !cachedOnly && record.config.source === 'dynamic' && freshCandidates < 6 &&
+            (result?.freshExtract || nextForceNew || record.config.policy === 'until-invalid')) {
+          nextForceNew = true;
+          continue;
+        }
+        result = { ...(!duplicate && failure.proxyCache ? { cache: failure.proxyCache } : {}),
+          lastCheck: { status: 'error', code: duplicate && freshCandidates >= 6 ? 'PROXY_DUPLICATE_EXHAUSTED'
+            : /^PROXY_[A-Z0-9_]+$/u.test(failure.code || '') ? failure.code : 'PROXY_CHECK_FAILED',
+          checkedAt: nowIso(now), verification: 'proxy' } };
+        await serialize(async () => {
+          if (!await proxyStore.record(profile.id, record.revision, result)) {
+            throw new TaskServiceError('PROXY_STATE_CHANGED', 'Proxy settings changed during the test', 409);
+          }
+        });
+        break;
+      }
+      return await serialize(async () => {
+        const snapshot = await profileStore.snapshot();
+        return { profile: await profileView(await profileStore.get(profile.id), snapshot.defaultProfileId) };
+      });
+    } finally {
+      profileOperations.delete(profile.id);
+      background(schedule());
+    }
+  }
+
+  const testProfileProxy = (identifier, options) => checkProfileProxy(identifier, false, options);
+  const rotateProfileProxy = (identifier) => checkProfileProxy(identifier, true);
+
   async function listProfiles() {
     await ready;
     const snapshot = await profileStore.snapshot();
-    return snapshot.profiles.map((profile) => publicProfile(profile, snapshot.defaultProfileId));
+    return Promise.all(snapshot.profiles.map((profile) => profileView(profile, snapshot.defaultProfileId)));
   }
 
   async function createProfile(body) {
@@ -1473,7 +1684,7 @@ export function createTaskService({
       if (closing) throw new TaskServiceError('MANAGER_STOPPING', 'Manager is stopping', 503);
       const profile = await profileStore.create(body);
       const snapshot = await profileStore.snapshot();
-      return publicProfile(profile, snapshot.defaultProfileId);
+      return profileView(profile, snapshot.defaultProfileId);
     });
   }
 
@@ -1484,9 +1695,17 @@ export function createTaskService({
       if (deletingProfiles.has(current.id)) {
         throw new TaskServiceError('PROFILE_DELETING', 'Profile is being deleted', 409);
       }
-      const profile = await profileStore.update(current.id, patch);
+      const hasProxy = Object.hasOwn(patch || {}, 'proxy');
+      if (hasProxy) await requireProxyIdle(current);
+      const metadata = { ...patch };
+      delete metadata.proxy;
+      if (hasProxy && Object.keys(metadata).length) {
+        throw new TaskServiceError('INVALID_PROFILE_PATCH', 'Save proxy settings separately from Profile name or default changes');
+      }
+      const profile = Object.keys(metadata).length ? await profileStore.update(current.id, metadata) : current;
+      if (hasProxy) await proxyStore.configure(current.id, patch.proxy);
       const snapshot = await profileStore.snapshot();
-      return publicProfile(profile, snapshot.defaultProfileId);
+      return profileView(profile, snapshot.defaultProfileId);
     });
   }
 
@@ -1571,7 +1790,12 @@ export function createTaskService({
           409
         );
       }
-      const removed = await serialize(() => profileStore.remove(profile.id));
+      const removed = await serialize(async () => {
+        const removed = await profileStore.remove(profile.id);
+        await proxyStore.remove(profile.id);
+        proxyClaims.delete(profile.id);
+        return removed;
+      });
       return { deleted: true, profile: publicProfile(removed) };
     } finally {
       deletingProfiles.delete(profile.id);
@@ -1877,6 +2101,8 @@ export function createTaskService({
     listProfiles,
     createProfile,
     updateProfile,
+    testProfileProxy,
+    rotateProfileProxy,
     openProfile,
     closeProfile,
     deleteProfile,
@@ -1888,7 +2114,7 @@ export function createTaskService({
     close
   };
   const lifecycle = new Set(['create', 'resume', 'stop', 'deleteTask', 'createProfile',
-    'updateProfile', 'openProfile', 'closeProfile', 'deleteProfile', 'cleanup']);
+    'updateProfile', 'testProfileProxy', 'rotateProfileProxy', 'openProfile', 'closeProfile', 'deleteProfile', 'cleanup']);
   for (const name of ['status', 'list', 'get', 'events', 'listArtifacts', 'readArtifact', 'listProfiles', ...lifecycle]) {
     const operation = service[name];
     const invoke = async (...args) => { await ready; await checkState(); return operation(...args); };

@@ -138,6 +138,26 @@ Import `eric-task-master-skill-v<VERSION>.zip` with the Agent's Skill manager. F
 
 From then on, state the task. The Agent follows one fixed path: write the smallest `.mjs`, run it once, return the Dashboard URL, and keep following useful results.
 
+## Per-Profile proxies
+
+On an idle Profile card, click **IP settings** to open a separate popup and choose a custom proxy or API extraction; there is no proxy library. The desktop form uses two columns, mobile uses one, and overflow scrolls inside the popup. Closing does not save/extract and preserves the draft. Custom proxies have separate host, port, account and password fields; pasting `host:port:user:password` (bracket IPv6 hosts) or a proxy URL into the host field splits them automatically. Choose HTTP, HTTPS or SOCKS5 to match the supplier. HTTP proxies can carry HTTPS web traffic; choose HTTPS only for a TLS proxy gateway. Select automatic, IPv4 or IPv6 for the observed exit family, independently of the gateway address. Supplier names are labels for the generic parser, not supplier SDKs or automatic whitelist/session edits.
+
+Dynamic rules are `open` (extract on each actual new browser session) or `until-invalid` (test a cached line and reuse it while available; extract when absent, locally expired or its connectivity check fails). Legacy `sticky` remains a separate time-only reuse rule. The default local maximum reuse is 24 hours; supplier rotation/stickiness still depends on the extraction URL and supplier. Active Profiles are never hot-switched. Optional historical duplicate checking compares fresh candidates with actual Chrome exit IPs used in this Manager data directory: initial extraction plus at most five retries, then fail closed. History survives Profile deletion and Manager restarts, but is not shared across separate data directories. At 50,000 distinct recorded exits, registering a new exit fails closed rather than silently evicting history.
+
+**Test proxy** is available on the card and custom form. **Test extraction** beside the dynamic link and **Extract again** in verification actively request a new line. **Refresh network information** only tests the current unexpired line and requires extraction first if no current line exists. **IP verification** shows a copyable exit IP, optional country/region/city, time zone or UTC offset, coordinates, postal code and check time; language comes only from the real browser. The gateway is separate from the exit IP; geography is approximate, not a street address, and unavailable fields stay unknown. A transport test does not register browser usage; task/manual Chrome startup separately verifies its actual exit before task traffic. Settings and tests refuse occupied Profiles and queued tasks. Active exit collisions are always guarded independently of the history toggle. A rotating supplier can still change or reuse an IP later: this is a startup safeguard, not permanent uniqueness.
+
+CLI configuration keeps credentials out of command-line arguments:
+
+```bash
+taskmaster profiles proxy Work --input @proxy.json --json
+taskmaster profiles proxy-test Work --json
+taskmaster profiles proxy-rotate Work --json
+```
+
+The JSON file contains `source`, `protocol`, and either `address`, separate `host`/`port` fields, or `extractUrl`. Dynamic fields include `policy` (`open`, `until-invalid`, legacy `sticky`), `ttlMinutes` (1–43200), `checkDuplicate` (default false), and `provider` (`generic`, `kookeey`, `proxy-seller`, `youproxy`, `abcproxy`). `ipFamily` is `auto`/`ipv4`/`ipv6`; `geoSource` is `ipwho`/`ip2location`. Omit `username`/`password` to retain existing same-source credentials; explicit empty strings clear individual fields, and `clearCredentials: true` clears both. Blank `address`/`extractUrl` fields retain their existing value for the same source. The Dashboard leaves stored secrets blank; `source: "none"` disables and clears the proxy. Credentials, extraction URLs and exit history stay in private plaintext `profile-proxies.json`, not an encrypted vault. Protect the OS account/backups and remove temporary credential input files. Public responses never return secrets or history.
+
+The adapter binds only to `127.0.0.1` on an automatically assigned port, runs inside each existing browser worker and closes with its browser. Configured browser traffic never silently falls back to direct networking; system proxy/VPN settings remain unchanged. Trusted task modules can make Node.js requests outside the browser proxy. Exit checks use ipify; geography uses IPWho or keyless IP2Location. These services receive the checked exit IP; lookup failures/limits leave geography unknown.
+
 ## The fixed Agent path
 
 ```bash

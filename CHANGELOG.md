@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.2.0 - 2026-10-11
+
+- Bind static or extracted dynamic HTTP, HTTPS and SOCKS5 proxies independently to each Profile. Extract on actual browser launch or check/reuse until invalid, with separate legacy sticky compatibility; never hot-switch running Profiles.
+- Add optional persistent historical browser-exit duplicate checks with initial extraction plus at most five retries, pending-candidate acceptance, observed IPv4/IPv6 checks, supplier labels and IPWho/IP2Location geography selection.
+- Add compact popup Profile IP settings with separate custom-proxy fields and a dynamic-link form, card/form connectivity tests, link extraction tests and cached-only network refresh. Collapsible verification highlights a copyable exit IP separately from the gateway, with optional country/region/city, time zone/offset, coordinates, postal code, real browser language and browser-versus-transport verification.
+- Keep credentials and extraction URLs in private local state, outside public Profile metadata, logs and Chrome arguments. Use an on-demand loopback adapter inside the existing worker process for upstream authentication, with no additional Manager or system proxy changes.
+- Verify configured Chrome egress before allowing task traffic and reject duplicate active Profile exit IPs. Retain reservations until confirmed browser cleanup; reject proxy edits/tests while the Profile or queued tasks are occupied.
+- Avoid racing automated proxy verification-page navigation with its confirmed close; keep ordinary native Chrome's blank-page completion. Preserve popup drafts when a queued close event arrives after another Profile is opened, and cover mobile save-button reachability and credential-preserving saves.
+
 ## 3.1.8 - 2026-10-10
 
 - Keep one selected same-user Manager and Profile pool across Agent hosts. Resolve Windows packaged/unpackaged state views to their physical store while preserving the selected legacy identity and Profiles across restarts, without silently merging or creating a replacement pool.

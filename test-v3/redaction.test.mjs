@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { redactSensitiveValue } from '../src/lib/redaction.mjs';
+import { redactPublicText, redactSensitiveText, redactSensitiveValue } from '../src/lib/redaction.mjs';
+
+test('proxy URL credentials never enter diagnostics or public text', () => {
+  for (const scheme of ['http', 'https', 'socks5']) {
+    const source = `${scheme}://proxy-user:PROXY_PASSWORD@proxy.test:1080/?api_key=KEY_SECRET`;
+    assert.doesNotMatch(redactSensitiveText(source), /proxy-user|PROXY_PASSWORD|KEY_SECRET/u);
+    assert.doesNotMatch(redactPublicText(source), /proxy-user|PROXY_PASSWORD|KEY_SECRET|api_key/u);
+  }
+  assert.doesNotMatch(redactSensitiveText('https://supplier.test/pick?sign=SIGN_SECRET'), /SIGN_SECRET/u);
+  assert.deepEqual(redactSensitiveValue({ extractUrl: 'https://supplier.test/PATH_SECRET', proxyRecord: { cache: { secret: 'CACHE_SECRET' } }, sign: 'SIGN_SECRET', ok: true }), { ok: true });
+});
 
 test('structured cookie and header values never enter Manager-owned state', () => {
   const input = {

@@ -57,7 +57,10 @@ export function createProfileRuntime({
   closeTimeoutMs = 12_000,
   cleanupRetryDelayMs = 5_000,
   maximumCleanupAttempts = 3,
-  onProfileAvailable = () => {}
+  onProfileAvailable = () => {},
+  prepareProfile = async (profile) => profile,
+  onProxyMessage = async () => {},
+  onProxyCleanup = () => {}
 } = {}) {
   if (!profileStore || typeof workerFactory !== 'function') {
     throw new TypeError('profileStore and workerFactory are required');
@@ -102,6 +105,7 @@ export function createProfileRuntime({
       if (abandoningState) return false;
       if (entry.cleanupConfirmed) return true;
       entry.cleanupConfirmed = await writeState('confirmLeaseCleanup', profileId, leaseIdentity(entry));
+      if (entry.cleanupConfirmed) onProxyCleanup(profileId, entry.generation);
       return entry.cleanupConfirmed;
     });
     return entry.cleanupTail;
@@ -347,6 +351,11 @@ export function createProfileRuntime({
       rejectReady(new TaskServiceError('PROFILE_WORKER_START_FAILED', 'Profile worker could not start', 500));
     });
     child.on('message', async (message) => {
+      if (message?.type === 'proxy') {
+        try { await onProxyMessage(profile.id, entry, message); }
+        catch { rejectReady(new TaskServiceError('PROXY_STATE_FAILED', 'Proxy state could not be confirmed', 409)); }
+        return;
+      }
       if (message?.type === 'ready') resolveReady(true);
       if (message?.type === 'error') {
         rejectReady(new TaskServiceError(
@@ -393,7 +402,7 @@ export function createProfileRuntime({
       });
       entry.generation = leased.lease.generation;
       assertCurrentState();
-      if (!(await send(child, { type: 'open', profile: leased }))) {
+      if (!(await send(child, { type: 'open', profile: await prepareProfile(leased) }))) {
         throw new TaskServiceError('PROFILE_WORKER_START_FAILED', 'Profile worker did not accept startup', 500);
       }
       assertCurrentState();

@@ -12,6 +12,19 @@ export function chromeLaunchOptions(overrides = {}) {
   };
 }
 
+export function proxyChromeArguments(server) {
+  const url = new URL(server);
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.username || url.password) {
+    throw browserError('PROXY_ADAPTER_INVALID', 'Chrome requires a private local proxy adapter');
+  }
+  return [`--proxy-server=${url.origin}`, '--proxy-bypass-list=<-loopback>',
+    '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'];
+}
+
+export function profileProxyChromeOptions(server) {
+  return { args: proxyChromeArguments(server) };
+}
+
 export async function launchChromeProfile(playwright, profile, overrides = {}) {
   if (!playwright?.chromium?.launchPersistentContext) {
     throw browserError('CHROME_UNAVAILABLE', 'The bundled Playwright runtime is unavailable');

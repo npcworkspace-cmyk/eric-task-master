@@ -1,6 +1,6 @@
 # State backup and recovery
 
-The Manager state directory contains persistent Chrome Profiles, task metadata, partial outputs, and the local CLI token.
+The Manager state directory contains persistent Chrome Profiles, task metadata, partial outputs, the local CLI token, and private proxy credentials/extraction URLs and exit history in `profile-proxies.json`. Protect backups as sensitive data; proxy state is private plaintext, not an encrypted credential vault. Version 3.2.0 migrates proxy state to v2 while retaining configuration revisions and confirmed browser observations; keep the entire file with its data directory so historical duplicate checks survive recovery.
 
 Back up only while Manager and Profile windows are closed:
 
@@ -31,7 +31,7 @@ Tasks that were active during an unclean Manager shutdown become `error`; their 
 
 ## If state changes while Manager is running
 
-Changing only the local token is picked up automatically. No browser login or Agent host restart is required. Manager also detects ordinary external replacement of its task and Profile metadata using file identity; these checks do not make a live directory restore safe.
+Changing only the local token is picked up automatically. No browser login or Agent host restart is required. Manager also detects ordinary external replacement of its task, Profile and private proxy metadata using file identity; these checks do not make a live directory restore safe.
 
 When it detects a replaced state, it stops accepting work and writing old metadata. The CLI reloads an idle Manager automatically. If the old Manager still owns running/waiting tasks or an open Profile, it reports `MANAGER_BUSY`. To explicitly stop those old processes and reload the current state:
 

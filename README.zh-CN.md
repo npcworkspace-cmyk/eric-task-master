@@ -138,6 +138,26 @@ taskmaster panel
 
 之后只需要告诉 Agent 具体任务。它会沿固定路径写最小 `.mjs`、运行一次、返回面板地址并持续跟进结果。
 
+## 每个 Profile 独立代理
+
+空闲 Profile 卡片点击“IP 设置”打开独立弹出面板，选择自定义代理或 API 提取，不包含代理库。桌面使用双列字段，手机为单列，超出高度时在面板内滚动；关闭面板不保存、不提取，未保存草稿保留。自定义代理分开填写主机、端口、账号和密码，也可在主机框粘贴 `IP:端口:账号:密码`（IPv6 用方括号）或代理 URL 自动拆分。协议可选 HTTP、HTTPS、SOCKS5：HTTP 代理也能访问 HTTPS 网页，只有供应商明确提供 TLS 代理网关时才选择 HTTPS。出口地址族可选自动、IPv4、IPv6，按实际观测的出口验证，不等于网关地址族。服务商名称仅供标记，均使用通用提取格式，不自动改供应商参数或白名单。
+
+动态提取规则有两项：“每次打开浏览器都提取新 IP”只在实际创建浏览器会话时提取；“上次提取 IP 失效才提取新 IP”先测旧线路，可用则复用，无缓存、超过本地最长复用期限或线路检测失败才提取。旧的 `sticky` 时间复用规则独立兼容。默认本地最长复用期限为 24 小时，但供应商会话是否固定、何时轮换仍由提取链接和供应商决定，不会热切换运行中的 Profile。开启“校验重复”后，新候选按同一 Manager 数据目录的历史真实浏览器出口 IP 去重；首次提取加最多 5 次重提，仍重复则停止，不静默直连。历史跨 Profile、重启及 Profile 删除保留，不跨独立数据目录；历史达到 50,000 个不同出口时停止登记新出口，不静默淘汰。
+
+卡片和自定义表单都有“代理检测”；动态链接旁“测试提取”和验证区“再次代理”会主动提取并测试新线路。“刷新网络信息”只检测当前未过期线路，没有当前线路时要求先提取，不主动换 IP。展开“IP 验证信息”可查看出口 IP并复制，以及国家/地区/城市、时区或 UTC 偏移、经纬度、邮编和检测时间；语言只来自真实浏览器观测。代理网关地址不等于出口 IP，所在地仅供参考，不是街道地址；查不到的字段显示“未知”。线路检测和真实 Chrome 出口验证分别标记，线路检测不登记为历史浏览器使用。只有配置了代理的 Profile 才做启动出口验证，验证失败或与其他运行中 Profile 出口重复时拦住启动，活跃出口冲突保护不随历史去重开关关闭。打开、任务运行/排队期间不能改代理、测试或刷新。供应商后续自行轮换仍可能让 IP 改变或重复，因此这里是启动保护，不是永久不同 IP 的保证。
+
+CLI 也可以配置；账密只放本机文件，不放命令行参数：
+
+```bash
+taskmaster profiles proxy Work --input @proxy.json --json
+taskmaster profiles proxy-test Work --json
+taskmaster profiles proxy-rotate Work --json
+```
+
+配置 JSON 包含 `source`（`none` / `static` / `dynamic`）、`protocol`，以及静态 `address`、分开的 `host` / `port` 或动态 `extractUrl`；动态还支持 `policy`（`open` / `until-invalid` / 兼容 `sticky`）、`ttlMinutes`（1–43200）、`checkDuplicate`（默认关闭）和 `provider`（`generic` / `kookeey` / `proxy-seller` / `youproxy` / `abcproxy`）。`ipFamily` 为 `auto` / `ipv4` / `ipv6`，`geoSource` 为 `ipwho` / `ip2location`。同类型省略 `username` / `password` 保留原凭据，明确传空字符串清除对应字段，`clearCredentials: true` 同时清除两项；留空 `address` / `extractUrl` 保留原值。面板不回填已保存的秘密，留空表示保留，也可明确清除凭据；`source: "none"` 关闭并清除代理。凭据、提取链接和出口历史保存在所选数据目录的私有 `profile-proxies.json`，不返回面板、不进入 Chrome 启动参数。这是本机明文私有文件，不是加密凭据库；请保护系统账户和备份，并自行清理临时配置文件。
+
+认证转接只监听 `127.0.0.1` 的自动分配端口，随现有浏览器 Worker 启停，不新增常驻服务，不修改系统代理或 VPN，代理失败不会静默直连。任务代码自行发出的 Node.js 请求不属于 Profile 浏览器代理范围。出口检测使用 ipify，所在地可选 IPWho 或免密钥 IP2Location；检测服务会接收到被查询的出口 IP，第三方服务限制或失败时所在地显示未知。
+
 ## Agent 固定路径
 
 ```bash

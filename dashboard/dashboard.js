@@ -1,6 +1,7 @@
 const READ_REQUEST_TIMEOUT_MS = 10_000;
 const MUTATION_REQUEST_TIMEOUT_MS = 60_000;
 const PROFILE_OPEN_REQUEST_TIMEOUT_MS = 100_000;
+const PROXY_ACTION_REQUEST_TIMEOUT_MS = 180_000;
 const READ_RETRY_DELAY_MS = 300;
 const LANGUAGE_STORAGE_KEY = 'eric-task-master-language';
 const VIEWS = new Set(['tasks', 'profiles']);
@@ -113,6 +114,104 @@ const I18N = Object.freeze({
     'profiles.rename': '改名',
     'profiles.renamePrompt': '请输入新的 Profile 名称（最多 80 个字符）',
     'profiles.inUse': '任务使用中',
+    'proxy.settings': 'IP 设置',
+    'proxy.title': 'Profile 代理 · {name}',
+    'proxy.safety': '每个 Profile 独立设置。只有闲置时可修改或测试，正在使用的浏览器不会中途换 IP。代理不可用时不会改用直连。',
+    'proxy.source': '代理方式',
+    'proxy.none': '不使用代理',
+    'proxy.static': '自定义代理',
+    'proxy.dynamic': '动态提取链接',
+    'proxy.protocol': '代理协议',
+    'proxy.provider': '服务商',
+    'proxy.generic': '通用',
+    'proxy.ipFamily': '出口 IP 协议',
+    'proxy.autoFamily': '自动（IPv4 / IPv6）',
+    'proxy.geoSource': 'IP 查询渠道',
+    'proxy.checkDuplicate': '校验重复',
+    'proxy.duplicateNote': '新提取时检查本机 Manager 曾实际使用的出口 IP；重复最多重提 5 次。正在使用的 Profile 出口冲突始终拒绝。',
+    'proxy.whitelistNote': '若供应商要求白名单，请先将本机出口 IP 加入其白名单。',
+    'proxy.protocolNote': 'HTTP 支持访问 HTTPS 网页；仅供应商明确提供 TLS 代理时选择 HTTPS。',
+    'proxy.host': '代理主机',
+    'proxy.hostPlaceholder': '主机，或粘贴 IP:端口:账号:密码 / 代理 URL',
+    'proxy.port': '代理端口',
+    'proxy.username': '代理账号（选填）',
+    'proxy.password': '代理密码（选填）',
+    'proxy.credentialsSaved': '已保存账号密码；留空保留。',
+    'proxy.clearCredentials': '清除已保存账号密码',
+    'proxy.invalidAddress': '请检查代理主机、端口和粘贴格式。',
+    'proxy.address': '固定代理地址',
+    'proxy.addressPlaceholder': 'IP:端口:账号:密码，或代理 URL',
+    'proxy.addressSaved': '已保存代理地址；留空保留，输入新地址则替换。',
+    'proxy.extractUrl': '动态 IP 提取链接',
+    'proxy.extractPlaceholder': 'https://供应商的提取链接',
+    'proxy.extractSaved': '已保存提取链接；留空保留，输入新链接则替换。',
+    'proxy.policy': '提取方式',
+    'proxy.open': '每次打开浏览器窗口都提取新 IP',
+    'proxy.untilInvalid': '上次提取 IP 失效才提取新 IP',
+    'proxy.sticky': '按时间复用（兼容旧设置）',
+    'proxy.policyOpenNote': '每次新开浏览器会话时提取；状态刷新和网络信息刷新不换 IP。',
+    'proxy.policyInvalidNote': '打开时先检测旧线路，可用则复用；无缓存、过期或失效时才重新提取。',
+    'proxy.policyLegacyNote': '旧设置仅按时间复用，不等同于失效才提取。',
+    'proxy.ttl': '最长复用时长（小时）',
+    'proxy.ttlNote': '默认 24 小时，仅为本地复用上限；不能保证供应商固定出口或会话时长。',
+    'proxy.secretNote': '账号、密码和提取链接仅保存在本机私有配置中；面板不会读取已保存的凭据。',
+    'proxy.busy': 'Profile 正在使用或有待执行任务。关闭浏览器并结束相关任务后可修改或测试。',
+    'proxy.save': '保存代理设置',
+    'proxy.test': '代理检测',
+    'proxy.testExtract': '测试提取',
+    'proxy.working': '检测中…',
+    'proxy.checkError': '检测失败：{code}',
+    'proxy.error.PROXY_CACHE_REQUIRED': '还没有当前线路，请先点击“测试提取”。',
+    'proxy.error.PROXY_TEST_TIMEOUT': '代理检测超时，未能确认出口；请核对协议或稍后重试。',
+    'proxy.error.PROXY_IP_FAMILY_MISMATCH': '检测到的出口与所选 IPv4 / IPv6 不一致。',
+    'proxy.error.PROXY_IP_IN_USE': '该出口正被另一个 Profile 使用，已停止使用该线路。',
+    'proxy.error.PROXY_IP_ALREADY_USED': '新线路的出口曾被本机 Manager 使用。',
+    'proxy.error.PROXY_DUPLICATE_EXHAUSTED': '初次提取及最多 5 次重提后仍重复，未采用该线路。',
+    'proxy.retest': '刷新网络信息',
+    'proxy.retestTitle': '仅检测当前代理，不提取新线路；没有可用缓存时请先测试提取。',
+    'proxy.reproxy': '再次代理（提取新 IP）',
+    'proxy.copy': '复制出口 IP',
+    'proxy.verification': 'IP 验证信息',
+    'proxy.dialogTitle': '{name} · IP 设置',
+    'proxy.advanced': '高级设置',
+    'proxy.lastResult': '最近检测（已保存配置）',
+    'proxy.cardResult': '最近出口：{ip} · {location}',
+    'proxy.cardStale': '已过期',
+    'proxy.reference': '所在地仅供参考，不代表精确物理地址。',
+    'proxy.country': '国家 / 地区',
+    'proxy.region': '省 / 州',
+    'proxy.city': '城市',
+    'proxy.timeZone': '时区',
+    'proxy.timeZoneOffset': 'UTC 偏移',
+    'proxy.postalCode': '邮编',
+    'proxy.language': '浏览器实际语言',
+    'proxy.isProxy': '查询渠道代理标记',
+    'proxy.yes': '是',
+    'proxy.no': '否',
+    'proxy.coordinates': '经度 / 纬度',
+    'proxy.status': '检测状态',
+    'proxy.time': '检测时间',
+    'proxy.rotate': '提取新 IP',
+    'proxy.testTitle': '通过代理检测连通性和出口 IP；浏览器实际出口会在启动时另行验证。',
+    'proxy.rotateTitle': '立即提取一个新代理并检测；仅在 Profile 闲置时可用。',
+    'proxy.mode': '代理',
+    'proxy.gateway': '代理网关（非出口 IP）',
+    'proxy.egress': '出口 IP（最近检测）',
+    'proxy.location': '所在地',
+    'proxy.unknown': '未知',
+    'proxy.never': '尚未测试',
+    'proxy.checkedAt': '检测于 {time}',
+    'proxy.connected': '代理连通',
+    'proxy.failed': '代理检测失败',
+    'proxy.stale': '检测结果已过期，请重新测试',
+    'proxy.browserVerified': '浏览器出口已验证',
+    'proxy.transportVerified': '代理线路检测；尚非浏览器出口验证',
+    'proxy.stickyDuration': 'Sticky · {minutes} 分钟',
+    'toast.proxySaved': '代理设置已保存',
+    'toast.proxyTested': '代理检测已完成，请查看卡片结果',
+    'toast.proxyRotated': '新代理提取与检测已完成，请查看卡片结果',
+    'toast.proxyCopied': '出口 IP 已复制',
+    'error.copyIp': '无法复制，请手动选择出口 IP。',
     'profileState.closed': '已关闭',
     'profileState.open': '已打开',
     'profileState.inUse': '任务使用中',
@@ -242,6 +341,104 @@ const I18N = Object.freeze({
     'profiles.rename': 'Rename',
     'profiles.renamePrompt': 'Enter a new Profile name (up to 80 characters)',
     'profiles.inUse': 'Task in progress',
+    'proxy.settings': 'IP settings',
+    'proxy.title': 'Profile proxy · {name}',
+    'proxy.safety': 'Each Profile has its own proxy. Change or test it only while idle. An active browser never switches IP mid-task. Unavailable proxies do not fall back to direct access.',
+    'proxy.source': 'Proxy method',
+    'proxy.none': 'No proxy',
+    'proxy.static': 'Custom proxy',
+    'proxy.dynamic': 'Dynamic extraction URL',
+    'proxy.protocol': 'Proxy protocol',
+    'proxy.provider': 'Provider',
+    'proxy.generic': 'Generic',
+    'proxy.ipFamily': 'Egress IP family',
+    'proxy.autoFamily': 'Automatic (IPv4 / IPv6)',
+    'proxy.geoSource': 'IP lookup service',
+    'proxy.checkDuplicate': 'Check duplicates',
+    'proxy.duplicateNote': 'For new candidates, check exit IPs actually used by this Manager. Retry duplicates up to 5 times. Conflicts with active Profiles are always rejected.',
+    'proxy.whitelistNote': 'If the provider requires an allowlist, add this device’s public IP to it first.',
+    'proxy.protocolNote': 'HTTP supports HTTPS websites. Choose HTTPS only when the provider specifies a TLS proxy.',
+    'proxy.host': 'Proxy host',
+    'proxy.hostPlaceholder': 'Host, or paste IP:port:username:password / proxy URL',
+    'proxy.port': 'Proxy port',
+    'proxy.username': 'Proxy username (optional)',
+    'proxy.password': 'Proxy password (optional)',
+    'proxy.credentialsSaved': 'Credentials are saved. Leave blank to keep them.',
+    'proxy.clearCredentials': 'Clear saved credentials',
+    'proxy.invalidAddress': 'Check the proxy host, port, and pasted address format.',
+    'proxy.address': 'Static proxy address',
+    'proxy.addressPlaceholder': 'IP:port:username:password, or a proxy URL',
+    'proxy.addressSaved': 'An address is saved. Leave blank to keep it, or enter a replacement.',
+    'proxy.extractUrl': 'Dynamic IP extraction URL',
+    'proxy.extractPlaceholder': 'https://provider-extraction-url',
+    'proxy.extractSaved': 'An extraction URL is saved. Leave blank to keep it, or enter a replacement.',
+    'proxy.policy': 'Extraction rule',
+    'proxy.open': 'Extract a new IP on each browser launch',
+    'proxy.untilInvalid': 'Extract again only when the previous IP is invalid',
+    'proxy.sticky': 'Time-based reuse (legacy setting)',
+    'proxy.policyOpenNote': 'Extract on every new browser session, not when refreshing status or network information.',
+    'proxy.policyInvalidNote': 'Check the old route at launch and reuse it while valid. Extract when missing, expired, or unavailable.',
+    'proxy.policyLegacyNote': 'Legacy time-based reuse is not the same as availability-based extraction.',
+    'proxy.ttl': 'Maximum reuse (hours)',
+    'proxy.ttlNote': 'Defaults to 24 hours as a local reuse limit. It does not guarantee a fixed provider exit IP or session lifetime.',
+    'proxy.secretNote': 'Credentials and extraction URLs stay in private local configuration. The panel never reads back saved credentials.',
+    'proxy.busy': 'This Profile is in use or has a pending task. Close its browser and end related tasks before changing or testing the proxy.',
+    'proxy.save': 'Save proxy settings',
+    'proxy.test': 'Check proxy',
+    'proxy.testExtract': 'Test extraction',
+    'proxy.working': 'Checking…',
+    'proxy.checkError': 'Check failed: {code}',
+    'proxy.error.PROXY_CACHE_REQUIRED': 'No current route exists. Test extraction first.',
+    'proxy.error.PROXY_TEST_TIMEOUT': 'The proxy check timed out. The exit is unconfirmed; check the protocol or try again later.',
+    'proxy.error.PROXY_IP_FAMILY_MISMATCH': 'The observed exit does not match the selected IPv4 / IPv6 family.',
+    'proxy.error.PROXY_IP_IN_USE': 'Another Profile is using this exit. This route was not accepted.',
+    'proxy.error.PROXY_IP_ALREADY_USED': 'The newly extracted exit was previously used by this Manager.',
+    'proxy.error.PROXY_DUPLICATE_EXHAUSTED': 'The initial candidate and up to 5 retries were duplicates. No route was accepted.',
+    'proxy.retest': 'Refresh network information',
+    'proxy.retestTitle': 'Check the current proxy without extracting a new route. Test extraction first if no usable cache exists.',
+    'proxy.reproxy': 'Proxy again (extract new IP)',
+    'proxy.copy': 'Copy exit IP',
+    'proxy.verification': 'IP verification',
+    'proxy.dialogTitle': '{name} · IP settings',
+    'proxy.advanced': 'Advanced settings',
+    'proxy.lastResult': 'Last check (saved configuration)',
+    'proxy.cardResult': 'Last exit: {ip} · {location}',
+    'proxy.cardStale': 'Expired',
+    'proxy.reference': 'Location is approximate, not an exact physical address.',
+    'proxy.country': 'Country / territory',
+    'proxy.region': 'Region / state',
+    'proxy.city': 'City',
+    'proxy.timeZone': 'Time zone',
+    'proxy.timeZoneOffset': 'UTC offset',
+    'proxy.postalCode': 'Postal code',
+    'proxy.language': 'Actual browser language',
+    'proxy.isProxy': 'Lookup service proxy flag',
+    'proxy.yes': 'Yes',
+    'proxy.no': 'No',
+    'proxy.coordinates': 'Longitude / latitude',
+    'proxy.status': 'Check status',
+    'proxy.time': 'Checked at',
+    'proxy.rotate': 'Extract new IP',
+    'proxy.testTitle': 'Check connectivity and egress IP through the proxy. The browser egress is verified separately at launch.',
+    'proxy.rotateTitle': 'Extract a new proxy and test it now. Available only while the Profile is idle.',
+    'proxy.mode': 'Proxy',
+    'proxy.gateway': 'Proxy gateway (not egress IP)',
+    'proxy.egress': 'Egress IP (last observed)',
+    'proxy.location': 'Location',
+    'proxy.unknown': 'Unknown',
+    'proxy.never': 'Not tested yet',
+    'proxy.checkedAt': 'Checked at {time}',
+    'proxy.connected': 'Proxy connected',
+    'proxy.failed': 'Proxy check failed',
+    'proxy.stale': 'Check has expired. Test again.',
+    'proxy.browserVerified': 'Browser egress verified',
+    'proxy.transportVerified': 'Proxy transport check; not a browser egress verification',
+    'proxy.stickyDuration': 'Sticky · {minutes} minutes',
+    'toast.proxySaved': 'Proxy settings saved',
+    'toast.proxyTested': 'Proxy check completed. See the card result.',
+    'toast.proxyRotated': 'New proxy extraction and check completed. See the card result.',
+    'toast.proxyCopied': 'Exit IP copied',
+    'error.copyIp': 'Cannot copy. Select the exit IP manually.',
     'profileState.closed': 'Closed',
     'profileState.open': 'Open',
     'profileState.inUse': 'Task in progress',
@@ -303,6 +500,11 @@ const cleanup = {
   loading: false, executing: false, result: null, error: ''
 };
 
+const proxyEditors = new Map();
+const proxyVerificationOpen = new Map();
+const proxyOperations = new Map();
+const proxyDialogState = { profileId: '' };
+
 const ui = {
   navLinks: [...document.querySelectorAll('[data-view]')],
   viewPanels: [...document.querySelectorAll('[data-view-panel]')],
@@ -334,7 +536,11 @@ const ui = {
   cleanupError: document.querySelector('#cleanup-error'),
   cleanupDetails: document.querySelector('#cleanup-details'),
   retryCleanup: document.querySelector('#retry-cleanup'),
-  confirmCleanup: document.querySelector('#confirm-cleanup')
+  confirmCleanup: document.querySelector('#confirm-cleanup'),
+  proxyDialog: document.querySelector('#proxy-dialog'),
+  proxyDialogTitle: document.querySelector('#proxy-dialog-title'),
+  proxyDialogContent: document.querySelector('#proxy-dialog-content'),
+  closeProxy: document.querySelector('#close-proxy')
 };
 
 function t(key, values = {}) {
@@ -549,7 +755,7 @@ async function previewCleanup() {
 }
 
 function openCleanup() {
-  if (ui.cleanupDialog.open) return;
+  if (ui.cleanupDialog.open || ui.proxyDialog.open) return;
   for (const node of ui.cleanupCategories) node.checked = node.defaultChecked;
   ui.cleanupDialog.showModal();
   void previewCleanup();
@@ -680,6 +886,106 @@ function profileLastUsed(profile) {
   return formatClock(profile?.lastUsedAt || profile?.updatedAt || profile?.createdAt);
 }
 
+function profileProxyBusy(profile) {
+  return !profile || state.pending.has(`profile:${profile.id}`) || Boolean(profile.lease) ||
+    ['open', 'inUse'].includes(profileState(profile)) || state.tasks.some((task) =>
+      task.profileId === profile.id && !TERMINAL_STATES.has(normalizeTaskState(task)));
+}
+
+function proxyCheckStale(proxy, at = Date.now()) {
+  const expires = new Date(proxy.validUntil).getTime();
+  return proxy.lastCheck?.status === 'stale' ||
+    (proxy.validUntil != null && Number.isFinite(expires) && expires <= at);
+}
+
+function proxyFailureMessage(check) {
+  const code = check.code === 'PROXY_IP_RETRY_EXHAUSTED' ? 'PROXY_DUPLICATE_EXHAUSTED' : check.code;
+  const key = `proxy.error.${code}`;
+  return I18N.en[key] ? t(key) : check.message || t('proxy.checkError', { code: code || 'PROXY_CHECK_FAILED' });
+}
+
+function profileProxyFacts(profile) {
+  const proxy = profile.proxy || { enabled: false, source: 'none' };
+  const section = element('section', 'profile-proxy');
+  const mode = proxy.enabled ? t(proxy.source === 'dynamic' ? 'proxy.dynamic' : 'proxy.static') : t('proxy.none');
+  const overview = element('div', 'proxy-overview');
+  const checking = proxyOperations.has(profile.id);
+  section.setAttribute('aria-busy', String(checking));
+  overview.append(element('span', 'proxy-mode', `${mode}${proxy.enabled ? ` · ${String(proxy.protocol || 'http').toUpperCase()}` : ''}`));
+  const test = button(t(checking ? 'proxy.working' : 'proxy.test'), `npc-btn-secondary compact-button${checking ? ' is-loading' : ''}`, () => void testProfileProxy(profile, 'proxy-test'));
+  test.title = t('proxy.testTitle');
+  test.disabled = profileProxyBusy(profile) || !proxy.enabled;
+  overview.append(test);
+  const editor = ensureProxyEditor(profile);
+  renderProxyEditor(profile.id);
+  const details = element('details', 'proxy-disclosure proxy-verification');
+  details.dataset.proxyPanel = 'verification';
+  details.open = proxyVerificationOpen.get(profile.id) || false;
+  const summary = element('summary', '', t('proxy.verification'));
+  details.append(summary);
+  summary.addEventListener('click', () => proxyVerificationOpen.set(profile.id, !details.open));
+  details.addEventListener('toggle', () => {
+    if (details.isConnected) proxyVerificationOpen.set(profile.id, details.open);
+  });
+  const check = proxy.lastCheck || {};
+  const observed = typeof check.ip === 'string' && check.ip.trim();
+  const stale = proxyCheckStale(proxy);
+  const statusKey = check.status === 'error' ? 'proxy.failed' : stale ? 'proxy.stale' : check.status === 'ok' ? 'proxy.connected' : 'proxy.never';
+  const panel = element('div', 'proxy-verification-body');
+  const egressRow = element('div', 'proxy-egress-row');
+  const copy = button('⧉', 'npc-btn-secondary compact-button proxy-copy-button', () => void copyProxyIp(observed));
+  copy.setAttribute('aria-label', t('proxy.copy'));
+  copy.title = t('proxy.copy');
+  copy.disabled = !observed;
+  egressRow.append(element('strong', 'proxy-egress-ip npc-number', observed || t('proxy.unknown')), copy);
+  panel.append(element('p', 'proxy-egress-label', t('proxy.egress')), egressRow);
+  const location = observed ? [check.country, check.region, check.city].filter((value) => typeof value === 'string' && value.trim()).join(' · ') : '';
+  panel.append(element('p', 'proxy-location', location || t('proxy.unknown')));
+  const facts = element('div', 'proxy-verification-facts');
+  const known = (value) => observed && typeof value === 'string' && value.trim() ? value : t('proxy.unknown');
+  const coordinates = observed && Number.isFinite(check.longitude) && Number.isFinite(check.latitude)
+    ? `${check.longitude} / ${check.latitude}` : t('proxy.unknown');
+  facts.append(
+    labelledValue(t('proxy.country'), known(check.country) + (observed && check.countryCode ? ` (${check.countryCode})` : '')),
+    labelledValue(t('proxy.region'), known(check.region)),
+    labelledValue(t('proxy.city'), known(check.city)),
+    labelledValue(t('proxy.timeZone'), known(check.timeZone)),
+    labelledValue(t('proxy.timeZoneOffset'), known(check.timeZoneOffset)),
+    labelledValue(t('proxy.postalCode'), known(check.postalCode)),
+    labelledValue(t('proxy.language'), known(check.language)),
+    labelledValue(t('proxy.coordinates'), coordinates),
+    labelledValue(t('proxy.time'), check.checkedAt ? formatClock(check.checkedAt) : t('proxy.never'))
+  );
+  if (observed && typeof check.isProxy === 'boolean') facts.append(labelledValue(t('proxy.isProxy'), t(check.isProxy ? 'proxy.yes' : 'proxy.no')));
+  const note = element('p', `proxy-check-note${check.status === 'error' ? ' is-error' : ''}${stale ? ' is-stale' : ''}`, t(statusKey));
+  note.dataset.proxyStatus = stale ? 'stale' : check.status || 'unknown';
+  if (observed && ['ok', 'stale'].includes(check.status) && ['browser', 'proxy'].includes(check.verification)) {
+    note.append(element('span', '', t(check.verification === 'browser' ? 'proxy.browserVerified' : 'proxy.transportVerified')));
+  }
+  if (check.status === 'error') note.append(element('span', '', proxyFailureMessage(check)));
+  panel.append(facts, note, element('p', 'proxy-reference', t('proxy.reference')));
+  if (proxy.enabled) panel.append(labelledValue(t('proxy.gateway'), proxy.server || t('proxy.unknown')));
+  const actions = element('div', 'proxy-verification-actions');
+  const retest = button(t(checking ? 'proxy.working' : 'proxy.retest'), `npc-btn-secondary compact-button${checking ? ' is-loading' : ''}`, () => void testProfileProxy(profile, 'proxy-test', { cachedOnly: true }));
+  retest.title = t('proxy.retestTitle');
+  retest.disabled = test.disabled;
+  actions.append(retest);
+  if (proxy.enabled && proxy.source === 'dynamic') {
+    const reproxy = button(t(checking ? 'proxy.working' : 'proxy.reproxy'), `npc-btn-secondary compact-button${checking ? ' is-loading' : ''}`, () => void testProfileProxy(profile, 'proxy-rotate'));
+    reproxy.title = t('proxy.rotateTitle');
+    reproxy.disabled = profileProxyBusy(profile);
+    actions.append(reproxy);
+  }
+  panel.append(actions);
+  details.append(panel);
+  const cardLocation = [check.country, check.city].filter((value) => typeof value === 'string' && value.trim()).join(' / ');
+  const cardSummary = element('p', 'proxy-card-result', observed && ['ok', 'stale'].includes(check.status)
+    ? t('proxy.cardResult', { ip: observed, location: cardLocation || t('proxy.unknown') }) + (stale ? ` · ${t('proxy.cardStale')}` : '')
+    : t(check.status === 'error' ? 'proxy.failed' : 'proxy.never'));
+  section.append(overview, cardSummary, editor.opener, details);
+  return section;
+}
+
 function setView(requested, { updateHistory = true, focus = true } = {}) {
   const view = VIEWS.has(requested) ? requested : 'tasks';
   state.visibleView = view;
@@ -788,6 +1094,8 @@ function renderTasks() {
 }
 
 function renderProfiles() {
+  const focused = document.activeElement;
+  const selection = focused && typeof focused.selectionStart === 'number' ? [focused.selectionStart, focused.selectionEnd] : null;
   const ordered = [...state.profiles].sort((left, right) => {
     if (isDefaultProfile(left) !== isDefaultProfile(right)) return isDefaultProfile(left) ? -1 : 1;
     return String(left.name || '').localeCompare(String(right.name || ''), state.language);
@@ -836,10 +1144,21 @@ function renderProfiles() {
     const remove = button(t('common.delete'), 'npc-btn-danger compact-button', () => void deleteProfile(profile));
     remove.disabled = pending;
     actions.append(remove);
-    card.append(heading, facts, actions);
+    card.append(heading, facts, profileProxyFacts(profile), actions);
     ui.profiles.append(card);
   }
+  for (const id of proxyEditors.keys()) {
+    if (!state.profiles.some((profile) => profile.id === id)) {
+      proxyEditors.delete(id);
+      proxyVerificationOpen.delete(id);
+    }
+  }
   setInlineError(ui.profilesError, state.errors.profiles);
+  renderProxyDialog();
+  if (focused?.isConnected && document.activeElement !== focused) {
+    focused.focus({ preventScroll: true });
+    if (selection) focused.setSelectionRange?.(...selection);
+  }
 }
 
 function renderAll() {
@@ -963,7 +1282,8 @@ async function runMutation(key, section, operation, successMessage) {
     if (successMessage) setToast(successMessage, 'success');
     return result;
   } catch (error) {
-    const message = error.code === 'PROFILE_NAME_EXISTS' ? t('error.nameExists') : error.message || t('error.operation');
+    const message = error.code === 'PROFILE_NAME_EXISTS' ? t('error.nameExists')
+      : error.code?.startsWith('PROXY_') ? proxyFailureMessage(error) : error.message || t('error.operation');
     state.errors[section] = message;
     setToast(message, 'error');
     return null;
@@ -1047,6 +1367,381 @@ async function setProfileWindow(profile, action) {
   }), t(action === 'open' ? 'toast.profileOpened' : 'toast.profileClosed'));
 }
 
+function proxySource(editor) {
+  return editor.sources.find((node) => node.checked)?.value || 'none';
+}
+
+function proxyEditorSnapshot(proxy = {}) {
+  return JSON.stringify([Boolean(proxy.enabled), proxy.source || 'none', proxy.protocol || 'http',
+    proxy.host || '', proxy.port || null, proxy.policy || 'open', proxy.ttlMinutes || 1440,
+    proxy.provider || 'generic', proxy.ipFamily || 'auto', proxy.geoSource || 'ipwho', Boolean(proxy.checkDuplicate),
+    Boolean(proxy.hasCredentials), Boolean(proxy.hasExtractUrl)]);
+}
+
+function resetProxyEditor(editor, proxy = {}) {
+  const source = proxy.enabled ? proxy.source : 'none';
+  for (const node of editor.sources) node.checked = node.value === source;
+  editor.protocol.value = ['http', 'https', 'socks5'].includes(proxy.protocol) ? proxy.protocol : 'http';
+  editor.host.value = proxy.source === 'static' ? String(proxy.host || '') : '';
+  editor.port.value = proxy.source === 'static' && proxy.port ? String(proxy.port) : '';
+  editor.username.value = '';
+  editor.password.value = '';
+  editor.clearCredentials.checked = false;
+  editor.extractUrl.value = '';
+  editor.provider.value = ['generic', 'kookeey', 'proxy-seller', 'youproxy', 'abcproxy'].includes(proxy.provider) ? proxy.provider : 'generic';
+  editor.ipFamily.value = ['auto', 'ipv4', 'ipv6'].includes(proxy.ipFamily) ? proxy.ipFamily : 'auto';
+  editor.geoSource.value = proxy.geoSource === 'ip2location' ? 'ip2location' : 'ipwho';
+  editor.checkDuplicate.checked = Boolean(proxy.checkDuplicate);
+  editor.policy.value = proxy.source === 'dynamic' && ['open', 'until-invalid', 'sticky'].includes(proxy.policy) ? proxy.policy : 'open';
+  editor.ttl.value = String((proxy.ttlMinutes || 1440) / 60);
+  editor.savedSnapshot = proxyEditorSnapshot(proxy);
+  editor.dirty = false;
+}
+
+function ensureProxyEditor(profile) {
+  if (proxyEditors.has(profile.id)) {
+    const current = proxyEditors.get(profile.id);
+    if (!current.dirty && !current.saving && current.savedSnapshot !== proxyEditorSnapshot(profile.proxy)) resetProxyEditor(current, profile.proxy);
+    return current;
+  }
+  const editor = { profileId: profile.id, saving: false, labels: [] };
+  const copy = (tag, className, key) => {
+    const node = element(tag, className, t(key));
+    editor.labels.push([node, key]);
+    return node;
+  };
+  const field = (name, key, type = 'text') => {
+    const label = element('label');
+    const input = element('input', 'npc-field');
+    input.type = type;
+    input.autocomplete = type === 'password' ? 'new-password' : 'off';
+    input.spellcheck = false;
+    input.dataset.proxyField = name;
+    label.append(copy('span', '', key), input);
+    editor[name] = input;
+    return label;
+  };
+  const select = (name, key, options) => {
+    const label = element('label');
+    const input = element('select', 'npc-field');
+    input.dataset.proxyField = name;
+    for (const [value, text] of options) {
+      const option = text.startsWith('proxy.') ? copy('option', '', text) : element('option', '', text);
+      option.value = value;
+      input.append(option);
+    }
+    label.append(copy('span', '', key), input);
+    editor[name] = input;
+    return label;
+  };
+  editor.opener = button(t('proxy.settings'), 'npc-btn-secondary compact-button proxy-settings-button', () => openProfileProxy(profile.id));
+  editor.opener.dataset.proxySettings = profile.id;
+  editor.opener.setAttribute('aria-haspopup', 'dialog');
+  editor.opener.setAttribute('aria-controls', 'proxy-dialog');
+  editor.labels.push([editor.opener, 'proxy.settings']);
+  editor.form = element('form', 'proxy-form');
+  editor.form.dataset.proxyPanel = 'settings';
+  editor.form.dataset.profileId = profile.id;
+  editor.form.autocomplete = 'off';
+  editor.fields = element('fieldset', 'proxy-fields');
+  const sourceGroup = element('fieldset', 'proxy-source-options');
+  sourceGroup.append(copy('legend', '', 'proxy.source'));
+  editor.sources = ['none', 'static', 'dynamic'].map((value) => {
+    const label = element('label', 'proxy-radio');
+    const radio = element('input');
+    radio.type = 'radio';
+    radio.name = `proxy-source-${profile.id}`;
+    radio.value = value;
+    radio.dataset.proxySource = value;
+    radio.addEventListener('change', () => renderProxyEditor(profile.id));
+    label.append(radio, copy('span', '', `proxy.${value}`));
+    sourceGroup.append(label);
+    return radio;
+  });
+  editor.connectionFields = element('div', 'proxy-connection-fields');
+  const providerProtocolRow = element('div', 'proxy-provider-protocol-row');
+  editor.providerField = select('provider', 'proxy.provider', [['generic', 'proxy.generic'], ['kookeey', 'Kookeey'], ['proxy-seller', 'Proxy-Seller'], ['youproxy', 'YouProxy'], ['abcproxy', 'ABCproxy']]);
+  providerProtocolRow.append(editor.providerField, select('protocol', 'proxy.protocol', [['http', 'HTTP'], ['https', 'HTTPS'], ['socks5', 'SOCKS5']]));
+  const lookupRow = element('div', 'proxy-lookup-row');
+  editor.staticTest = button(t('proxy.test'), 'npc-btn-secondary compact-button', () => void saveProfileProxy(profile.id, { action: 'proxy-test' }));
+  editor.labels.push([editor.staticTest, 'proxy.test']);
+  lookupRow.append(select('geoSource', 'proxy.geoSource', [['ipwho', 'IPWhois'], ['ip2location', 'IP2Location']]), editor.staticTest);
+  editor.connectionFields.append(providerProtocolRow, copy('p', 'form-note', 'proxy.protocolNote'), lookupRow,
+    select('ipFamily', 'proxy.ipFamily', [['auto', 'proxy.autoFamily'], ['ipv4', 'IPv4'], ['ipv6', 'IPv6']]));
+  editor.staticFields = element('div', 'proxy-static-fields');
+  const addressRow = element('div', 'proxy-address-row');
+  addressRow.append(field('host', 'proxy.host'), field('port', 'proxy.port', 'number'));
+  editor.host.maxLength = 4096;
+  editor.port.min = '1';
+  editor.port.max = '65535';
+  editor.port.step = '1';
+  const credentialsRow = element('div', 'proxy-credentials-row');
+  credentialsRow.append(field('username', 'proxy.username', 'password'), field('password', 'proxy.password', 'password'));
+  editor.username.maxLength = 4096;
+  editor.password.maxLength = 4096;
+  editor.credentialsSaved = copy('p', 'form-note', 'proxy.credentialsSaved');
+  const clearLabel = element('label', 'proxy-clear-credentials');
+  editor.clearCredentials = element('input');
+  editor.clearCredentials.type = 'checkbox';
+  editor.clearCredentials.dataset.proxyField = 'clearCredentials';
+  clearLabel.append(editor.clearCredentials, copy('span', '', 'proxy.clearCredentials'));
+  editor.clearLabel = clearLabel;
+  editor.staticFields.append(addressRow, credentialsRow, editor.credentialsSaved, clearLabel);
+  editor.dynamicFields = element('div', 'proxy-dynamic-fields');
+  const extractionRow = element('div', 'proxy-extraction-row');
+  extractionRow.append(field('extractUrl', 'proxy.extractUrl', 'password'));
+  editor.extractUrl.maxLength = 8192;
+  editor.testExtract = button(t('proxy.testExtract'), 'npc-btn-secondary compact-button', () => void saveProfileProxy(profile.id, { action: 'proxy-rotate' }));
+  editor.labels.push([editor.testExtract, 'proxy.testExtract']);
+  extractionRow.append(editor.testExtract);
+  editor.extractSaved = copy('p', 'form-note', 'proxy.extractSaved');
+  editor.policyNote = element('p', 'form-note');
+  const duplicateLabel = element('label', 'proxy-duplicate-switch');
+  editor.checkDuplicate = element('input');
+  editor.checkDuplicate.type = 'checkbox';
+  editor.checkDuplicate.setAttribute('role', 'switch');
+  editor.checkDuplicate.dataset.proxyField = 'checkDuplicate';
+  duplicateLabel.append(editor.checkDuplicate, copy('span', '', 'proxy.checkDuplicate'));
+  const policyGroup = element('div', 'proxy-policy-group');
+  policyGroup.append(select('policy', 'proxy.policy', [['open', 'proxy.open'], ['until-invalid', 'proxy.untilInvalid'], ['sticky', 'proxy.sticky']]), editor.policyNote);
+  const duplicateGroup = element('div', 'proxy-duplicate-group');
+  duplicateGroup.append(duplicateLabel, copy('p', 'form-note', 'proxy.duplicateNote'));
+  editor.dynamicFields.append(policyGroup, duplicateGroup, extractionRow, editor.extractSaved, copy('p', 'form-note', 'proxy.whitelistNote'));
+  editor.ttlFields = element('details', 'proxy-advanced');
+  editor.ttlFields.append(copy('summary', '', 'proxy.advanced'), field('ttl', 'proxy.ttl', 'number'), copy('p', 'form-note', 'proxy.ttlNote'));
+  editor.ttl.min = String(1 / 60);
+  editor.ttl.max = '720';
+  editor.ttl.step = String(1 / 60);
+  editor.ttl.addEventListener('invalid', () => { editor.ttlFields.open = true; });
+  editor.dynamicFields.append(editor.ttlFields);
+  editor.fields.append(sourceGroup, editor.connectionFields, editor.staticFields, editor.dynamicFields);
+  editor.busy = copy('p', 'form-note', 'proxy.busy');
+  editor.error = element('p', 'inline-error hidden');
+  editor.error.setAttribute('role', 'alert');
+  editor.result = element('div', 'proxy-dialog-result');
+  editor.result.setAttribute('role', 'status');
+  editor.save = button(t('proxy.save'), 'npc-btn-primary compact-button', () => {});
+  editor.save.type = 'submit';
+  editor.labels.push([editor.save, 'proxy.save']);
+  const actions = element('div', 'proxy-form-actions');
+  actions.append(editor.save);
+  editor.form.append(editor.fields, editor.busy, editor.error, editor.result, actions);
+  editor.form.addEventListener('submit', (event) => { event.preventDefault(); void saveProfileProxy(profile.id); });
+  editor.form.addEventListener('input', () => { editor.dirty = true; });
+  editor.form.addEventListener('change', () => { editor.dirty = true; });
+  editor.policy.addEventListener('change', () => renderProxyEditor(profile.id));
+  editor.host.addEventListener('change', () => splitProxyAddress(editor));
+  editor.host.addEventListener('paste', () => setTimeout(() => splitProxyAddress(editor), 0));
+  editor.clearCredentials.addEventListener('change', () => {
+    if (editor.clearCredentials.checked) {
+      editor.username.value = '';
+      editor.password.value = '';
+    }
+    renderProxyEditor(profile.id);
+  });
+  resetProxyEditor(editor, profile.proxy);
+  proxyEditors.set(profile.id, editor);
+  return editor;
+}
+
+function splitProxyAddress(editor) {
+  const raw = editor.host.value.trim();
+  if (!raw.includes('://') && !/^(?:\[[^\]]+\]|[^:]+):\d+(?::[^:]*:.*)?$/u.test(raw)) return true;
+  try {
+    const prefix = raw.match(/^(http|https|socks5):\/\//iu)?.[1]?.toLowerCase();
+    const record = (prefix ? raw.slice(prefix.length + 3) : raw).match(/^(\[[^\]]+\]|[^:@]+):(\d+)(?::([^:]*):(.*))?$/u);
+    if (record) {
+      editor.host.value = record[1].replace(/^\[|\]$/gu, '');
+      editor.port.value = record[2];
+      if (record[3] !== undefined) editor.username.value = record[3];
+      if (record[4] !== undefined) editor.password.value = record[4];
+    } else {
+      const url = new URL(raw);
+      if (!['http:', 'https:', 'socks5:'].includes(url.protocol) || (url.pathname && url.pathname !== '/') || url.search || url.hash) throw new Error();
+      editor.host.value = url.hostname.replace(/^\[|\]$/gu, '');
+      editor.port.value = url.port || (url.protocol === 'https:' ? '443' : url.protocol === 'socks5:' ? '1080' : '80');
+      if (url.username) editor.username.value = decodeURIComponent(url.username);
+      if (url.password) editor.password.value = decodeURIComponent(url.password);
+    }
+    if (prefix) editor.protocol.value = prefix;
+    editor.clearCredentials.checked = false;
+    setInlineError(editor.error, '');
+    return true;
+  } catch {
+    setInlineError(editor.error, t('proxy.invalidAddress'));
+    return false;
+  }
+}
+
+function renderProxyEditor(profileId) {
+  const editor = proxyEditors.get(profileId);
+  const profile = state.profiles.find((candidate) => candidate.id === profileId);
+  if (!editor || !profile) return;
+  const proxy = profile.proxy || {};
+  const source = proxySource(editor);
+  const busy = profileProxyBusy(profile);
+  for (const [node, key] of editor.labels) node.textContent = t(key);
+  editor.host.placeholder = t('proxy.hostPlaceholder');
+  editor.extractUrl.placeholder = t('proxy.extractPlaceholder');
+  editor.fields.disabled = busy || editor.saving;
+  editor.save.disabled = busy || editor.saving;
+  editor.testExtract.disabled = busy || editor.saving;
+  editor.staticTest.disabled = busy || editor.saving;
+  editor.staticTest.hidden = source !== 'static';
+  for (const node of [editor.testExtract, editor.staticTest]) {
+    const checking = proxyOperations.has(profileId);
+    if (checking) node.textContent = t('proxy.working');
+    node.classList.toggle('is-loading', checking);
+  }
+  editor.busy.hidden = !busy || editor.saving;
+  editor.connectionFields.hidden = source === 'none';
+  editor.providerField.hidden = source !== 'dynamic';
+  editor.staticFields.hidden = source !== 'static';
+  editor.dynamicFields.hidden = source !== 'dynamic';
+  const timedReuse = ['until-invalid', 'sticky'].includes(editor.policy.value);
+  editor.ttlFields.hidden = source !== 'dynamic' || !timedReuse;
+  editor.policyNote.textContent = t(editor.policy.value === 'until-invalid' ? 'proxy.policyInvalidNote'
+    : editor.policy.value === 'sticky' ? 'proxy.policyLegacyNote' : 'proxy.policyOpenNote');
+  editor.protocol.disabled = source === 'none';
+  editor.provider.disabled = source !== 'dynamic';
+  editor.ipFamily.disabled = source === 'none';
+  editor.geoSource.disabled = source === 'none';
+  editor.checkDuplicate.disabled = source !== 'dynamic';
+  for (const node of [editor.host, editor.port, editor.username, editor.password, editor.clearCredentials]) node.disabled = source !== 'static';
+  editor.username.disabled ||= editor.clearCredentials.checked;
+  editor.password.disabled ||= editor.clearCredentials.checked;
+  editor.extractUrl.disabled = source !== 'dynamic';
+  editor.ttl.disabled = source !== 'dynamic' || !timedReuse;
+  editor.host.required = source === 'static';
+  editor.port.required = source === 'static';
+  editor.extractUrl.required = source === 'dynamic' && !(proxy.source === 'dynamic' && proxy.hasExtractUrl);
+  editor.ttl.required = source === 'dynamic' && timedReuse;
+  editor.credentialsSaved.hidden = !proxy.hasCredentials || source !== 'static';
+  editor.clearLabel.hidden = !proxy.hasCredentials || source !== 'static';
+  editor.extractSaved.hidden = !(proxy.source === 'dynamic' && proxy.hasExtractUrl);
+  const check = proxy.lastCheck || {};
+  editor.result.hidden = !check.status && !proxyOperations.has(profileId);
+  editor.result.replaceChildren(element('small', '', t('proxy.lastResult')));
+  if (proxyOperations.has(profileId)) editor.result.append(element('strong', '', t('proxy.working')));
+  else if (check.status === 'error') editor.result.append(element('strong', '', proxyFailureMessage(check)));
+  else {
+    const observed = typeof check.ip === 'string' && check.ip.trim();
+    const location = observed ? [check.country, check.region, check.city].filter((value) => typeof value === 'string' && value.trim()).join(' · ') : '';
+    editor.result.append(element('strong', 'npc-number', observed || t('proxy.unknown')),
+      element('span', '', location || t('proxy.unknown')));
+  }
+}
+
+function openProfileProxy(profileId) {
+  const profile = state.profiles.find((candidate) => candidate.id === profileId);
+  if (!profile || ui.cleanupDialog.open) return;
+  const editor = ensureProxyEditor(profile);
+  proxyDialogState.profileId = profileId;
+  ui.proxyDialog.dataset.profileId = profileId;
+  ui.proxyDialogContent.replaceChildren(editor.form);
+  renderProxyEditor(profileId);
+  renderProxyDialog();
+  if (!ui.proxyDialog.open) ui.proxyDialog.showModal();
+  ui.closeProxy.focus();
+}
+
+function renderProxyDialog() {
+  const profile = state.profiles.find((candidate) => candidate.id === proxyDialogState.profileId);
+  if (!profile) {
+    if (ui.proxyDialog.open) closeProfileProxy();
+    return;
+  }
+  ui.proxyDialogTitle.textContent = t('proxy.dialogTitle', { name: profile.name || profile.id });
+  ui.proxyDialog.setAttribute('aria-busy', String(proxyOperations.has(profile.id) || proxyEditors.get(profile.id)?.saving || false));
+}
+
+function closeProfileProxy() {
+  if (ui.proxyDialog.open) ui.proxyDialog.close();
+}
+
+async function saveProfileProxy(profileId, { action } = {}) {
+  const editor = proxyEditors.get(profileId);
+  const profile = state.profiles.find((candidate) => candidate.id === profileId);
+  if (!editor || editor.saving || profileProxyBusy(profile)) return;
+  const source = proxySource(editor);
+  if (source === 'static' && !splitProxyAddress(editor)) return;
+  if (!editor.form.reportValidity()) return;
+  const proxy = { source };
+  if (source !== 'none') {
+    proxy.protocol = editor.protocol.value;
+    proxy.ipFamily = editor.ipFamily.value;
+    proxy.geoSource = editor.geoSource.value;
+  }
+  if (source === 'static') {
+    proxy.host = editor.host.value.trim();
+    proxy.port = Number(editor.port.value);
+    if (editor.clearCredentials.checked) proxy.clearCredentials = true;
+    else {
+      if (editor.username.value) proxy.username = editor.username.value;
+      if (editor.password.value) proxy.password = editor.password.value;
+    }
+  }
+  if (source === 'dynamic') {
+    proxy.provider = editor.provider.value;
+    proxy.checkDuplicate = editor.checkDuplicate.checked;
+    proxy.extractUrl = editor.extractUrl.value.trim();
+    proxy.policy = editor.policy.value;
+    proxy.ttlMinutes = proxy.policy === 'open' ? 1440 : Math.round(Number(editor.ttl.value) * 60);
+  }
+  editor.saving = true;
+  setInlineError(editor.error, '');
+  renderProxyEditor(profileId);
+  try {
+    const result = await runMutation(`profile:${profile.id}`, 'profiles', () => request(`/v1/profiles/${encodeURIComponent(profile.id)}`, {
+      method: 'PATCH', body: { proxy }
+    }), t('toast.proxySaved'));
+    if (result === null) {
+      setInlineError(editor.error, state.errors.profiles || t('error.operation'));
+      return;
+    }
+    const savedProfile = dataFrom(result)?.profile;
+    if (savedProfile?.id === profileId) {
+      state.profiles = state.profiles.map((candidate) => candidate.id === profileId ? savedProfile : candidate);
+    }
+    const currentProfile = state.profiles.find((candidate) => candidate.id === profileId);
+    resetProxyEditor(editor, currentProfile?.proxy);
+    if (action && source !== 'none') {
+      await testProfileProxy(currentProfile || profile, action);
+      if (state.errors.profiles) setInlineError(editor.error, state.errors.profiles);
+    }
+  } finally {
+    editor.saving = false;
+    renderProxyEditor(profileId);
+  }
+}
+
+async function copyProxyIp(ip) {
+  if (!ip) return;
+  try {
+    if (typeof navigator.clipboard?.writeText !== 'function') throw new Error();
+    await navigator.clipboard.writeText(ip);
+    setToast(t('toast.proxyCopied'), 'success');
+  } catch {
+    setToast(t('error.copyIp'), 'error');
+  }
+}
+
+async function testProfileProxy(profile, action, { cachedOnly = false } = {}) {
+  const current = state.profiles.find((candidate) => candidate.id === profile.id);
+  if (profileProxyBusy(current) || !current.proxy?.enabled ||
+      (action === 'proxy-rotate' && current.proxy.source !== 'dynamic')) return;
+  proxyVerificationOpen.set(profile.id, true);
+  proxyOperations.set(profile.id, action);
+  try {
+    await runMutation(`profile:${profile.id}`, 'profiles', () => request(`/v1/profiles/${encodeURIComponent(profile.id)}/actions`, {
+      method: 'POST', body: { action, ...(cachedOnly ? { cachedOnly: true } : {}) }, requestTimeoutMs: PROXY_ACTION_REQUEST_TIMEOUT_MS
+    }), t(action === 'proxy-rotate' ? 'toast.proxyRotated' : 'toast.proxyTested'));
+  } finally {
+    proxyOperations.delete(profile.id);
+    renderProfiles();
+  }
+}
+
 async function deleteProfile(profile) {
   if (!confirm(t('confirm.deleteProfile', { name: profile.name || profile.id }))) return;
   const result = await runMutation(`profile:${profile.id}`, 'profiles', () => request(`/v1/profiles/${encodeURIComponent(profile.id)}`, {
@@ -1097,6 +1792,32 @@ ui.toggleProfileCreate.addEventListener('click', () => profileCreateVisible(true
 ui.closeProfileCreate.addEventListener('click', () => profileCreateVisible(false));
 ui.createProfileForm.addEventListener('submit', createProfile);
 ui.openCleanup.addEventListener('click', openCleanup);
+ui.closeProxy.addEventListener('click', closeProfileProxy);
+ui.proxyDialog.addEventListener('keydown', (event) => {
+  if (event.key !== 'Tab') return;
+  const controls = [...ui.proxyDialog.querySelectorAll('button, input, select, textarea, a[href], summary, [tabindex]')]
+    .filter((node) => node.tabIndex >= 0 && !node.matches(':disabled') && node.checkVisibility());
+  if (!controls.length) return;
+  const target = event.shiftKey ? controls.at(-1) : controls[0];
+  const boundary = event.shiftKey ? controls[0] : controls.at(-1);
+  if (document.activeElement === boundary || !ui.proxyDialog.contains(document.activeElement)) {
+    event.preventDefault();
+    target.focus();
+  }
+});
+ui.proxyDialog.addEventListener('click', (event) => {
+  if (event.target !== ui.proxyDialog) return;
+  const bounds = ui.proxyDialog.getBoundingClientRect();
+  if (event.clientX < bounds.left || event.clientX > bounds.right || event.clientY < bounds.top || event.clientY > bounds.bottom) closeProfileProxy();
+});
+ui.proxyDialog.addEventListener('close', () => {
+  // Native close is queued; an older event must not clear a reopened dialog.
+  if (ui.proxyDialog.open) return;
+  const editor = proxyEditors.get(proxyDialogState.profileId);
+  proxyDialogState.profileId = '';
+  ui.proxyDialogContent.replaceChildren();
+  if (editor?.opener.isConnected) editor.opener.focus({ preventScroll: true });
+});
 ui.closeCleanup.addEventListener('click', () => ui.cleanupDialog.close());
 ui.cleanupOptions.addEventListener('change', () => void previewCleanup());
 ui.retryCleanup.addEventListener('click', () => void previewCleanup());

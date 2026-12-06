@@ -73,6 +73,13 @@
 
       <p id="dashboard-message" class="toast hidden" role="status" aria-live="polite"></p>
     </main>
+    <dialog id="proxy-dialog" class="proxy-dialog" aria-labelledby="proxy-dialog-title">
+      <div class="compact-heading proxy-dialog-heading">
+        <h2 id="proxy-dialog-title">IP 设置</h2>
+        <button id="close-proxy" class="npc-btn npc-btn-ghost compact-button" type="button" data-i18n="common.close" autofocus>关闭</button>
+      </div>
+      <div id="proxy-dialog-content" class="proxy-dialog-content"></div>
+    </dialog>
     <dialog id="cleanup-dialog" class="cleanup-dialog" aria-labelledby="cleanup-title" aria-describedby="cleanup-safety">
       <div class="compact-heading">
         <div><p class="npc-eyebrow">LOCAL STORAGE</p><h2 id="cleanup-title" data-i18n="cleanup.open">清理空间</h2></div>

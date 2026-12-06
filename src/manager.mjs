@@ -471,7 +471,13 @@ export async function createManager({
             sendJson(response, 200, { ok: true, ...(await taskService.closeProfile(identifier)) });
             return;
           }
-          throw new HttpError(400, 'INVALID_PROFILE_ACTION', 'Profile action must be open or close');
+          if (body.action === 'proxy-test' || body.action === 'proxy-rotate') {
+            const operation = body.action === 'proxy-test' ? taskService.testProfileProxy : taskService.rotateProfileProxy;
+            sendJson(response, 200, { ok: true, ...(await operation(identifier,
+              body.action === 'proxy-test' ? { cachedOnly: body.cachedOnly ?? false } : undefined)) });
+            return;
+          }
+          throw new HttpError(400, 'INVALID_PROFILE_ACTION', 'Profile action must be open, close, proxy-test or proxy-rotate');
         }
         throw new HttpError(404, 'NOT_FOUND', 'Endpoint was not found');
       } catch (error) {

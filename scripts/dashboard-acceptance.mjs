@@ -386,6 +386,85 @@ async function waitUntil(predicate, label, timeoutMs = 5_000) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+async function checkProxyDialog(page, checks) {
+  const dialog = page.locator('#proxy-dialog');
+  const content = dialog.locator('#proxy-dialog-content');
+  const opener = (id) => page.locator(`[data-proxy-settings="${id}"]`);
+  const mutationsBefore = calls.requests.filter((entry) => ['PATCH', 'POST'].includes(entry.method)).length;
+  assert.equal(await dialog.isVisible(), false);
+  assert.equal(await page.locator('.profile-card [data-proxy-panel="settings"]').count(), 0, 'cards must not contain inline proxy fields');
+
+  await opener('profile_work').click();
+  await dialog.waitFor({ state: 'visible' });
+  assert.equal(await dialog.getAttribute('aria-labelledby'), 'proxy-dialog-title');
+  assert.match(await dialog.locator('#proxy-dialog-title').textContent(), /Work/u);
+  assert.equal(await page.locator('#close-proxy').evaluate((node) => document.activeElement === node), true);
+  await content.locator('[data-proxy-source="static"]').check();
+  await content.locator('[data-proxy-field="host"]').fill('work-draft.example');
+  await content.locator('[data-proxy-field="username"]').fill('work-local-draft');
+  const firstForm = await content.locator('form').elementHandle();
+  await page.evaluate(() => document.querySelector('#refresh-all').click());
+  await page.waitForFunction(() => !document.querySelector('#refresh-all').disabled);
+  assert.equal(await firstForm.evaluate((node) => node === document.querySelector('#proxy-dialog-content form')), true, 'polling must preserve the mounted form node');
+  assert.equal(await content.locator('[data-proxy-field="host"]').inputValue(), 'work-draft.example');
+  for (let index = 0; index < 30; index += 1) {
+    await page.keyboard.press('Tab');
+    const focus = await dialog.evaluate((node) => ({
+      contained: node.contains(document.activeElement), tag: document.activeElement?.tagName,
+      id: document.activeElement?.id, field: document.activeElement?.dataset.proxyField
+    }));
+    assert.equal(focus.contained, true, `native modal Tab focus must remain contained at step ${index + 1}: ${JSON.stringify(focus)}`);
+  }
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await dialog.evaluate((node) => node.contains(document.activeElement)), true);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => document.activeElement?.dataset.proxySettings === 'profile_work');
+  assert.equal(await content.locator('form').count(), 0, 'close must detach the form without destroying its draft');
+
+  await opener('profile_3').click();
+  await content.locator('[data-proxy-source="dynamic"]').check();
+  await content.locator('[data-proxy-field="extractUrl"]').fill('https://fixture.example/research-draft');
+  await content.locator('[data-proxy-field="policy"]').selectOption('until-invalid');
+  const advanced = content.locator('details.proxy-advanced');
+  assert.equal(await advanced.getAttribute('open'), null, 'maximum reuse starts in collapsed advanced settings');
+  assert.equal(await content.locator('[data-proxy-field="ttl"]').isVisible(), false);
+  await advanced.locator('summary').click();
+  assert.equal(await content.locator('[data-proxy-field="ttl"]').isVisible(), true);
+  await page.locator('#close-proxy').click();
+  await dialog.waitFor({ state: 'hidden' });
+  await opener('profile_work').click();
+  assert.equal(await content.locator('[data-proxy-field="host"]').inputValue(), 'work-draft.example');
+  assert.equal(await content.locator('[data-proxy-field="username"]').inputValue(), 'work-local-draft');
+  assert.equal(await content.locator('[data-proxy-field="extractUrl"]').inputValue(), '');
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+  await opener('profile_3').click();
+  assert.equal(await content.locator('[data-proxy-field="extractUrl"]').inputValue(), 'https://fixture.example/research-draft');
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+
+  assert.equal(await opener('profile_busy').isDisabled(), false, 'a busy Profile still permits read-only settings inspection');
+  await opener('profile_busy').click();
+  assert.equal(await content.locator('fieldset.proxy-fields').evaluate((node) => node.disabled), true);
+  assert.equal(await content.locator('[data-proxy-source="none"]').isDisabled(), true, 'the fieldset must actually disable its controls');
+  assert.equal(await content.getByRole('button', { name: '保存代理设置', exact: true }).isDisabled(), true);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+
+  profiles.push({ id: 'profile_disappears', name: 'Disappearing Profile', state: 'closed', createdAt: now() });
+  await page.locator('#refresh-all').click();
+  await opener('profile_disappears').waitFor();
+  await opener('profile_disappears').click();
+  profiles = profiles.filter((profile) => profile.id !== 'profile_disappears');
+  await page.evaluate(() => document.querySelector('#refresh-all').click());
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await content.locator('form').count(), 0);
+  assert.equal(await opener('profile_disappears').count(), 0);
+  assert.equal(calls.requests.filter((entry) => ['PATCH', 'POST'].includes(entry.method)).length, mutationsBefore, 'open, inspect, Escape, close, and external deletion cannot save or extract');
+  checks.push('IP settings open in a named native modal, keep keyboard focus and per-Profile drafts through polling, close without mutations, permit busy read-only inspection, and auto-close deleted Profiles');
+}
+
 async function checkCurrentTasks(page, checks) {
   const originals = new Map([...tasks].map(([id, task]) => [id, clone(task)]));
   const deletesBefore = calls.taskDeletes.length;
@@ -767,6 +846,8 @@ try {
   assert.match(await page.locator('#dashboard-message').textContent(), /Profile 已改名/u);
   checks.push('Profile rename trims names, preserves identity, ignores cancel/empty/unchanged/overlong input, and disables busy or pending actions');
 
+  await checkProxyDialog(page, checks);
+
   await researchCard.getByRole('button', { name: '设为默认', exact: true }).click();
   await waitUntil(() => profileById('profile_3')?.isDefault === true, 'default Profile change');
   assert.equal(profiles.filter((profile) => profile.isDefault).length, 1);
@@ -803,13 +884,29 @@ try {
   await page.getByRole('heading', { name: 'Work renamed', exact: true }).waitFor();
   assert.match(await page.locator('#dashboard-message').textContent(), /Profile renamed/u);
   await page.setViewportSize({ width: 390, height: 844 });
+  const ipSettings = page.locator('#proxy-dialog [data-proxy-panel="settings"]');
+  assert.equal(await page.locator('#proxy-dialog').isVisible(), false);
+  assert.equal(await ipSettings.locator('input[type="radio"]').count(), 0, 'closed IP dialog must not contain painted mobile controls');
+  await page.locator('[data-proxy-settings="profile_work"]').click();
+  const openedProxyRadios = await ipSettings.locator('input[type="radio"]').evaluateAll((nodes) => nodes.map((node) => ({
+    visible: node.checkVisibility(), labelHeight: node.closest('label')?.getBoundingClientRect().height
+  })));
+  assert.equal(openedProxyRadios.every((node) => node.visible && node.labelHeight >= 43.5), true, 'painted proxy radio labels must remain 44px touch targets');
+  await ipSettings.locator('.proxy-radio').nth(1).click({ position: { x: 10, y: 40 } });
+  assert.equal(await ipSettings.locator('[data-proxy-source="static"]').isChecked(), true, '44px label must activate the radio outside its smaller visual circle');
+  await ipSettings.locator('.proxy-radio').first().click({ position: { x: 10, y: 40 } });
+  const radioHandles = await ipSettings.locator('input[type="radio"]').elementHandles();
+  await page.keyboard.press('Escape');
+  await page.locator('#proxy-dialog').waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => document.activeElement?.dataset.proxySettings === 'profile_work');
+  assert.deepEqual(await Promise.all(radioHandles.map((radio) => radio.evaluate((node) => node.checkVisibility()))), [false, false, false], 'unmounted proxy radios must not count as painted mobile controls');
   const mobile = await page.evaluate(() => ({
     width: window.innerWidth,
     scrollWidth: document.documentElement.scrollWidth,
     shortTargets: [...document.querySelectorAll('button, input')]
       .filter((node) => {
         const rect = node.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+        return node.checkVisibility() && rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden';
       })
       .filter((node) => node.getBoundingClientRect().height < 43.5)
       .map((node) => node.id || node.textContent.trim())
