@@ -15,6 +15,23 @@ const defaults = () => ({ version: 1, operations: [], actions: [], commands: [],
 async function directory(t) { const value = await mkdtemp(path.join(os.tmpdir(), 'etm-journal-faults-')); t.after(() => removeTestTree(value)); return value; }
 const open = async (root, options) => { const store = new OperationsJournalStore(path.join(root, 'operations.json'), defaults(), options); await store.init(); return store; };
 
+test('admission reserves each pending receipt without pausing work already in flight', async t => {
+  const stateDir = await directory(t);
+  const options = { stateDir, maxBytes: 300 * 1024 };
+  const store = await new OperationsStore(options).init();
+  const reserve = commandId => store.update(data => { data.commands.push({ commandId, status: 'pending', createdAt: new Date().toISOString() }); });
+  await reserve('first');
+  await assert.rejects(reserve('second'), { code: 'COMMAND_CAPACITY_REQUIRED' });
+  const first = await store.read();
+  assert.equal(first.storageFailure, undefined);
+  assert.deepEqual(first.commands.map(c => c.commandId), ['first']);
+  await store.update(data => Object.assign(data.commands[0], { status: 'confirmed', reply: { text: 'x'.repeat(120 * 1024) } }));
+  await reserve('second');
+  const replay = await (await new OperationsStore(options).init()).read();
+  assert.equal(replay.commands[0].reply.text.length, 120 * 1024);
+  assert.equal(replay.commands[1].status, 'pending');
+});
+
 test('a torn tail is retained as evidence while only the complete fsynced prefix is replayed', async t => {
   const root = await directory(t), store = await open(root);
   await store.update(value => { value.records.push({ id: 'durably-acknowledged' }); });

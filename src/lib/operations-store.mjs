@@ -30,10 +30,14 @@ const logicalSize = (hotBytes, references) => hotBytes + references.reduce((sum,
 const assertStructure = (serialized) => {
   if (serialized?.includes('[truncated]') || serialized?.includes('__taskMasterTruncated')) throw opsError('RECORD_TOO_DEEP', 'Record exceeds storage structural limits');
 };
+// Four concurrent real-page sessions exceeded 8 MiB while saving their
+// receipts. Count cold evidence too; reserve each pending Worker's 128 KiB
+// IPC envelope plus space for Manager-added timestamps and action metadata.
+const RESULT_HEADROOM = 160 * 1024;
 export class OperationsStore {
   #safeRecords = new Map();
   #initialized = false; #initializing;
-  constructor({ stateDir, now = Date.now, maxBytes = 8 * 1024 * 1024, maxRecords = 10000, retentionMs = 30 * 86400000, journalOptions = {}, evidenceOptions = {} }) {
+  constructor({ stateDir, now = Date.now, maxBytes = 64 * 1024 * 1024, maxRecords = 10000, retentionMs = 30 * 86400000, journalOptions = {}, evidenceOptions = {} }) {
     this.now = now; this.maxBytes = maxBytes; this.maxRecords = maxRecords; this.retentionMs = retentionMs;
     const { thresholdBytes = 2048, ...evidenceStoreOptions } = evidenceOptions;
     if (!Number.isSafeInteger(thresholdBytes) || thresholdBytes < 1) throw new TypeError('Invalid command reply evidence threshold');
@@ -125,6 +129,7 @@ export class OperationsStore {
     let result, nextSafeRecords;
     try { await this.store.update(async (data) => {
       const previousReferences = new Set(this.#references(data).map(referenceKey));
+      const previousPending = data.commands.filter(command => command.status === 'pending').length;
       const evidenceWrites = new Map();
       result = await change(data);
       if (!retainAll) for (const collection of ['actions', 'commands', 'events', 'records']) {
@@ -182,6 +187,12 @@ export class OperationsStore {
       assertStructure(serialized);
       const reserve = emergency ? 0 : Math.min(4096, Math.floor(this.maxBytes / 8));
       const logicalBytes = logicalSize(bytes, references);
+      const pending = safe.commands.filter(command => command.status === 'pending').length;
+      if (!emergency && pending > previousPending && logicalBytes + pending * RESULT_HEADROOM > this.maxBytes - reserve) {
+        // Reject only the new reservation, before dispatch. In-flight Workers
+        // must remain able to finish, and stop and inspection must still work.
+        throw opsError('COMMAND_CAPACITY_REQUIRED', 'Insufficient space for another command receipt; command was not dispatched. Finish pending commands or archive confirmed records.', 409);
+      }
       if (Object.values(data).some((value) => Array.isArray(value) && value.length > this.maxRecords) || logicalBytes > this.maxBytes - reserve) {
         throw opsError('OPERATIONS_STORAGE_LIMIT', 'Operations storage limit reached; archive confirmed records before continuing', 409);
       }
