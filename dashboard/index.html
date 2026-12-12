@@ -67,6 +67,25 @@
           <p class="form-note" data-i18n="profiles.formNote">Profile 使用本机 Chrome，并长期保留登录状态。第一个 Profile 会自动成为默认项。</p>
         </section>
 
+        <section class="surface-card bitbrowser-panel" aria-labelledby="bitbrowser-title">
+          <div class="compact-heading">
+            <div><p class="npc-eyebrow" data-i18n="bitbrowser.eyebrow">本机连接</p><h2 id="bitbrowser-title" data-i18n="bitbrowser.title">比特浏览器接口</h2></div>
+          </div>
+          <form id="bitbrowser-form" class="profile-form bitbrowser-form" method="post" action="/v1/integrations/bitbrowser" aria-labelledby="bitbrowser-title">
+            <div class="bitbrowser-field">
+              <label for="bitbrowser-endpoint" data-i18n="bitbrowser.address">本机 API 地址（必填）</label>
+              <input id="bitbrowser-endpoint" class="npc-field" type="url" name="endpoint" inputmode="url" maxlength="160" placeholder="http://127.0.0.1:54345" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="bitbrowser-help" required>
+            </div>
+            <div class="bitbrowser-actions">
+              <button id="bitbrowser-test" class="npc-btn npc-btn-secondary" type="button" data-i18n="bitbrowser.test">测试连接</button>
+              <button id="bitbrowser-save" class="npc-btn npc-btn-primary" type="submit" data-i18n="bitbrowser.save">保存地址</button>
+            </div>
+          </form>
+          <p id="bitbrowser-help" class="form-note bitbrowser-help" data-i18n="bitbrowser.help">在比特浏览器里启用本地 API，然后填这里的地址。测试不会打开任何浏览器环境。</p>
+          <p id="bitbrowser-key" class="form-note bitbrowser-key" data-i18n="bitbrowser.keyNote">API 密钥由本机 Manager 供给，不在面板显示或修改。</p>
+          <p id="bitbrowser-status" class="bitbrowser-status" role="status" aria-live="polite" aria-atomic="true"></p>
+        </section>
+
         <div id="profiles" class="profile-grid" aria-live="polite"><p class="empty-state span-all" data-i18n="profiles.loading">正在读取 Profiles…</p></div>
         <p id="profiles-error" class="inline-error hidden" role="status"></p>
       </section>

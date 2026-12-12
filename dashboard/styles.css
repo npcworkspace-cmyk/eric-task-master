@@ -309,6 +309,20 @@ button { color: inherit; }
 .npc-field::placeholder { color: var(--npc-placeholder); }
 .form-note { margin: 12px 0 0; color: var(--npc-muted); font-size: 10px; line-height: 1.5; }
 
+.bitbrowser-panel { margin-bottom: 18px; padding: 20px 22px; }
+.bitbrowser-form { grid-template-columns: minmax(0, 1fr) auto; margin-top: 14px; }
+.bitbrowser-field { display: grid; gap: 7px; min-width: 0; }
+.bitbrowser-field .npc-field { min-height: 48px; font-family: var(--npc-font-mono); font-size: 1rem; }
+.bitbrowser-field .npc-field[aria-invalid="true"] { border-color: var(--npc-danger-text); }
+.bitbrowser-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.bitbrowser-actions .npc-btn { min-height: 48px; }
+.bitbrowser-help, .bitbrowser-key { color: #4f4e49; font-size: 12px; }
+.bitbrowser-key { margin-top: 4px; }
+.bitbrowser-status { margin: 8px 0 0; color: var(--npc-info-text); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.bitbrowser-status:empty { margin: 0; }
+.bitbrowser-status.is-success { color: var(--npc-success-text); }
+.bitbrowser-status.is-error { color: var(--npc-danger-text); }
+
 .profile-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
 .profile-card { min-width: 0; padding: 18px; }
 .profile-chips { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
@@ -422,6 +436,7 @@ button { color: inherit; }
   .task-actions { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .task-actions .npc-btn:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .profile-form { grid-template-columns: 1fr; }
+  .bitbrowser-panel { padding: 16px; }
   .profile-actions .npc-btn { flex: 1; }
   .profile-actions .npc-btn-danger { margin-left: 0; }
   .system-banner { align-items: stretch; flex-direction: column; }

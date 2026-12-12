@@ -1,0 +1,102 @@
+import { createHash, randomUUID } from 'node:crypto';
+import path from 'node:path';
+
+// Shared by the Manager, worker and offline schema. Host/model integrations do
+// not get a different action vocabulary or a different permission default.
+export const MAX_BATCH_ACTIONS = 16;
+export const ACTION_TYPES = Object.freeze(['navigate', 'back', 'forward', 'reload', 'new-tab', 'close-tab', 'click', 'hover', 'fill', 'type', 'key', 'select', 'set-checked', 'scroll', 'drag', 'upload', 'upload-chooser', 'drop-files', 'paste-image', 'paste-content', 'download', 'read', 'read-selection', 'locate', 'wait']);
+export const VERIFICATION_COMMANDS = Object.freeze(['verification-request', 'verification-status', 'verification-wait', 'verification-handback']);
+export const AGENT_PAGE_COMMANDS = Object.freeze(['find', 'prepare', 'capture', 'viewport', 'extract', 'frames', 'network-start', 'network-read', 'network-wait', 'network-stop', ...VERIFICATION_COMMANDS]);
+const LOCAL_ACTIONS = new Set(['navigate', 'back', 'forward', 'reload', 'new-tab', 'close-tab', 'hover', 'scroll', 'download', 'read', 'read-selection', 'locate', 'wait']);
+
+export function actionHasEffect(action) {
+  return typeof action.effect === 'boolean' ? action.effect : !LOCAL_ACTIONS.has(action.type);
+}
+
+export function isAgentContainerScroll(action) {
+  return action?.type === 'scroll' && Boolean(action.target) && action.target.x === undefined && action.value !== undefined;
+}
+
+export function validateAgentTableAction(action) {
+  const invalid = (code, message) => { throw Object.assign(new Error(message), { code, statusCode: 400 }); };
+  if (isAgentContainerScroll(action)) {
+    const { value } = action;
+    if ((action.kind !== undefined && action.kind !== 'scroll') || !value || typeof value !== 'object' || Array.isArray(value) || !Object.keys(value).length ||
+        Object.keys(value).some(key => !['x', 'y'].includes(key) || !Number.isFinite(value[key]) || Math.abs(value[key]) > 4000)) {
+      invalid('INVALID_CONTAINER_SCROLL', 'A targeted scroll uses finite x/y deltas of at most 4000 CSS pixels');
+    }
+  }
+  if (action?.type !== 'select' || action.strategy === undefined) return;
+  const { target, value, expected, kind } = action;
+  if (action.strategy !== 'portal' || typeof value !== 'string' || !value.trim() || value.length > 256 ||
+      !actionHasEffect(action) || (kind !== undefined && kind !== 'select') ||
+      !target || target.x !== undefined || !(expected?.target || expected?.selector) ||
+      !['value', 'values', 'text', 'includes', 'attribute', 'checked'].some(key => Object.hasOwn(expected, key))) {
+    invalid('INVALID_PORTAL_SELECT', 'Portal select requires an exact trigger, one exact option name, and a positive DOM readback');
+  }
+}
+
+export function validatePasteContent(action) {
+  if (action.type !== 'paste-content') return;
+  const { target, expected, value, format, kind } = action;
+  if (typeof value !== 'string' || !value.length || Buffer.byteLength(value) > 64 * 1024 ||
+      format !== undefined && !['text', 'tsv', 'html'].includes(format) || !actionHasEffect(action) ||
+      kind !== undefined && kind !== 'paste-content' || !target || target.x !== undefined ||
+      !expected || !(expected.target || expected.selector) || !(expected.state === 'visible' ||
+        ['value', 'text', 'includes', 'attribute', 'checked'].some((key) => Object.hasOwn(expected, key)))) {
+    throw Object.assign(new Error('Paste requires text, TSV or permitted HTML up to 64 KiB, an exact editor, and a positive DOM result'), { code: 'INVALID_PASTE_CONTENT', statusCode: 400 });
+  }
+}
+
+export const MAX_DROP_FILES = 4;
+export const MAX_DROP_BYTES = 8 * 1024 * 1024;
+
+export function isDropFilePath(value) {
+  if (typeof value !== 'string' || value.length > 1024 || !path.isAbsolute(value) || /[\p{Cc}\p{Cf}]/u.test(value)) return false;
+  if (process.platform !== 'win32') return !value.startsWith('//') && !value.split('/').some((part) => part === '.' || part === '..');
+  if (!/^[A-Za-z]:[\\/](?![\\/])/u.test(value)) return false;
+  return !value.slice(3).split(/[\\/]/u).some((part) => !part || /[<>:"|?*]|[ .]$/u.test(part) ||
+    /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/iu.test(part));
+}
+
+export function validateDropFilesAction(action) {
+  if (action?.type !== 'drop-files') return;
+  const { target, expected, value, kind } = action;
+  const files = Array.isArray(value) ? value : [value];
+  if (!files.length || files.length > MAX_DROP_FILES || !files.every(isDropFilePath) ||
+      !actionHasEffect(action) || (kind !== undefined && kind !== 'drop-files') ||
+      !target || target.x !== undefined || target.frameId || target.frameUrl || target.deepRef ||
+      !expected || !(expected.target || expected.selector) || !(expected.state === 'visible' ||
+        ['value', 'text', 'includes', 'attribute', 'checked'].some((key) => Object.hasOwn(expected, key)))) {
+    throw Object.assign(new Error('File drop requires up to four authorized absolute local file paths, one exact top-page target, and a positive DOM result'), { code: 'INVALID_FILE_DROP', statusCode: 400 });
+  }
+}
+
+// Static input rules are shared by Manager admission and Worker dispatch.
+// Live page, Profile and authority checks remain with each caller.
+export function validateAgentActionShape(action) {
+  validateAgentTableAction(action);
+  if (action?.type === 'drop-files') validateDropFilesAction(action);
+  if (action?.type === 'paste-content') validatePasteContent(action);
+}
+
+export function sameDocument(first, second) {
+  if (first === second) return true;
+  const documentPart = (version) => typeof version === 'string' && version.split(':').length >= 3 ? version.split(':').slice(1, -1).join(':') : null;
+  const a = documentPart(first), b = documentPart(second);
+  return Boolean(a && b && a === b);
+}
+
+export function normalizeOperationsCommand(value = {}) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const commandId = value.commandId || `cmd_${randomUUID().replaceAll('-', '')}`;
+  const command = { ...value, schemaVersion: value.schemaVersion ?? 1, commandId, payload: { ...value.payload } };
+  if (command.kind === 'batch') {
+    const prefix = createHash('sha256').update(commandId).digest('hex').slice(0, 24);
+    command.payload.preconditions ??= [];
+    command.payload.stopConditions ??= [];
+    command.payload.verify ??= [];
+    if (Array.isArray(command.payload.actions)) command.payload.actions = command.payload.actions.map((action, index) => ({ ...action, actionId: action.actionId || `action_${prefix}_${index + 1}`, effect: actionHasEffect(action) }));
+  }
+  return command;
+}

@@ -9,6 +9,44 @@ import { launchChromeProfile } from './browser-engine.mjs';
 const notWaiting = () => ({ accepted: false, waitId: null, reason: 'TASK_NOT_WAITING' });
 let externalResume = notWaiting;
 let activeCleanupAck = null;
+const durableRequests = new Map();
+const operationControlListeners = new Set();
+
+export async function acknowledgeOperationControl(message, { listeners = operationControlListeners, sendMessage = send } = {}) {
+  try {
+    if (!listeners.size && message.control?.action === 'cursor') throw Object.assign(new Error('Operations cursor handler is not ready'), { code: 'CURSOR_HANDLER_UNAVAILABLE' });
+    const results = await Promise.all([...listeners].map((listener) => listener(message.control)));
+    const result = results.find((value) => typeof value?.cursorEnabled === 'boolean') || results[0] || null;
+    if (message.control?.action === 'cursor' && result?.cursorEnabled !== message.control.visible) throw Object.assign(new Error('Worker did not confirm the requested cursor preference'), { code: 'CURSOR_APPLY_UNCONFIRMED' });
+    if (message.requestId) sendMessage({ type: 'operations-control-ack', requestId: message.requestId, accepted: true, result });
+    return { accepted: true, result };
+  } catch (error) {
+    const failure = { code: error.code || 'CURSOR_APPLY_FAILED', message: redactSensitiveText(error.message || 'Control was not applied') };
+    if (message.requestId) sendMessage({ type: 'operations-control-ack', requestId: message.requestId, accepted: false, error: failure });
+    return { accepted: false, error: failure };
+  }
+}
+
+export function acknowledgeOperationDurable(message) {
+  const pending = durableRequests.get(message.requestId);
+  if (!pending) return false;
+  message.ok ? pending.resolve(message.value) : pending.reject(Object.assign(new Error(message.error?.message || 'Durable record rejected'), message.error));
+  return true;
+}
+
+function durableRecord(type, payload, { sendMessage, signal, timeoutMs = 15000 }) {
+  if (Buffer.byteLength(JSON.stringify(payload)) > 128 * 1024) return Promise.reject(Object.assign(new Error('Durable record exceeds 128 KiB'), { code: 'DURABLE_RECORD_TOO_LARGE' }));
+  return new Promise((resolve, reject) => {
+    const requestId = randomUUID();
+    const finish = (error, value) => { clearTimeout(timer); signal.removeEventListener('abort', abort); durableRequests.delete(requestId); error ? reject(error) : resolve(value); };
+    const abort = () => finish(signal.reason || new TaskStoppedError());
+    const timer = setTimeout(() => finish(Object.assign(new Error('Persistence acknowledgement missing; external result must be reconciled'), { code: 'DURABLE_ACK_TIMEOUT' })), timeoutMs);
+    durableRequests.set(requestId, { resolve: (value) => finish(null, value), reject: (error) => finish(error) });
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) return abort();
+    sendMessage({ type: 'operations-durable', requestId, recordType: type, payload });
+  });
+}
 
 class TaskStoppedError extends Error {
   constructor() {
@@ -232,6 +270,7 @@ export function acknowledgeTaskWorkerResume(message, sendMessage = send) {
 
 export async function runTaskWorker(config, {
   loadPlaywright = () => import('playwright'),
+  loadBitBrowser = () => import('./bitbrowser-agent.mjs'),
   sendMessage = send,
   sendCleanup = sendCleanupWithAck,
   onCleanupConfirmed = () => {},
@@ -250,6 +289,7 @@ export async function runTaskWorker(config, {
 
   let context;
   let launchPromise;
+  let bitBrowserLaunchAttempted = false;
   let cleanupPromise;
   let cleanupTimer;
   let cleanupFailedReported = false;
@@ -266,6 +306,9 @@ export async function runTaskWorker(config, {
 
   const assertActive = () => {
     if (controller.signal.aborted) throw controller.signal.reason;
+  };
+  const bitBrowserDisconnected = () => {
+    if (!controller.signal.aborted) controller.abort(Object.assign(new Error('BitBrowser disconnected; checking cleanup of the owned window'), { code: 'BITBROWSER_DISCONNECTED' }));
   };
   // Every asynchronous startup phase observes cancellation immediately. A
   // browser handle arriving after cancellation is still ours to close.
@@ -369,9 +412,35 @@ export async function runTaskWorker(config, {
     sendMessage({ type: 'heartbeat', at: new Date().toISOString() });
     const playwright = await abortable(loadPlaywright);
     context = await abortable(() => {
-      launchPromise = launchChromeProfile(playwright, config.profile);
+      launchPromise = config.profile.bitProfileId ? (async () => {
+        if (config.builtin !== 'fast-operations') throw Object.assign(new Error('BitBrowser is Agent-operations only'), { code: 'BIT_AGENT_ONLY' });
+        const [{ openBitBrowserTask }, { registerFastReferenceSelector }, { registerAgentFrameSelector }] = await Promise.all([
+          loadBitBrowser(), import('./fast-reference-selector.mjs'), import('./agent-frame-tools.mjs')
+        ]);
+        assertActive();
+        bitBrowserLaunchAttempted = true;
+        const handle = await openBitBrowserTask(playwright, {
+          profileId: config.profile.bitProfileId,
+          baseUrl: config.bitBrowser?.baseUrl,
+          apiKey: config.bitBrowser?.apiKey
+        });
+        // CDP attachment does not inherit engines registered before its default
+        // context exists. Register on this worker's Playwright after attaching.
+        try {
+          await Promise.all([registerFastReferenceSelector(playwright), registerAgentFrameSelector(playwright)]);
+        } catch {
+          const bitBrowserTabCleanupConfirmed = await handle.context.close().then(() => true, () => false);
+          throw Object.assign(new Error('Could not register exact target selectors for the attached BitBrowser window'),
+            { code: 'BITBROWSER_SELECTOR_SETUP_FAILED', bitBrowserTabCleanupConfirmed });
+        }
+        return handle.context;
+      })() : launchChromeProfile(playwright, config.profile, config.builtin === 'fast-operations' && config.input?.singleSendTransport === true ? { serviceWorkers: 'block' } : {});
       return launchPromise;
     });
+    if (config.profile.bitProfileId) {
+      context.on?.('disconnected', bitBrowserDisconnected);
+      if (context.isConnected?.() === false) bitBrowserDisconnected();
+    }
     assertActive();
     const page = context.pages()[0] || await abortable(() => context.newPage());
     const browser = context.browser?.() || null;
@@ -506,10 +575,10 @@ export async function runTaskWorker(config, {
       }
     };
 
-    const sourceUrl = `${pathToFileURL(config.modulePath).href}?task=${encodeURIComponent(config.taskId)}`;
+    const sourceUrl = config.builtin === 'fast-operations' ? new URL('./fast-session.mjs', import.meta.url).href : `${pathToFileURL(config.modulePath).href}?task=${encodeURIComponent(config.taskId)}`;
     const taskModule = await abortable(() => import(sourceUrl));
     assertActive();
-    const run = typeof taskModule.run === 'function'
+    const run = config.builtin === 'fast-operations' ? taskModule.runFastSession : typeof taskModule.run === 'function'
       ? taskModule.run
       : typeof taskModule.default === 'function'
         ? taskModule.default
@@ -530,6 +599,9 @@ export async function runTaskWorker(config, {
       progress,
       emit,
       wait: waitForResume,
+      durable: (type, payload) => durableRecord(type, payload, { sendMessage, signal: controller.signal }),
+      onControl: (listener) => { operationControlListeners.add(listener); return () => operationControlListeners.delete(listener); },
+      singleSendPolicyReady: config.builtin === 'fast-operations' && config.input?.singleSendTransport === true,
       signal: controller.signal
     }));
     await abortable(() => outputBudget.assertWithinBudget());
@@ -552,6 +624,8 @@ export async function runTaskWorker(config, {
     controller.signal.removeEventListener('abort', abortWait);
     signal?.removeEventListener('abort', stop);
     externalResume = notWaiting;
+    operationControlListeners.clear();
+    if (config.profile?.bitProfileId) context?.off?.('disconnected', bitBrowserDisconnected);
     if (!controller.signal.aborted) controller.abort(new TaskStoppedError());
     if (context) {
       await closeAndReport(context);
@@ -566,9 +640,13 @@ export async function runTaskWorker(config, {
         void reportCleanup(false).catch(() => {});
       }, pendingLaunchCleanupMs);
       cleanupTimer.unref?.();
-      void launchPromise.then(closeAndReport, async () => {
+      void launchPromise.then(closeAndReport, async (error) => {
         clearTimeout(cleanupTimer);
-        await reportCleanup(false);
+        const bitBrowser = Boolean(config.profile?.bitProfileId);
+        const confirmed = bitBrowser && (!bitBrowserLaunchAttempted || error?.bitBrowserTabCleanupConfirmed === true);
+        await reportCleanup(confirmed, bitBrowser && !confirmed ? {
+          phase: 'launch', reason: 'owned_window_cleanup_unconfirmed', error: normalizeTaskError(error)
+        } : undefined);
       }).catch(() => {});
     }
   }
@@ -596,6 +674,10 @@ if (typeof process.send === 'function') {
     }
     if (message?.type === 'stop') controller.abort(new TaskStoppedError());
     if (message?.type === 'resume') acknowledgeTaskWorkerResume(message);
+    if (message?.type === 'operations-durable-ack') acknowledgeOperationDurable(message);
+    if (message?.type === 'operations-control') {
+      void acknowledgeOperationControl(message);
+    }
     if (message?.type === 'cleanup_ack' && activeCleanupAck?.id === message.cleanupId) {
       activeCleanupAck.finish(true);
     }

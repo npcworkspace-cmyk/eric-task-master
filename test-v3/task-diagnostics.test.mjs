@@ -123,6 +123,13 @@ function baseTask(overrides = {}) {
   };
 }
 
+test('script interaction failures recommend live diagnosis, not a blind rewrite', () => {
+  const failed = { state: 'error', failureScreenshot: 'failure.png', error: { message: 'locator.click: Timeout after 3000 ms' } };
+  assert.equal(publicTask(failed).recovery.retryScript, false);
+  assert.equal(publicTask({ ...failed, builtin: 'fast-operations' }).recovery, undefined);
+  assert.equal(publicTask({ ...failed, error: { message: 'disk full' } }).recovery, undefined);
+});
+
 test('publicTask exposes only the supported live failure screenshot artifact', () => {
   const visible = publicTask(baseTask({ failureScreenshot: 'failure.png' }));
   assert.equal(visible.failureScreenshot, 'failure.png');

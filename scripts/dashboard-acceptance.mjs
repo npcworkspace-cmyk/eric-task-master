@@ -194,6 +194,11 @@ async function handler(request, response) {
     return;
   }
 
+  if (request.method === 'GET' && pathname === '/v1/integrations/bitbrowser') {
+    json(response, 200, { ok: true, endpoint: 'http://127.0.0.1:54345', source: 'default', keyConfigured: true });
+    return;
+  }
+
   if (request.method === 'POST' && pathname === '/v1/cleanup') {
     const body = await bodyFrom(request);
     calls.cleanup.push(clone(body));
@@ -1051,6 +1056,8 @@ try {
   checks.push('NPC vector logo and compact favicon load locally without external image dependencies');
   assert.equal(context.pages().length, 1, 'Website navigation never opens automatically');
   assert.equal(externalRequests.length, 0, 'Panel initialization has no external marketing requests');
+  assert.equal(calls.requests.some(({ pathname }) => pathname === '/v1/integrations/bitbrowser'), false,
+    'Opening Tasks never requests BitBrowser settings');
   await context.route('https://www.npctech.site/**', (route) => route.fulfill({
     status: 200, contentType: 'text/html', body: '<title>NPC website fixture</title>'
   }));
@@ -1151,6 +1158,10 @@ try {
   await page.getByRole('heading', { name: '浏览器 Profiles', exact: true }).waitFor();
   assert.equal(await page.locator('.profile-card').count(), 2);
   assert.equal(await page.locator('.npc-chip-default').count(), 1);
+  await page.waitForFunction(() => document.querySelector('#bitbrowser-endpoint')?.value === 'http://127.0.0.1:54345');
+  assert.match(await page.locator('#bitbrowser-key').textContent(), /已配置 API 密钥/u);
+  assert.equal(await page.getByRole('button', { name: '测试连接', exact: true }).isVisible(), true);
+  checks.push('BitBrowser settings load only in Profiles and expose the configured address and key status, not the key');
 
   await page.getByRole('button', { name: '新建 Profile', exact: true }).click();
   await page.locator('#profile-name').fill('Research');
@@ -1266,14 +1277,15 @@ try {
   }
 
   const allowedApi = /^\/v1\/(?:status|cleanup|tasks(?:\/[^/]+(?:\/actions)?)?|profiles(?:\/[^/]+(?:\/actions)?)?)$/u;
-  const unexpectedApi = calls.requests.filter((entry) => entry.pathname.startsWith('/v1/') && !allowedApi.test(entry.pathname));
+  const unexpectedApi = calls.requests.filter(({ method, pathname }) => pathname.startsWith('/v1/') && !allowedApi.test(pathname) &&
+    !(method === 'GET' && pathname === '/v1/integrations/bitbrowser'));
   assert.deepEqual(unexpectedApi, []);
   assert.deepEqual(pageErrors, []);
   assert.deepEqual(externalRequests.map((request) => request.url()), [
     'https://www.npctech.site/', 'https://www.npctech.site/',
     'https://www.npctech.site/', 'https://media.npctech.site/'
   ], 'Marketing has no background requests or tracking');
-  checks.push('Dashboard uses only status, task, Profile, and cleanup APIs and raises no page errors');
+  checks.push('Dashboard uses only status, task, Profile, cleanup, and the read-only BitBrowser settings endpoint in this scenario and raises no page errors');
 
   const report = {
     ok: true,

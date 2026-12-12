@@ -8,7 +8,7 @@ The supported baseline has been restored to **3.1.11**: write a small `.mjs` tas
 
 **Keep the task running after the Agent leaves the chat.**
 
-Eric Task Master is an always-on local browser task foundation. The Agent understands the goal and writes the smallest useful script; Task Master keeps real Chrome sessions, processes, progress, and outputs running beyond a single Agent turn. It does not replace the Agent or lock work into a fixed workflow—it turns temporary browser actions into durable, parallel, and reusable automation.
+Tell your desktop Agent “Use Task Master to open the catalog and check which items are sold out. Leave inventory unchanged.” Your Agent interprets the request and decides what to do next. Eric Task Master runs the browser locally and returns the page and action receipts. No voice trigger, dashboard or manual mode selection is required.
 
 Codex, Claude Code, WorkBuddy, Hermes, Pi, and any other Agent that can run a local CLI and read JSON can use the same interface.
 
@@ -54,7 +54,7 @@ The Manager owns browser processes, Profile leases, task state, progress, output
 
 ### 2. `.mjs`: the fastest free-form task
 
-For a new request, the Agent writes the smallest useful JavaScript file and runs it immediately. The script can use Playwright, `page.evaluate()`, CDP, HTTP, local files, custom concurrency, pacing, retries, and checkpoints directly. The Manager does not impose another browser-action framework.
+Ordinary lookups and interactions use live commands. For custom collection logic, the Agent can also run a small JavaScript file with Playwright, `page.evaluate()`, CDP, HTTP, local files, custom concurrency, pacing, retries, and checkpoints.
 
 ### 3. Skill: a reusable professional capability
 
@@ -148,9 +148,9 @@ Reinstalling the Manager keeps Profiles in the separate user-state directory. If
 
 Import `eric-task-master-skill-v<VERSION>.zip` with the Agent's Skill manager. For folder-based installation, extract it first and confirm that `SKILL.md` is at the Skill root. If the Agent has no Skill mechanism, give it this repository and ask it to read `skills/eric-task-master/SKILL.md`.
 
-From then on, state the task. The Agent follows one fixed path: write the smallest `.mjs`, run it once, return the Dashboard URL, and keep following useful results.
+State the goal and constraints. The Agent can use [live actions and handoff](docs/AGENT-RUNTIME.md), switch to read-only collection in the same session on request, or run a script. Submitted scripts and queues can continue locally without the chat. New decisions require a running Agent.
 
-## The fixed Agent path
+## The script path
 
 ```bash
 taskmaster run ./job.mjs --input '@./input.json' --detach --json

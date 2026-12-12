@@ -1,6 +1,6 @@
 ---
 name: eric-task-master
-description: Run durable local Chrome automation with the installed Task Master CLI. Use when an Agent needs to create and execute a one-off browser task, follow its progress, or manage its Chrome Profile.
+description: Use when asked to use Eric 任务大师, 任务大师, Task Master or taskmaster for desktop Agent browser work. Understand the task in the user's language, act in real time, collect on request and verify results.
 ---
 
 # Eric Task Master
@@ -9,18 +9,23 @@ Use the installed or extracted portable `taskmaster` launcher. For a normal requ
 
 Use `--state-dir ABSOLUTE_DIRECTORY` on every command only when the user requests an isolated data project. Its Manager selects its own port unless `--port` is explicitly supplied. Normal startup, including `manager start`, reuses a compatible Manager without replacing it. Runtime upgrade is an explicit Owner action: `manager start --upgrade`; on Windows it can consolidate the complete selected legacy view once while retaining its source. Incomplete-view errors require Owner upgrade, not replacement Profiles. Native install/uninstall refuse an in-use runtime. Never stop the shared Manager to install or update an Agent Skill.
 
-## Run the task
+## Choose from the user's request
 
-1. Write the smallest useful `.mjs` task for the request. Do not register or install it.
-2. Start it once. `run` starts Manager automatically and uses the default Profile:
+You interpret the request. Extract outcome, scope and success check; preserve explicit limits such as “只查看” or “别提交”. If the user only names the tool, ask for the goal. Default to real-time for “打开这页” or “看看这页的数据”. For a known URL use `taskmaster ops open URL --goal "short nonsecret goal" --json` to get the first scene. Otherwise use `ops start`. No mode flag, voice, panel or separate Manager start is needed. Use `bit:ID` only for an exact authorized BitBrowser binding.
+
+Keep the returned operation ID. Choose actions from the actual scene, using `ops command ID --input - --json` (one JSON object) or persistent `ops stream ID --json` (one per line). See `ops schema --json` as needed. Reobserve after changes, verify business results independently of clicks, and inspect uncertain receipts by original command ID. On “接着上次” use `ops handoff [ID] --json` first; resolve ambiguity, pauses and ownership before acting. Use `sites learn` with only operationId and commandId for reusable private semantic reads. Hints are not permissions. Finish with `ops stop ID --json` and check cleanup; preserve unresolved or human-held work for handoff.
+
+Data is an outcome, not a mode. Even for “采集”, keep unknown layouts, filters, editors, popups, branching, verification, account changes and submissions live. Prefer an authorized native export when available. For repeatable read-only work, verify one representative result (and a second if layouts vary) before scaling; count it, never recollect it. Use `ops collect ID --input - --json` for 1–40 named pages e.g. `{"key":"catalog","pages":[{"url":"https://example.com/","selector":"h1"}]}`. Use `ops queue-create` for independent scheduled/parallel reads. A supplied script or proven routine can run directly.
+On the first unexpected interaction, empty result or locator failure, stop bulk work. Keep completed records, inspect `nextIndex`, the receipt or failure screenshot and check uncertain effects first. No speculative script rewrites. Respect `collectionBlocked` and `recovery`; when allowed, handle the blocker live, then verify a single nonempty `read` of the intended item on that tab. Resume only unprocessed items. If the same barrier recurs without progress, stay live or report the blocker. Do not change keys, Profiles or sessions to clear it.
+
+1. For a script task, write the smallest useful `.mjs` without registering or installing it. Start it once; `run` starts Manager automatically and uses the default Profile:
 
    ```text
    taskmaster run ./job.mjs --input '@input.json' --detach --json
    ```
 
-3. Retain the returned task ID, run `taskmaster panel --json`, and give the user its fixed Dashboard URL. This only returns the link; run `taskmaster panel` without JSON only when the user asks to open it. Reuse the same panel across tasks.
-4. Follow it with `taskmaster follow TASK_ID --json`; optionally add `--wait-ms 30000` to bound a call. Retain `after` and continue with `--after SEQUENCE`. Report meaningful processed counts during a long run.
-5. Use `taskmaster files TASK_ID --json` and `files TASK_ID --read RELATIVE_PATH --json` to inspect outputs, following listing/read pagination when truncated. `follow` exits 1 for error/stopped after printing JSON: still read that output and deliver usable partial results. Summarize task state separately from business completion: report evidenced counts, missing work and artifact references, not an assumed success from `finished`. If outputs were cleared or unavailable, say so.
+2. Retain the task ID and use `taskmaster follow TASK_ID --json`; optionally add `--wait-ms 30000`. Retain `after` and continue with `--after SEQUENCE`. Report meaningful processed counts during a long run. Offer the Dashboard only on request.
+3. Use `taskmaster files TASK_ID --json` and `files TASK_ID --read RELATIVE_PATH --json` to inspect outputs, following listing/read pagination when truncated. `follow` exits 1 for error/stopped after printing JSON: still read that output and deliver usable partial results. Summarize task state separately from business completion: report evidenced counts, missing work and artifact references, not an assumed success from `finished`. If outputs were cleared or unavailable, say so.
 
 When handing work to another Agent or conversation, retain a secret-free receipt: absolute launcher, explicit state/port selectors if used, task ID, Profile identity, `after`, latest state/progress, pending wait/probe and artifact references. The receiving Agent refreshes `status` and continues `follow --after` for that same task; stale receipt state or `canResume` is not authority to resume, repeat actions or create another task. Report truncated event history as incomplete. No Agent registration is needed.
 
@@ -58,8 +63,6 @@ When the task detects a verification page, stop dispatching work and call `await
 Manager retains Chrome, Worker and heartbeat, freezes execution timeout, and requests a system notification immediately and every 30 seconds until actual resume or the 20-minute deadline. Page screenshots occur at 5/10/15/20 minutes. Before the deadline, `follow` returns screenshot `attention` and an `after` cursor. Open `attention.screenshotPath`; only if clearly recovered, run `taskmaster resume TASK_ID --probe PROBE_ID --json` with `attention.probeId`. Otherwise continue following with `--after SEQUENCE`; uncertainty means stay waiting.
 
 At 20 minutes Manager automatically pauses and stops reminders, preserving the browser and checkpoint. `follow` returns `manualResumeRequired`; the final screenshot is diagnostic only and must not trigger probe-based resume. The Dashboard Resume button or user's resume request maps to `taskmaster resume TASK_ID --json`. `stop`/`delete` cancel reminders and end the task. Keep following before automatic pause: CLI cannot wake an Agent whose turn or terminal session ended. Any later wakeup belongs to a supported, user-authorized Agent-host mechanism, not Manager; otherwise hand off the receipt without promising automatic continuation. Notification presentation follows OS settings; failures never block task control.
-
-## Control
 
 Use `taskmaster status TASK_ID --json`, `taskmaster stop TASK_ID --json`, `taskmaster resume TASK_ID --json` or `taskmaster delete TASK_ID --json`. Resume requires a live waiting Worker; it does not restart a dead script.
 

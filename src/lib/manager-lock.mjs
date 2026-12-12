@@ -67,7 +67,13 @@ export class ManagerLock {
   }
 
   async #ownerRecord(nonce) {
-    this.#ownStartedAt ??= await this.#processStartedAt(process.pid);
+    // An uncontended start must not spawn PowerShell. The creation timestamp
+    // uses the existing conservative PID-reuse rule; never store an estimated
+    // startup time as an exact Windows process identity. During actual stale
+    // recovery retain exact identity for the guard and the replacement lock.
+    if (this.#processStartedAt !== windowsProcessStartedAt) {
+      this.#ownStartedAt ??= await this.#processStartedAt(process.pid);
+    }
     return {
       pid: process.pid,
       nonce,
@@ -275,6 +281,7 @@ export class ManagerLock {
   }
 
   async #quarantineStaleLock() {
+    this.#ownStartedAt ??= await this.#processStartedAt(process.pid);
     const recoveryNonce = await this.#acquireRecoveryGuard();
     const quarantinePath = `${this.#filePath}.stale-${recoveryNonce}`;
     try {

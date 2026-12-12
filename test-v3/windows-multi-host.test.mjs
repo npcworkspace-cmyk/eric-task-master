@@ -39,7 +39,7 @@ test('real Windows legacy union view is preserved by one explicit Owner upgrade 
     const setup = path.join(root, 'setup.mjs');
     await mkdir(home);
     await writeFile(setup, [
-      "import { mkdir, writeFile } from 'node:fs/promises';",
+      "import { mkdir, writeFile, realpath } from 'node:fs/promises';",
       "import path from 'node:path';",
       "const root = process.env.OWNER_TEST_LEGACY; const id = process.env.OWNER_TEST_PROFILE;",
       "await mkdir(root, { recursive: true });",
@@ -51,7 +51,8 @@ test('real Windows legacy union view is preserved by one explicit Owner upgrade 
       "  await writeFile(path.join(root, 'config.json'), JSON.stringify({ version: 3, managerToken: 'fixture-owner-token-'.repeat(3), stateInstanceId: 'fixture-owner-instance-0001' }));",
       "  await writeFile(path.join(root, 'profiles.json'), JSON.stringify({ version: 1, defaultProfileId: id, deletions: [], profiles: [{ id, name: 'Legacy lower-layer Profile', userDataDir: path.join(root, 'profiles', id), state: 'idle', lease: null }] }));",
       "}",
-      "process.stdout.write(JSON.stringify({ ok: true }));"
+      "const physical = process.argv[2] === 'base' ? null : path.dirname(await realpath(path.join(root, 'config.json')));",
+      "process.stdout.write(JSON.stringify({ ok: true, physical }));"
     ].join('\n'));
     const call = async (arguments_, breakaway = false, script = cli) => {
       const output = path.join(root, randomUUID() + '.json');
@@ -71,7 +72,12 @@ test('real Windows legacy union view is preserved by one explicit Owner upgrade 
     assert.equal(base.packaged, false);
     assert.equal(base.hostConsoleWindow, 0, 'the breakaway fixture must run without an allocated console');
     assert.equal(base.exitCode, 0, base.stderr);
-    const physical = path.dirname(await import('node:fs/promises').then(({ realpath }) => realpath(path.join(legacy, 'config.json'))));
+    // Only the packaged child sees the union view. Resolve its overlay there,
+    // then independently verify the physical fixture from the test runner.
+    assert.equal(overlay.packaged, true);
+    const { physical } = JSON.parse(overlay.stdout);
+    assert.ok(path.isAbsolute(physical));
+    assert.equal(JSON.parse(await readFile(path.join(physical, 'config.json'), 'utf8')).stateInstanceId, 'fixture-owner-instance-0001');
     await assert.rejects(readFile(path.join(physical, 'profiles', profileId, 'Local State')), { code: 'ENOENT' });
     t.after(async () => {
       const stopped = await call(['manager', 'stop', '--if-idle', '--json'], true);

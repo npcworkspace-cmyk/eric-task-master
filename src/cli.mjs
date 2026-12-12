@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { request as httpRequest } from 'node:http';
 import { access, appendFile, mkdir, open, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,10 +9,9 @@ import { API_VERSION, DEFAULT_HOST, DEFAULT_PORT, PROFILE_ACTION_TIMEOUT_MS, TER
 import { isProcessAlive } from './lib/process-tree.mjs';
 import { ManagerLock } from './lib/manager-lock.mjs';
 import { consolidateLegacySharedState } from './lib/state-upgrade.mjs';
-import { defaultDataDirectory, startManager } from './manager.mjs';
 import { managerOwnershipProof, managerRecoveryProof, managerStateId, readManagerConfig } from './lib/manager-state.mjs';
 import {
-  chooseDefaultState, projectStateEnvironment, readDefaultStateLocation, readStateEndpoint,
+  chooseDefaultState, defaultDataDirectory, projectStateEnvironment, readDefaultStateLocation, readStateEndpoint,
   rememberDefaultStateLocation, stateEnvironment, writeStateEndpoint
 } from './lib/state-directory.mjs';
 import { redactSensitiveText, redactSensitiveValue } from './lib/redaction.mjs';
@@ -36,6 +36,17 @@ Profiles:
   taskmaster profiles default NAME_OR_ID
   taskmaster profiles rename NAME_OR_ID --name NEW_NAME
   taskmaster profiles open|close|delete NAME_OR_ID
+
+Agent:
+  taskmaster ops schema
+  taskmaster ops open URL [--profile NAME_OR_ID] [--goal TEXT] [--input JSON_OR_@FILE_OR_-]
+  taskmaster ops start [--profile NAME_OR_ID] [--input JSON_OR_@FILE_OR_-]
+  taskmaster ops handoff [OPERATION_ID]
+  taskmaster ops collect OPERATION_ID --input JSON_OR_@FILE_OR_-
+  taskmaster ops bind-bit BIT_PROFILE_ID [--name NAME]
+  taskmaster ops command|stream|get|events|stop OPERATION_ID
+  taskmaster ops queue-create --input JSON_OR_@FILE | queue-list | queue-get|queue-cancel QUEUE_ID
+  taskmaster sites list|learn|propose|replay|promote|rollback --input JSON_OR_@FILE_OR_-
 
 Manager:
   taskmaster panel
@@ -186,22 +197,33 @@ function emit(value, json = false) {
   }
 }
 
-async function requestJson(config, pathname, { method = 'GET', body, token, timeoutMs = 30_000, refreshAuth = true } = {}) {
+async function requestJson(config, pathname, { method = 'GET', body, token, timeoutMs = 30_000, refreshAuth = true, healthNonce } = {}) {
   let response;
   let source;
+  const signal = AbortSignal.timeout(timeoutMs);
   try {
-    response = await fetch(new URL(pathname, config.baseUrl), {
-      method,
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(body === undefined ? {} : { 'Content-Type': 'application/json' })
-      },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(timeoutMs)
+    // Use the built-in loopback client directly. Keep sockets warm in a
+    // stream, never follow a redirect or retry a failed write.
+    const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+    const res = await new Promise((resolve, reject) => {
+      const req = httpRequest(new URL(pathname, config.baseUrl), {
+        method, signal,
+        headers: {
+          ...(healthNonce ? { 'X-Taskmaster-Nonce': healthNonce } : {}),
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(bytes ? { 'Content-Type': 'application/json', 'Content-Length': bytes.length } : {})
+        }
+      }, resolve);
+      req.once('error', reject);
+      req.end(bytes);
     });
-    source = await response.text();
+    response = { status: res.statusCode, ok: res.statusCode >= 200 && res.statusCode < 300 };
+    source = '';
+    res.setEncoding('utf8');
+    for await (const chunk of res) source += chunk;
   } catch (error) {
-    throw Object.assign(cliError('MANAGER_UNREACHABLE', `Manager request failed: ${error.message}`), { cause: error });
+    const cause = signal.aborted ? signal.reason : error;
+    throw Object.assign(cliError('MANAGER_UNREACHABLE', `Manager request failed: ${cause.message}`), { cause });
   }
   let payload = {};
   try {
@@ -236,7 +258,7 @@ async function requestJson(config, pathname, { method = 'GET', body, token, time
   return payload;
 }
 
-async function rawHealth(config, timeoutMs = 1_500, nonce = null) {
+async function rawHealth(config, timeoutMs = 1_500, nonce = null, healthNonce) {
   if (config.projectEnvironment) {
     const location = await readDefaultStateLocation(config.projectEnvironment);
     if (location) {
@@ -252,7 +274,7 @@ async function rawHealth(config, timeoutMs = 1_500, nonce = null) {
     }
   }
   if (!config.port) throw cliError('MANAGER_UNREACHABLE', 'The project Manager has not published its endpoint');
-  const result = await requestJson(config, '/v1/health' + (nonce ? '?nonce=' + encodeURIComponent(nonce) : ''), { timeoutMs });
+  const result = await requestJson(config, '/v1/health' + (nonce ? '?nonce=' + encodeURIComponent(nonce) : ''), { timeoutMs, healthNonce });
   if (result.service !== 'eric-task-master') throw cliError('PORT_OCCUPIED', 'Manager port belongs to another service');
   return result;
 }
@@ -301,7 +323,10 @@ function managerStateMismatch(manager, config, credentials = null) {
 }
 
 async function health(config, timeoutMs = 1_500) {
-  const result = await rawHealth(config, timeoutMs);
+  const nonce = randomUUID();
+  const result = await rawHealth(config, timeoutMs, null, nonce);
+  const proof = result.ownerProof;
+  delete result.ownerProof;
   if (config.discoverDefault && typeof result.stateId === 'string') {
     try {
       const selected = await chooseDefaultState({ environment: config.environment, manager: result });
@@ -329,8 +354,8 @@ async function health(config, timeoutMs = 1_500) {
         if (!result.capabilities?.includes('manager.owner-proof')) {
           throw cliError('MANAGER_OWNER_UNVERIFIED', 'Manager cannot prove ownership of the advertised state location');
         }
-        const nonce = randomUUID();
-        const proven = await rawHealth(config, timeoutMs, nonce);
+        // Older Managers accept only the query form of the challenge.
+        const proven = proof === undefined ? await rawHealth(config, timeoutMs, nonce) : { ownerProof: proof };
         const expected = managerOwnershipProof(credentials.token, result, nonce);
         const supplied = typeof proven.ownerProof === 'string' ? proven.ownerProof : '';
         if (!expected || supplied.length !== expected.length ||
@@ -382,6 +407,7 @@ async function rememberSharedState(config, manager) {
 async function waitForManager(config, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
+  let delay = 25;
   while (Date.now() < deadline) {
     try {
       const current = await health(config);
@@ -391,7 +417,8 @@ async function waitForManager(config, timeoutMs = 20_000) {
       return current;
     } catch (error) {
       lastError = error;
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      delay = Math.min(200, delay + 25);
     }
   }
   throw cliError('MANAGER_START_TIMEOUT', lastError?.message || 'Manager did not start');
@@ -690,9 +717,19 @@ async function apiContext(options) {
 async function parseJsonInput(value, field = 'input') {
   if (value === undefined) return {};
   let source = String(value);
-  if (source.startsWith('@')) source = await readFile(path.resolve(source.slice(1)), 'utf8');
+  if (source === '-') {
+    if (process.stdin.isTTY) throw cliError('STDIN_INPUT_REQUIRED', 'Pipe one JSON value to standard input');
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of process.stdin) {
+      bytes += chunk.length;
+      if (bytes > 8 * 1024 * 1024) throw cliError('INPUT_TOO_LARGE', 'Standard input exceeds 8 MiB');
+      chunks.push(chunk);
+    }
+    source = Buffer.concat(chunks).toString('utf8');
+  } else if (source.startsWith('@')) source = await readFile(path.resolve(source.slice(1)), 'utf8');
   try {
-    const parsed = JSON.parse(source);
+    const parsed = JSON.parse(source.replace(/^\uFEFF/u, ''));
     if (parsed === undefined) throw new Error();
     return parsed;
   } catch {
@@ -976,6 +1013,7 @@ function openUrl(url) {
 }
 
 async function serveCommand(config, json, { onReady = async () => {} } = {}) {
+  const { startManager } = await import('./manager.mjs');
   const manager = await startManager({
     host: config.host, port: config.port, dataDir: config.stateDir,
     identityDir: config.stateDirAliases[0] || config.identityDir,
@@ -1155,6 +1193,12 @@ async function main() {
   if (command === 'run') {
     assertAllowedOptions(options, ['detach', 'input', 'label', 'max-bytes', 'max-entries', 'max-files', 'profile', 'request-key', 'timeout']);
     return runCommand(args, options, json);
+  }
+  if (command === 'ops' || command === 'sites') {
+    const { runAgentCli } = await import('./lib/agent-cli.mjs');
+    return runAgentCli(command, args.shift() || 'list', args, options, {
+      apiContext, cliError, requestJson, parseJsonInput, parseIntegerOption, emit, assertAllowedOptions, health
+    });
   }
   if (command === 'follow') {
     assertAllowedOptions(options, ['after', 'wait-ms']);

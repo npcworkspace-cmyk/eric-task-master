@@ -1,13 +1,16 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { JsonStore } from './json-store.mjs';
+import { MODES } from './operations-contracts.mjs';
 import {
   isProcessAlive as defaultProcessAlive,
   probeChromeProfileUsage as defaultProfileUsageProbe
 } from './process-tree.mjs';
 
 const PROFILE_ID = /^profile_[a-f0-9]{32}$/u;
+const BIT_PROFILE_ID = /^[A-Za-z0-9_-]{1,96}$/u;
+const bitLeaseId = (id) => `profile_${createHash('sha256').update(`bit:${id}`).digest('hex').slice(0, 32)}`;
 const DELETION_ID = /^delete_[a-f0-9]{32}$/u;
 const DEFAULT_LEASE_TTL_MS = 45_000;
 
@@ -72,7 +75,7 @@ function safeDeletionPath(root, profileId, deletionId, recordedPath = null, alia
 
 function findProfile(data, identifier) {
   const key = String(identifier ?? '').trim();
-  const profile = data.profiles.find((item) => (
+  const profile = key.startsWith('bit:') ? data.profiles.find((item) => item.bitProfileId === key.slice(4)) : data.profiles.find((item) => (
     item.id === key || item.name.toLowerCase() === key.toLowerCase()
   ));
   if (!profile) throw new ProfileStoreError('PROFILE_NOT_FOUND', `Profile ${key || '(empty)'} was not found`, 404);
@@ -152,6 +155,8 @@ export class ProfileStore {
         try {
           name = normalizeName(candidate.name);
           safeProfilePath(this.#profilesRoot, candidate.id, candidate.userDataDir, this.#pathAliases);
+          if (candidate.bitProfileId !== undefined &&
+              (!BIT_PROFILE_ID.test(candidate.bitProfileId) || bitLeaseId(candidate.bitProfileId) !== candidate.id)) continue;
         } catch {
           continue;
         }
@@ -193,6 +198,8 @@ export class ProfileStore {
             : null;
         migrated.push({
           id: candidate.id,
+          modePolicy: MODES.includes(candidate.modePolicy) ? candidate.modePolicy : 'auto',
+          ...(candidate.bitProfileId ? { bitProfileId: candidate.bitProfileId } : {}),
           name,
           userDataDir: safeProfilePath(this.#profilesRoot, candidate.id),
           state: lease
@@ -222,9 +229,9 @@ export class ProfileStore {
           return false;
         }
       });
-      data.defaultProfileId = migrated.some((item) => item.id === data.defaultProfileId)
+      data.defaultProfileId = migrated.some((item) => item.id === data.defaultProfileId && !item.bitProfileId)
         ? data.defaultProfileId
-        : migrated[0]?.id ?? null;
+        : migrated.find((item) => !item.bitProfileId)?.id ?? null;
     });
     await this.#recoverPendingDeletions();
     await this.#recoverUnregisteredDirectories();
@@ -257,6 +264,7 @@ export class ProfileStore {
         draft.profiles.push({
           id,
           name,
+          modePolicy: 'auto',
           userDataDir,
           state: 'error',
           lease: {
@@ -313,7 +321,7 @@ export class ProfileStore {
         }
         draft.profiles = draft.profiles.filter((profile) => profile.id !== record.profileId);
         if (draft.defaultProfileId === record.profileId) {
-          draft.defaultProfileId = draft.profiles[0]?.id ?? null;
+          draft.defaultProfileId = draft.profiles.find((item) => !item.bitProfileId)?.id ?? null;
         }
       });
       await rm(tombstonePath, { recursive: true, force: true });
@@ -351,9 +359,17 @@ export class ProfileStore {
     return structuredClone(findProfile(data, data.defaultProfileId));
   }
 
-  async create({ name } = {}) {
+  async create({ name, modePolicy = 'auto', bitProfileId } = {}) {
+    if (!MODES.includes(modePolicy)) throw new ProfileStoreError('INVALID_MODE', 'Invalid Profile mode policy');
+    if (bitProfileId !== undefined && (typeof bitProfileId !== 'string' || !BIT_PROFILE_ID.test(bitProfileId))) {
+      throw new ProfileStoreError('INVALID_BIT_PROFILE_ID', 'Use the exact BitBrowser profile ID, not its display name');
+    }
     const normalizedName = normalizeName(name);
-    const id = `profile_${randomUUID().replaceAll('-', '')}`;
+    const id = bitProfileId ? bitLeaseId(bitProfileId) : `profile_${randomUUID().replaceAll('-', '')}`;
+    if (bitProfileId) {
+      const existing = (await this.#store.read()).profiles.find((item) => item.bitProfileId === bitProfileId);
+      if (existing) return structuredClone(existing);
+    }
     const userDataDir = safeProfilePath(this.#profilesRoot, id);
     await mkdir(userDataDir, { recursive: false, mode: 0o700 });
     try {
@@ -366,6 +382,8 @@ export class ProfileStore {
         created = {
           id,
           name: normalizedName,
+          modePolicy,
+          ...(bitProfileId ? { bitProfileId } : {}),
           userDataDir,
           state: 'idle',
           lease: null,
@@ -375,7 +393,7 @@ export class ProfileStore {
           lastUsedAt: null
         };
         data.profiles.push(created);
-        data.defaultProfileId ||= id;
+        if (!bitProfileId) data.defaultProfileId ||= id;
       });
       return structuredClone(created);
     } catch (error) {
@@ -385,7 +403,7 @@ export class ProfileStore {
   }
 
   async update(identifier, patch = {}) {
-    const allowed = new Set(['name', 'isDefault']);
+    const allowed = new Set(['name', 'isDefault', 'modePolicy']);
     const unknown = Object.keys(patch).filter((key) => !allowed.has(key));
     if (unknown.length) {
       throw new ProfileStoreError('INVALID_PROFILE_PATCH', `Unsupported fields: ${unknown.join(', ')}`);
@@ -393,6 +411,14 @@ export class ProfileStore {
     let updated;
     await this.#store.update((data) => {
       const profile = findProfile(data, identifier);
+      if (Object.hasOwn(patch, 'modePolicy')) {
+        if (!MODES.includes(patch.modePolicy)) throw new ProfileStoreError('INVALID_MODE', 'Invalid Profile mode policy');
+        if (profile.lease) throw new ProfileStoreError('PROFILE_BUSY', 'Change mode policy between tasks, not while a Profile is owned', 409);
+        profile.modePolicy = patch.modePolicy;
+      }
+      if (profile.bitProfileId && patch.isDefault === true) {
+        throw new ProfileStoreError('BIT_PROFILE_EXPLICIT_REQUIRED', 'BitBrowser Profiles must be selected explicitly');
+      }
       if (profile.state === 'deleting') {
         throw new ProfileStoreError('PROFILE_DELETING', `Profile ${profile.name} is being deleted`, 409);
       }
@@ -543,6 +569,7 @@ export class ProfileStore {
       const lease = profile.lease;
       if (!lease) continue;
       if (lease.identityUntrusted === true) {
+        if (profile.bitProfileId) continue;
         const usage = await this.#profileUsageProbe(profile.userDataDir).catch(() => 'unknown');
         if (usage === false || usage === 'inactive') {
           recoverable.set(profile.id, {
@@ -562,7 +589,10 @@ export class ProfileStore {
         });
         continue;
       }
-      if (Date.parse(lease.expiresAt) > this.#now()) continue;
+      // The directory of a Bit binding is local bookkeeping, never the
+      // external browser's profile. Only trusted Worker cleanup proof can
+      // release this lease, even after the Worker dies or its lease expires.
+      if (profile.bitProfileId || Date.parse(lease.expiresAt) > this.#now()) continue;
       const usage = await this.#profileUsageProbe(profile.userDataDir).catch(() => 'unknown');
       if (usage === false || usage === 'inactive') {
         recoverable.set(profile.id, {
@@ -573,6 +603,15 @@ export class ProfileStore {
       }
     }
     const recoveredIds = [];
+    // Do not rewrite a healthy Profile store on every reaper tick. Besides
+    // avoiding unnecessary I/O, this keeps a no-op check from racing an
+    // independently replaced state file before the drift guard observes it.
+    const needsWrite = data.profiles.some((profile) => {
+      const lease = profile.lease;
+      return lease && (recoverable.has(profile.id) || (profile.state !== 'error' && (lease.identityUntrusted === true ||
+        (!lease.cleanupConfirmedAt && !this.#processAlive(lease.pid)))));
+    });
+    if (!needsWrite) return recoveredIds;
     await this.#store.update((draft) => {
       for (const profile of draft.profiles) {
         if (!profile.lease) continue;
@@ -592,10 +631,10 @@ export class ProfileStore {
           profile.state = 'idle';
           profile.updatedAt = nowIso(this.#now);
           recoveredIds.push(profile.id);
-        } else if (
+        } else if (profile.state !== 'error' && (
           profile.lease.identityUntrusted === true ||
           (!profile.lease.cleanupConfirmedAt && !this.#processAlive(profile.lease.pid))
-        ) {
+        )) {
           profile.state = 'error';
           profile.updatedAt = nowIso(this.#now);
         }

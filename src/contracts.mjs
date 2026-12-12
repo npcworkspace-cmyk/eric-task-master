@@ -29,6 +29,7 @@ export function publicProfile(profile, defaultProfileId = null) {
   return {
     id: profile.id,
     name: profile.name,
+    ...(profile.bitProfileId ? { provider: 'bitbrowser', selector: `bit:${profile.bitProfileId}` } : {}),
     state: PROFILE_STATES.includes(profile.state) ? profile.state : 'error',
     isDefault: profile.id === defaultProfileId,
     createdAt: profile.createdAt ?? null,
@@ -69,6 +70,8 @@ export function publicTask(task) {
   const start = Date.parse(task.startedAt ?? task.createdAt ?? '');
   return {
     id: task.id,
+    ...(task.builtin === 'fast-operations' ? { operationId: task.operationId || null,
+      mode: task.mode, cursorEnabled: task.cursorEnabled ?? false } : {}),
     label: redactSensitiveText(String(task.label ?? 'task')).slice(0, 160),
     title: redactSensitiveText(String(task.label ?? 'task')).slice(0, 160),
     profileId: task.profileId,
@@ -78,6 +81,12 @@ export function publicTask(task) {
       ? redactSensitiveValue(task.outputBudget)
       : {},
     state: TASK_STATES.includes(task.state) ? task.state : 'error',
+    ...(task.state === 'error' && !task.builtin && task.failureScreenshot &&
+        /locator\.|waiting for (?:selector|locator)|strict mode violation|element is not|intercepts pointer events|TARGET_(?:NOT_FOUND|NOT_ACTIONABLE)|AMBIGUOUS_TARGET/iu.test(
+          [task.error?.code, task.error?.message, task.error?.cause?.message].join(' ')) ? {
+      recovery: { next: 'inspect-live', retryScript: false,
+        guidance: 'Keep outputs and inspect the failed step. Check any uncertain write first. Use live observation on the same Profile before editing the script; do not replay completed steps.' }
+    } : {}),
     progress: publicProgress(task.progress),
     waiting: task.waiting ? redactSensitiveValue(task.waiting) : null,
     result: task.result === undefined ? null : redactSensitiveValue(task.result),

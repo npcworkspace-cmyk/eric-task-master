@@ -130,6 +130,23 @@ const I18N = Object.freeze({
     'profiles.rename': '改名',
     'profiles.renamePrompt': '请输入新的 Profile 名称（最多 80 个字符）',
     'profiles.inUse': '任务使用中',
+    'bitbrowser.eyebrow': '本机连接',
+    'bitbrowser.title': '比特浏览器接口',
+    'bitbrowser.address': '本机 API 地址（必填）',
+    'bitbrowser.help': '在比特浏览器里启用本地 API，然后填这里的地址。测试不会打开任何浏览器环境。',
+    'bitbrowser.keyNote': 'API 密钥由本机 Manager 供给，不在面板显示或修改。',
+    'bitbrowser.keyConfigured': '本机 Manager 已配置 API 密钥；面板不会显示密钥。',
+    'bitbrowser.test': '测试连接',
+    'bitbrowser.save': '保存地址',
+    'bitbrowser.loading': '正在读取接口配置…',
+    'bitbrowser.saving': '正在保存地址…',
+    'bitbrowser.testing': '正在测试连接…',
+    'bitbrowser.saved': '地址已保存，下次连接时生效。',
+    'bitbrowser.connected': '连接成功。测试不保存地址。',
+    'bitbrowser.invalid': '请输入本机 API 的根地址，例如 http://127.0.0.1:54345，不带账号、路径或参数。',
+    'bitbrowser.loadFailed': '无法读取配置。请确认本机任务大师正在运行。',
+    'bitbrowser.saveFailed': '保存失败，请确认本机任务大师正在运行后重试。',
+    'bitbrowser.testFailed': '连接失败。请检查比特浏览器是否运行、本地 API 是否开启，以及地址和密钥是否正确。',
     'profileState.closed': '已关闭',
     'profileState.open': '已打开',
     'profileState.inUse': '任务使用中',
@@ -276,6 +293,23 @@ const I18N = Object.freeze({
     'profiles.rename': 'Rename',
     'profiles.renamePrompt': 'Enter a new Profile name (up to 80 characters)',
     'profiles.inUse': 'Task in progress',
+    'bitbrowser.eyebrow': 'LOCAL CONNECTION',
+    'bitbrowser.title': 'BitBrowser interface',
+    'bitbrowser.address': 'Local API address (required)',
+    'bitbrowser.help': 'Enable the local API in BitBrowser and enter its address here. The connection test does not open any browser profiles.',
+    'bitbrowser.keyNote': 'The local Manager supplies API keys. This panel never shows or edits them.',
+    'bitbrowser.keyConfigured': 'An API key is configured in the local Manager; it is not shown here.',
+    'bitbrowser.test': 'Test connection',
+    'bitbrowser.save': 'Save address',
+    'bitbrowser.loading': 'Loading connection settings…',
+    'bitbrowser.saving': 'Saving address…',
+    'bitbrowser.testing': 'Testing connection…',
+    'bitbrowser.saved': 'Address saved. It takes effect on the next connection.',
+    'bitbrowser.connected': 'Connection successful. Testing does not save the address.',
+    'bitbrowser.invalid': 'Enter a local API base address, such as http://127.0.0.1:54345, without credentials, a path or query parameters.',
+    'bitbrowser.loadFailed': 'Could not load these settings. Check that the local Task Master is running.',
+    'bitbrowser.saveFailed': 'Could not save the address. Check that the local Task Master is running and try again.',
+    'bitbrowser.testFailed': 'Connection failed. Check that BitBrowser is running, the local API is on, and the address and API key are correct.',
     'profileState.closed': 'Closed',
     'profileState.open': 'Open',
     'profileState.inUse': 'Task in progress',
@@ -338,6 +372,9 @@ const cleanup = {
   operation: null, ignoredOperationId: '', statusPending: false
 };
 
+const BITBROWSER_PATH = '/v1/integrations/bitbrowser';
+const bitBrowser = { loaded: false, busy: false, keyConfigured: false, message: '', kind: '' };
+
 const ui = {
   navLinks: [...document.querySelectorAll('[data-view]')],
   viewPanels: [...document.querySelectorAll('[data-view-panel]')],
@@ -359,6 +396,12 @@ const ui = {
   profileName: document.querySelector('#profile-name'),
   profiles: document.querySelector('#profiles'),
   profilesError: document.querySelector('#profiles-error'),
+  bitBrowserForm: document.querySelector('#bitbrowser-form'),
+  bitBrowserEndpoint: document.querySelector('#bitbrowser-endpoint'),
+  bitBrowserTest: document.querySelector('#bitbrowser-test'),
+  bitBrowserSave: document.querySelector('#bitbrowser-save'),
+  bitBrowserKey: document.querySelector('#bitbrowser-key'),
+  bitBrowserStatus: document.querySelector('#bitbrowser-status'),
   message: document.querySelector('#dashboard-message'),
   openCleanup: document.querySelector('#open-cleanup'),
   cleanupDialog: document.querySelector('#cleanup-dialog'),
@@ -405,6 +448,7 @@ function setLanguage(language) {
   }
   renderAll();
   renderCleanup();
+  renderBitBrowser();
 }
 
 class HttpError extends Error {
@@ -463,6 +507,77 @@ function listFrom(payload, key) {
   const value = dataFrom(payload);
   if (Array.isArray(value)) return value;
   return Array.isArray(value?.[key]) ? value[key] : [];
+}
+
+function renderBitBrowser() {
+  ui.bitBrowserEndpoint.disabled = bitBrowser.busy;
+  ui.bitBrowserTest.disabled = bitBrowser.busy;
+  ui.bitBrowserSave.disabled = bitBrowser.busy;
+  ui.bitBrowserKey.textContent = t(bitBrowser.keyConfigured ? 'bitbrowser.keyConfigured' : 'bitbrowser.keyNote');
+  ui.bitBrowserStatus.textContent = bitBrowser.message ? t(`bitbrowser.${bitBrowser.message}`) : '';
+  ui.bitBrowserStatus.classList.toggle('is-error', bitBrowser.kind === 'error');
+  ui.bitBrowserStatus.classList.toggle('is-success', bitBrowser.kind === 'success');
+  const invalid = bitBrowser.message === 'invalid';
+  ui.bitBrowserEndpoint.setAttribute('aria-invalid', String(invalid));
+  ui.bitBrowserEndpoint.setAttribute('aria-describedby', invalid ? 'bitbrowser-help bitbrowser-status' : 'bitbrowser-help');
+}
+
+function bitBrowserMessage(message, kind = '') {
+  Object.assign(bitBrowser, { message, kind });
+  renderBitBrowser();
+}
+
+async function loadBitBrowserSettings() {
+  if (bitBrowser.loaded || bitBrowser.busy) return;
+  bitBrowser.busy = true;
+  bitBrowserMessage('loading');
+  try {
+    const configuration = await request(BITBROWSER_PATH);
+    if (configuration?.ok !== true || typeof configuration.endpoint !== 'string') throw new Error('Invalid response');
+    ui.bitBrowserEndpoint.value = configuration.endpoint;
+    bitBrowser.keyConfigured = configuration.keyConfigured === true;
+    bitBrowser.loaded = true;
+    bitBrowserMessage('');
+  } catch {
+    bitBrowserMessage('loadFailed', 'error');
+  } finally {
+    bitBrowser.busy = false;
+    renderBitBrowser();
+  }
+}
+
+function bitBrowserEndpoint() {
+  try {
+    const endpoint = new URL(ui.bitBrowserEndpoint.value.trim());
+    if (['http:', 'https:'].includes(endpoint.protocol) && ['127.0.0.1', 'localhost', '[::1]'].includes(endpoint.hostname) &&
+        !endpoint.username && !endpoint.password && endpoint.href === `${endpoint.origin}/`) return endpoint.origin;
+  } catch {}
+  bitBrowserMessage('invalid', 'error');
+  ui.bitBrowserEndpoint.focus();
+  return null;
+}
+
+async function updateBitBrowser(testOnly) {
+  if (bitBrowser.busy) return;
+  const endpoint = bitBrowserEndpoint();
+  if (!endpoint) return;
+  bitBrowser.busy = true;
+  bitBrowserMessage(testOnly ? 'testing' : 'saving');
+  try {
+    const result = await request(testOnly ? `${BITBROWSER_PATH}/test` : BITBROWSER_PATH, { method: 'POST', body: { endpoint } });
+    if (result?.ok !== true || (testOnly ? result.connected !== true : typeof result.endpoint !== 'string')) throw new Error('Invalid response');
+    if (!testOnly) {
+      ui.bitBrowserEndpoint.value = result.endpoint;
+      bitBrowser.keyConfigured = result.keyConfigured === true;
+      bitBrowser.loaded = true;
+    }
+    bitBrowserMessage(testOnly ? 'connected' : 'saved', 'success');
+  } catch {
+    bitBrowserMessage(testOnly ? 'testFailed' : 'saveFailed', 'error');
+  } finally {
+    bitBrowser.busy = false;
+    renderBitBrowser();
+  }
 }
 
 function element(tag, className = '', text = '') {
@@ -814,6 +929,7 @@ function setView(requested, { updateHistory = true, focus = true } = {}) {
     history.pushState(null, '', `${url.pathname}${url.search}`);
   }
   if (focus) document.querySelector(`#${view}-title`)?.focus();
+  if (view === 'profiles') void loadBitBrowserSettings();
 }
 
 function labelledValue(label, value, duration = false, taskId = '') {
@@ -1215,6 +1331,10 @@ ui.retryOffline.addEventListener('click', () => void refreshAll());
 ui.toggleProfileCreate.addEventListener('click', () => profileCreateVisible(true));
 ui.closeProfileCreate.addEventListener('click', () => profileCreateVisible(false));
 ui.createProfileForm.addEventListener('submit', createProfile);
+ui.bitBrowserForm.addEventListener('submit', (event) => { event.preventDefault(); void updateBitBrowser(false); });
+ui.bitBrowserTest.addEventListener('click', () => void updateBitBrowser(true));
+ui.bitBrowserEndpoint.addEventListener('invalid', () => bitBrowserMessage('invalid', 'error'));
+ui.bitBrowserEndpoint.addEventListener('input', () => bitBrowserMessage(''));
 ui.openCleanup.addEventListener('click', openCleanup);
 ui.closeCleanup.addEventListener('click', () => ui.cleanupDialog.close());
 ui.cleanupOptions.addEventListener('change', () => void previewCleanup());

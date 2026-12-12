@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { access, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { API_VERSION, DEFAULT_HOST, DEFAULT_PORT, VERSION } from './contracts.mjs';
@@ -8,20 +8,21 @@ import { HttpError, readJson, sendJson, serveStatic } from './lib/http-utils.mjs
 import { JsonStore, JsonStoreConflictError } from './lib/json-store.mjs';
 import { ManagerLock } from './lib/manager-lock.mjs';
 import { managerOwnershipProof, managerRecoveryProof, managerStateId, readManagerConfig } from './lib/manager-state.mjs';
-import { assertStateOutsideApplication, inspectStateDirectory, stateEnvironment } from './lib/state-directory.mjs';
+import { assertStateOutsideApplication, defaultDataDirectory, inspectStateDirectory } from './lib/state-directory.mjs';
 import { assertRetainedProfileView } from './lib/state-upgrade.mjs';
 import { OperationalJournal } from './lib/operational-journal.mjs';
 import { ProfileStore, ProfileStoreError } from './lib/profile-store.mjs';
 import { redactSensitiveText, redactSensitiveValue } from './lib/redaction.mjs';
 import { createTaskService, TaskServiceError } from './runtime/task-service.mjs';
+import { createOperationsService } from './runtime/operations-service.mjs';
+import { collectionQueueFile, createAgentCollectionQueue } from './runtime/agent-collection-queue.mjs';
 import { createVerificationNotifier } from './lib/desktop-notifications.mjs';
+import { createAgentSiteSkills, hashSiteSkillName } from './lib/agent-site-skills.mjs';
+import { normalizeBitBrowserEndpoint, resolveBitBrowserConnection, testBitBrowserConnection } from './runtime/bitbrowser-agent.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
-export function defaultDataDirectory() {
-  if (process.env.ERIC_TASK_MASTER_HOME) return path.resolve(process.env.ERIC_TASK_MASTER_HOME);
-  return stateEnvironment().sharedRoot;
-}
+export { defaultDataDirectory };
 
 function secureEqual(left, right) {
   if (typeof left !== 'string' || typeof right !== 'string') return false;
@@ -61,7 +62,8 @@ function dashboardSameOrigin(request, origin) {
 
 function errorPayload(error, requestId) {
   const known = error instanceof HttpError || error instanceof TaskServiceError ||
-    error instanceof ProfileStoreError || error instanceof JsonStoreConflictError;
+    error instanceof ProfileStoreError || error instanceof JsonStoreConflictError ||
+    (typeof error?.code === 'string' && Number.isInteger(error?.statusCode));
   const statusCode = known ? error.statusCode ?? 400 : 500;
   const code = known ? error.code : 'INTERNAL_ERROR';
   const message = known ? error.message : 'Internal Manager error';
@@ -101,6 +103,11 @@ function stateChangedError() {
   return error;
 }
 
+function publicBitBrowserSettings(config) {
+  const { endpoint, source, apiKey } = resolveBitBrowserConnection(config.bitBrowserEndpoint);
+  return { ok: true, endpoint, source, keyConfigured: Boolean(apiKey) };
+}
+
 export async function createManager({
   host = DEFAULT_HOST,
   port = DEFAULT_PORT,
@@ -125,6 +132,8 @@ export async function createManager({
 
   let server;
   let taskService;
+  let operationsService;
+  let collectionQueue;
   let stopped = false;
   let stopping = false;
   let stopPromise;
@@ -177,6 +186,7 @@ export async function createManager({
       stateDirLogical: resolvedIdentityDir, scope, pid: process.pid
     });
     const recoveryNonce = randomBytes(24).toString('base64url');
+    const streamSessionId = randomBytes(24).toString('base64url');
     let stateConflict = false;
 
     const profileStore = new ProfileStore({
@@ -190,11 +200,56 @@ export async function createManager({
       stateDir: path.join(effectiveDataDir, 'tasks'),
       profileStore,
       verificationNotifier,
+      getBitBrowserConnection: async () => resolveBitBrowserConnection((await readCurrentConfig()).bitBrowserEndpoint),
       ...taskServiceOptions
     });
+    let agentInitialization;
+    function startAgentService() {
+      agentInitialization ??= createOperationsService({ stateDir: effectiveDataDir, taskService, profileStore })
+        .then((value) => { operationsService = value; return value; });
+      return agentInitialization;
+    }
+    let collectionInitialization;
+    function startCollectionQueue() {
+      collectionInitialization ??= startAgentService()
+        .then((operations) => createAgentCollectionQueue({ stateDir: effectiveDataDir, operations, profileStore, assertCurrentState,
+          onError: (error) => { void journal.append({ level: 'warn', event: 'agent.collection_queue_error', code: error?.code || 'COLLECTION_QUEUE_ERROR' }).catch(() => {}); } }))
+        .then((value) => { collectionQueue = value; return value; });
+      return collectionInitialization;
+    }
+    const siteSkills = createAgentSiteSkills(path.join(effectiveDataDir, 'agent-site-skills.json'));
+    const publicLearningProfiles = new Set((process.env.ERIC_TASK_MASTER_PUBLIC_TEST_PROFILES || '').split(',').map((value) => value.trim()).filter(Boolean));
+    function agentOperationBody(body) {
+      if (body?.schedule != null || body?.hostAdapter != null) {
+        throw new HttpError(400, 'AGENT_SESSION_ONLY', 'Agent mode does not schedule unattended jobs or start external hosts');
+      }
+      if (body?.siteSkillScope === 'public' && !publicLearningProfiles.has(body.profileId || body.profile || body.browserSelection?.profileId)) {
+        throw new HttpError(403, 'PUBLIC_LEARNING_PROFILE_REQUIRED', 'Public learning requires a declared clean test Profile. Use private scope for ordinary accounts.');
+      }
+      return body;
+    }
+    async function siteSkillHints(id, reply) {
+      const scene = reply.result?.items ? reply.result : reply.result?.observation ?? reply.observation;
+      const url = scene?.url || reply.url;
+      if (!scene || !Array.isArray(scene.items) || scene.delta || typeof url !== 'string') return;
+      const { profileId } = await operationsService.siteSkillContext(id);
+      const rules = await siteSkills.list({ site: new URL(url).hostname, profileId });
+      const hints = [];
+      for (const rule of rules) {
+        const matching = scene.items.filter((item) => item.role === rule.recipe.locator.role &&
+          typeof item.name === 'string' && hashSiteSkillName(item.name) === rule.recipe.locator.nameHash);
+        if (matching.length !== 1) continue;
+        const { role, name, ref } = matching[0];
+        hints.push({ ...rule, currentTarget: { role, name, ...(ref ? { ref } : {}) } });
+        if (hints.length >= 8) break;
+      }
+      if (hints.length) reply.siteSkills = hints;
+    }
 
     function markStateConflict() {
       stateConflict = true;
+      collectionQueue?.fence({ abandonState: true });
+      operationsService?.fence();
       taskService.beginStateRecovery?.();
     }
 
@@ -220,6 +275,7 @@ export async function createManager({
         await taskService.assertStateUnchanged?.();
       } catch (error) {
         if (!(error instanceof JsonStoreConflictError)) throw error;
+        void journal.append({ level: 'warn', event: 'manager.state_conflict', message: error.message }).catch(() => {});
         markStateConflict();
         throw stateChangedError();
       }
@@ -238,8 +294,10 @@ export async function createManager({
 
         if (request.method === 'GET' && pathname === '/v1/health') {
           let stateChanged = false;
+          const nonce = url.searchParams.get('nonce') ?? request.headers['x-taskmaster-nonce'];
+          let checkedConfig;
           try {
-            await assertCurrentState();
+            checkedConfig = await assertCurrentState();
           } catch (error) {
             if (error?.code !== 'MANAGER_STATE_CHANGED') throw error;
             stateChanged = true;
@@ -250,13 +308,15 @@ export async function createManager({
             version: VERSION,
             apiVersion: API_VERSION,
             capabilities: ['task.request-key', 'manager.idle-stop', 'manager.state-recovery',
-              'manager.state-location', 'manager.owner-proof', 'verification.notifications'],
+              'manager.state-location', 'manager.owner-proof', 'verification.notifications',
+              'operations.durable', 'operations.stream', 'agent.live-workflow', 'agent.bitbrowser', 'agent.site-skills', 'agent.collection-queue'],
             state: stopping ? 'stopping' : 'ready',
             ...stateLocation,
             stateChanged,
-            ...(url.searchParams.has('nonce') ? {
-              ownerProof: managerOwnershipProof((await readCurrentConfig({ requireSameInstance: false })).managerToken,
-                stateLocation, url.searchParams.get('nonce'))
+            streamSessionId,
+            ...(nonce !== undefined ? {
+              ownerProof: managerOwnershipProof((checkedConfig ?? await readCurrentConfig({ requireSameInstance: false })).managerToken,
+                stateLocation, nonce)
             } : {}),
             ...(stateChanged ? { recoveryNonce } : {})
           });
@@ -330,12 +390,136 @@ export async function createManager({
           sendJson(response, 200, { ok: true, ...(await taskService.status()) });
           return;
         }
+        if (pathname === '/v1/integrations/bitbrowser' && request.method === 'GET') {
+          sendJson(response, 200, publicBitBrowserSettings(currentConfig));
+          return;
+        }
+        if (request.method === 'POST' && (pathname === '/v1/integrations/bitbrowser' || pathname === '/v1/integrations/bitbrowser/test')) {
+          const body = await readJson(request, { maxBytes: 1024 });
+          if (Object.keys(body).some((key) => key !== 'endpoint')) {
+            throw new HttpError(400, 'INVALID_BITBROWSER_SETTINGS', 'The request may contain only the BitBrowser endpoint');
+          }
+          if (pathname.endsWith('/test')) {
+            const endpoint = body.endpoint === undefined ? currentConfig.bitBrowserEndpoint : normalizeBitBrowserEndpoint(body.endpoint);
+            await testBitBrowserConnection(resolveBitBrowserConnection(endpoint));
+            sendJson(response, 200, { ok: true, connected: true });
+          } else {
+            const endpoint = normalizeBitBrowserEndpoint(body.endpoint);
+            const saved = await configStore.update((draft) => { draft.bitBrowserEndpoint = endpoint; });
+            sendJson(response, 200, publicBitBrowserSettings(saved));
+          }
+          return;
+        }
         if (request.method === 'POST' && pathname === '/v1/cleanup') {
           const result = await taskService.cleanup(await readJson(request));
           if (!result.preview) await journal.append({
             level: 'info', event: 'space.cleaned',
             message: `files=${result.files} bytes=${result.bytes} skipped=${result.skipped.length} failed=${result.failed.length}`
           }).catch(() => {});
+          sendJson(response, 200, { ok: true, ...result });
+          return;
+        }
+        const operationMatch = /^\/v1\/operations\/([^/]+)(?:\/(commands|stream-commands|events|actions))?$/u.exec(pathname);
+        if (pathname === '/v1/operations' || pathname.startsWith('/v1/operations/') || pathname.startsWith('/v1/agent/')) {
+          if (!secureEqual(parseBearer(request), currentConfig.managerToken)) throw new HttpError(401, 'AUTH_REQUIRED', 'Agent CLI authorization is required');
+          if (operationMatch?.[2] === 'stream-commands' && request.method === 'POST' && url.searchParams.get('streamSessionId') !== streamSessionId) {
+            throw new HttpError(409, 'MANAGER_SESSION_CHANGED', 'Inspect the last receipt before continuing with a different Manager');
+          }
+          try {
+            await (await startAgentService()).assertUnchanged();
+          } catch (error) {
+            if (error instanceof JsonStoreConflictError) {
+              operationsService?.fence();
+              void journal.append({ level: 'warn', event: 'agent.state_conflict', message: error.message }).catch(() => {});
+              throw new HttpError(409, 'AGENT_STATE_CHANGED', 'The Agent operation ledger has changed; retain receipts and restart the isolated Manager before doing more Agent work');
+            }
+            throw error;
+          }
+        }
+        if (pathname === '/v1/agent/handoff' && request.method === 'GET') {
+          sendJson(response, 200, { ok: true, result: await operationsService.handoff(url.searchParams.get('id')) });
+          return;
+        }
+        if (pathname === '/v1/operations' && request.method === 'GET') {
+          sendJson(response, 200, { ok: true, operations: await operationsService.list({ detail: operationsService.replyDetail(url.searchParams.get('detail')) }) });
+          return;
+        }
+        const collectionMatch = /^\/v1\/agent\/collection-queues(?:\/([A-Za-z0-9_-]{1,64})(?:\/(cancel))?)?$/u.exec(pathname);
+        if (collectionMatch) {
+          if (stopping) throw new HttpError(503, 'MANAGER_STOPPING', 'The Manager is stopping');
+          const [, id, cancel] = collectionMatch;
+          const collections = await startCollectionQueue();
+          if (!id && request.method === 'GET') { sendJson(response, 200, { ok: true, queues: await collections.list() }); return; }
+          if (!id && request.method === 'POST') { sendJson(response, 201, { ok: true, result: await collections.create(await readJson(request, { maxBytes: 128 * 1024 })) }); return; }
+          if (id && !cancel && request.method === 'GET') { sendJson(response, 200, { ok: true, result: await collections.get(id) }); return; }
+          if (id && cancel && request.method === 'POST') { sendJson(response, 200, { ok: true, result: await collections.cancel(id) }); return; }
+        }
+        if (pathname === '/v1/operations' && request.method === 'POST') {
+          sendJson(response, 201, { ok: true, operation: await operationsService.start(agentOperationBody(await readJson(request)), { detail: operationsService.replyDetail(url.searchParams.get('detail')) }) });
+          return;
+        }
+        if (operationMatch) {
+          const id = decodeURIComponent(operationMatch[1]);
+          const section = operationMatch[2];
+          const detail = operationsService.replyDetail(url.searchParams.get('detail'));
+          if (!section && request.method === 'GET') {
+            sendJson(response, 200, { ok: true, operation: await operationsService.get(id, { detail, commandId: url.searchParams.get('commandId') }) });
+            return;
+          }
+          if ((section === 'commands' || section === 'stream-commands') && request.method === 'POST') {
+            const body = await readJson(request, { maxBytes: 128 * 1024 });
+            const waitMs = integerParam(url.searchParams.get('waitMs'), 0, { maximum: 30000 });
+            try {
+              const command = await operationsService.command(id, body);
+              const reply = await operationsService.commandReply(id, command, { waitMs, detail });
+              if ((body.kind === 'observe' || body.kind === 'batch' && body.commandId === 'open-page') &&
+                  reply.status === 'confirmed' && !body.payload?.pageIds) {
+                try { await siteSkillHints(id, reply); }
+                catch { /* Optional hints never invalidate a committed browser receipt. */ }
+              }
+              sendJson(response, waitMs ? 200 : 202, { ok: true, command: reply });
+            } catch (error) {
+              if (!error.operationReceipt) throw error;
+              sendJson(response, 200, { ok: true, command: error.operationReceipt });
+            }
+            return;
+          }
+          if (section === 'actions' && request.method === 'POST') {
+            sendJson(response, 200, { ok: true, result: await operationsService.action(id, agentOperationBody(await readJson(request)), { detail }) });
+            return;
+          }
+          if (section === 'events' && request.method === 'GET') {
+            const after = integerParam(url.searchParams.get('after'), 0);
+            const waitMs = integerParam(url.searchParams.get('waitMs'), 0, { maximum: 30000 });
+            sendJson(response, 200, { ok: true, ...(await operationsService.events(id, { after, waitMs, detail })) });
+            return;
+          }
+        }
+        const siteSkillMatch = /^\/v1\/agent\/site-skills\/(list|learn|propose|replay|promote|rollback)$/u.exec(pathname);
+        if (siteSkillMatch && request.method === 'POST') {
+          const body = await readJson(request, { maxBytes: 4096 });
+          if (typeof body.operationId !== 'string' || !body.operationId) throw new HttpError(400, 'OPERATION_REQUIRED', 'A valid operation ID is required');
+          const action = siteSkillMatch[1];
+          const requiresReceipt = ['learn', 'propose', 'replay'].includes(action);
+          if (requiresReceipt && typeof body.commandId !== 'string') throw new HttpError(400, 'COMMAND_REQUIRED', 'The original read command ID is required');
+          const proof = await operationsService.siteSkillContext(body.operationId, requiresReceipt ? body.commandId : null);
+          let result;
+          if (action === 'list') {
+            result = { rules: await siteSkills.list({ site: body.site, profileId: proof.profileId, includeCandidates: body.includeCandidates === true }) };
+          } else if (action === 'learn') {
+            result = await siteSkills.learn(proof);
+          } else if (action === 'propose') {
+            result = { rule: await siteSkills.propose({ site: proof.site, scope: proof.scope, recipe: proof.recipe, evidence: proof, replacesRuleId: body.replacesRuleId }) };
+          } else if (action === 'replay') {
+            result = await siteSkills.replay({ ruleId: body.ruleId, evidence: proof });
+            if (body.promoteOnVerified === true && proof.outcome === 'verified' && result.rule.status === 'candidate') {
+              result.rule = await siteSkills.promote({ ruleId: body.ruleId, profileId: proof.profileId, scope: proof.scope });
+            }
+          } else if (action === 'rollback') {
+            result = await siteSkills.rollback({ ruleId: body.ruleId, profileId: proof.profileId, scope: proof.scope });
+          } else {
+            result = { rule: await siteSkills.promote({ ruleId: body.ruleId, profileId: proof.profileId, scope: proof.scope }) };
+          }
           sendJson(response, 200, { ok: true, ...result });
           return;
         }
@@ -503,6 +687,12 @@ export async function createManager({
         });
       });
       address = server.address();
+      try {
+        await access(collectionQueueFile(effectiveDataDir));
+        await startCollectionQueue();
+      } catch (error) {
+        if (error.code !== 'ENOENT') void journal.append({ level: 'warn', event: 'agent.collection_queue_restore_failed', code: error?.code || 'COLLECTION_QUEUE_ERROR' }).catch(() => {});
+      }
       await journal.append({
         level: 'info',
         event: 'manager.started',
@@ -518,6 +708,10 @@ export async function createManager({
       if (stopPromise) return stopPromise;
       const attempt = (async () => {
         stopping = true;
+        await collectionInitialization?.catch(() => null);
+        await collectionQueue?.close({ abandonState });
+        await agentInitialization?.catch(() => null);
+        await operationsService?.close();
         await taskService.close({ abandonState });
         verificationNotifier.close();
         if (address) {
@@ -549,10 +743,12 @@ export async function createManager({
       get stopped() { return stopped; },
       taskService,
       profileStore,
+      get operationsService() { return operationsService; },
       stateLocation
     });
   } catch (error) {
     verificationNotifier.close();
+    await operationsService?.close().catch(() => {});
     await taskService?.close?.().catch(() => {});
     await managerLock.release().catch(() => {});
     throw error;

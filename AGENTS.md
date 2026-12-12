@@ -1,16 +1,18 @@
 # Repository instructions
 
-Keep Eric Task Master on one path:
+Keep the stable script path:
 
 > Receive the task, write the smallest free `.mjs`, run one CLI command, stream results.
 
 ## Scope
 
 - Agent integration is CLI only.
-- Use stable local Chrome with Task Master-owned persistent Profiles.
+- Use stable local Chrome with Task Master-owned persistent Profiles for scripts.
 - Manager owns process lifetime, Profile leases, progress, output metadata, stop, resume, and delete.
 - Task scripts own browser actions, selectors, waits, retries, checkpoints, HTTP, CDP, and data processing.
-- Do not add MCP, Task Type registration, Task Pack assets, mandatory preflight probes, behavior modes, or Journey facades.
+- Agent-only real-time operations and Site Skills are opt-in CLI paths. Do not add an Agent window panel, MCP, Task Type registration, mandatory checks for ordinary scripts, or unattended host dispatch.
+- BitBrowser bindings use an exact Profile ID, never replace the Chrome default, preserve user-owned windows, and allow only Agent-owned background task tabs. Never change the account, proxy, credentials or fingerprint.
+- Site Skills record bounded semantic reads from authentic Manager receipts. Lessons are advisory, not permissions; public reuse requires an independent Profile.
 - A task may enter `wait({ reason: 'verification' })`: runtime keeps Chrome alive, requests a desktop notification immediately and every 30 seconds, and takes screenshots at 5/10/15/20 minutes. At 20 minutes it automatically pauses, stops reminders, and requires manual resume; the final screenshot is diagnostic only. The Agent judges earlier images; runtime never decides a page is cleared by itself.
 
 ## Engineering

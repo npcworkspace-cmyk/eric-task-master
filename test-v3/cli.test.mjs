@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { writeSync } from 'node:fs';
-import fsPromises, { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import fsPromises, { cp, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
@@ -25,12 +25,12 @@ import {
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'src', 'cli.mjs');
 
-function runCli(args, { cwd = ROOT, nodeArgs = [], env = {} } = {}) {
+function runCli(args, { cwd = ROOT, entry = CLI, nodeArgs = [], env = {} } = {}) {
   const stateOption = args.indexOf('--state-dir');
   const testHome = stateOption >= 0 && typeof args[stateOption + 1] === 'string'
     ? path.join(args[stateOption + 1], '.agent-home') : null;
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [...nodeArgs, CLI, ...args], {
+    const child = spawn(process.execPath, [...nodeArgs, entry, ...args], {
       cwd,
       env: {
         ...process.env, NODE_OPTIONS: '',
@@ -66,6 +66,24 @@ async function reservePort() {
   await new Promise((resolve) => server.close(resolve));
   return port;
 }
+
+test('CLI help and the offline Agent schema do not load the Manager graph', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-cli-offline-'));
+  t.after(() => removeTestTree(root));
+  const source = path.join(ROOT, 'src');
+  const isolated = path.join(root, 'src');
+  await cp(source, isolated, { recursive: true, filter: (file) => file !== path.join(source, 'manager.mjs') });
+  const entry = path.join(isolated, 'cli.mjs');
+
+  for (const [args, check] of [
+    [['--help'], (output) => assert.match(output, /taskmaster manager foreground/u)],
+    [['ops', 'schema', '--json'], (output) => assert.equal(lastJson(output).schemaVersion, 1)]
+  ]) {
+    const result = await runCli(args, { cwd: root, entry });
+    assert.equal(result.code, 0, result.stderr);
+    check(result.stdout);
+  }
+});
 
 test('panel JSON requests only return the fixed URL while explicit panel opens once', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-cli-panel-'));
@@ -1216,10 +1234,12 @@ test('public state-location spoofing cannot obtain a client token without a nonc
   };
   const authorization = [];
   let validProof = false;
+  let supportHeader = false;
   const server = http.createServer((request, response) => {
     authorization.push(request.headers.authorization);
     response.setHeader('content-type', 'application/json');
-    const nonce = new URL(request.url, 'http://127.0.0.1').searchParams.get('nonce');
+    const nonce = supportHeader ? request.headers['x-taskmaster-nonce'] :
+      new URL(request.url, 'http://127.0.0.1').searchParams.get('nonce');
     response.end(JSON.stringify({ ...claimed,
       ...(nonce ? { ownerProof: managerOwnershipProof(validProof ? config.managerToken : 'wrong'.repeat(16), claimed, nonce) } : {})
     }));
@@ -1235,6 +1255,12 @@ test('public state-location spoofing cannot obtain a client token without a nonc
   validProof = true;
   const accepted = await runCli(args);
   assert.equal(accepted.code, 0, accepted.stderr);
+  assert.equal(authorization.length, 4, 'legacy Managers require the query fallback');
+  supportHeader = true;
+  const quick = await runCli(args);
+  assert.equal(quick.code, 0, quick.stderr);
+  assert.equal(authorization.length, 5, 'one round trip to verify a current Manager');
+  assert.equal(quick.stdout.includes('ownerProof'), false);
   assert.ok(authorization.every((value) => value === undefined));
 });
 

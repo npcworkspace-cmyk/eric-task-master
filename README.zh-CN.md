@@ -8,7 +8,7 @@
 
 **让 Agent 离开对话框以后，任务仍然继续。**
 
-Eric Task Master 是运行在本机的全时浏览器任务底座。Agent 负责理解目标和生成最小脚本；Task Master 负责让真实 Chrome、登录态、任务进程、进度和结果跨越单次对话持续运行。它不替代 Agent，也不把工作锁进固定流程，而是把临时浏览器操作变成可并行、可恢复、可复用的自动化能力。
+在桌面 Agent 里直接说「用任务大师打开商品目录，看看哪些款式缺货，别修改库存」。Agent 根据页面决定下一步，Eric Task Master 在本机执行并保存回执。无需语音唤醒、打开面板或手选执行模式。
 
 Codex、Claude Code、WorkBuddy、Hermes、Pi，以及任何能调用本机终端并读取 JSON 的 Agent，都可以通过同一套 CLI 使用它。
 
@@ -54,7 +54,7 @@ Manager 负责浏览器进程、Profile 租约、任务状态、进度、输出�
 
 ### 2. `.mjs`：最快的自由任务
 
-Agent 收到新需求后，只写一份最小 JavaScript 文件就能运行。脚本可以直接使用 Playwright、`page.evaluate()`、CDP、HTTP、本地文件、自定义并发、限速、重试和检查点；Manager 不强迫它套用额外动作框架。
+普通查阅和操作直接使用实时命令。需要自定义采集逻辑时，Agent 写一份最小 JavaScript 文件就能运行。脚本可以直接使用 Playwright、`page.evaluate()`、CDP、HTTP、本地文件、自定义并发、限速、重试和检查点。
 
 ### 3. Skill：可复用的专业能力
 
@@ -148,9 +148,20 @@ taskmaster panel
 
 通过 Agent 的 Skill 管理界面导入 `eric-task-master-skill-v<VERSION>.zip`；如果使用目录式安装，先解压，再确认 Skill 根目录直接包含 `SKILL.md`。Agent 不支持 Skill 时，也可以直接把本仓库链接交给它，让它阅读 `skills/eric-task-master/SKILL.md`。
 
-之后只需要告诉 Agent 具体任务。它会沿固定路径写最小 `.mjs`、运行一次、返回面板地址并持续跟进结果。
+之后直接告诉 Agent 目标和限制。自然语言由桌面 Agent 理解，任务大师执行具体浏览器动作。只有 Agent 在运行时才能继续做新判断，已提交的脚本和队列由本机后台继续执行。
 
-## Agent 固定路径
+## 一句话开始，按需要切换
+
+| 你说的话 | Agent 的执行方式 |
+| --- | --- |
+| 用任务大师看看这个页面，别提交 | `ops open` 打开并返回页面，继续实时查看 |
+| 把刚才列出的商品页逐个采集 | 实时处理筛选、弹窗等交互，先核对一条，再用 `ops collect` 批量读取稳定部分 |
+| 接着上次的任务 | `ops handoff` 查找现场，核对任务、账号与最后回执 |
+| 每天采集指定页面，或整理成表格 | 有限次数的只读队列或自定义脚本 |
+
+采集是目标，不代表整段任务都要写脚本。遇到空结果或页面结构变化，先保留进度，回到原标签实际操作并验证目标字段，再处理剩余项。详见[实时命令、接力和收尾](docs/AGENT-RUNTIME.md)。任务结束时由 Agent 停止自己的会话并核对释放状态。
+
+## 自定义脚本路径
 
 ```bash
 taskmaster run ./job.mjs --input '@./input.json' --detach --json

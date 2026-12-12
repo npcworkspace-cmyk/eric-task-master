@@ -44,6 +44,11 @@ export function stateEnvironment({ platform = process.platform, env = process.en
   };
 }
 
+export function defaultDataDirectory() {
+  if (process.env.ERIC_TASK_MASTER_HOME) return path.resolve(process.env.ERIC_TASK_MASTER_HOME);
+  return stateEnvironment().sharedRoot;
+}
+
 export function projectStateEnvironment(stateDir, environment = stateEnvironment()) {
   if (environment.platform !== 'win32') return null;
   const requested = absoluteDirectory(stateDir);
@@ -144,6 +149,10 @@ export async function rememberDefaultStateLocation(record, environment = stateEn
   if (!Number.isSafeInteger(value.port) || value.port < 1 || value.port > 65_535) {
     throw locationError('MANAGER_LOCATION_INVALID', 'The shared Manager port is invalid');
   }
+  // A hot CLI invocation should not rewrite the shared launcher locator.
+  const prior = await readDefaultStateLocation(environment);
+  if (prior && samePath(prior.stateDir, value.stateDir) && samePath(prior.identityDir, value.identityDir) &&
+      prior.port === value.port && prior.launcher === value.launcher) return;
   await mkdir(path.dirname(environment.locatorFile), { recursive: true, mode: 0o700 });
   const temporary = environment.locatorFile + '.' + randomUUID() + '.tmp';
   try {

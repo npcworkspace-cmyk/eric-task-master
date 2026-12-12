@@ -14,6 +14,23 @@ async function lockFixture(t, owner) {
   return file;
 }
 
+test('uncontended startup omits the Windows probe and a competing owner cannot replace the lock', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-manager-lock-'));
+  t.after(() => removeTestTree(root));
+  const file = path.join(root, '.manager.lock');
+  const first = new ManagerLock(file);
+  await first.acquire();
+  const owner = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(owner.processStartedAt, undefined);
+  assert.ok(Number.isFinite(Date.parse(owner.createdAt)));
+  const other = new ManagerLock(file);
+  await assert.rejects(other.acquire(), { code: 'MANAGER_ALREADY_RUNNING' });
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), owner);
+  await first.release();
+  await other.acquire();
+  await other.release();
+});
+
 test('reclaims a legacy lock when its PID was reused after lock creation', async (t) => {
   const now = Date.now();
   const file = await lockFixture(t, {

@@ -86,6 +86,27 @@ test('stopping a pending launch returns immediately and acknowledges its eventua
   assert.equal(env.track.confirmations, 1);
 });
 
+test('BitBrowser disconnection ends the Worker and cannot turn a failed window close into a cleanup ACK', async (t) => {
+  const env = await fixture(t);
+  const context = new EventEmitter();
+  context.isConnected = () => { context.emit('disconnected'); return true; };
+  context.close = async () => {
+    env.track.closes += 1;
+    throw Object.assign(new Error('Owned window closure could not be confirmed'), { code: 'BITBROWSER_RELEASE_UNCONFIRMED' });
+  };
+  const result = await runTaskWorker({ ...env.config, builtin: 'fast-operations', profile: { bitProfileId: 'fake-bit' } }, {
+    ...env.options, loadPlaywright: async () => ({ selectors: { register: async () => {} } }),
+    loadBitBrowser: async () => ({ openBitBrowserTask: async () => ({ context }) })
+  });
+  assert.equal(result.state, 'error');
+  assert.equal(result.error.code, 'BITBROWSER_DISCONNECTED');
+  assert.equal(env.track.closes, 1);
+  assert.equal(context.listenerCount('disconnected'), 0);
+  assert.deepEqual(env.cleanups.map((message) => message.browserClosed), [false]);
+  assert.equal(env.cleanups[0].details.error.code, 'BITBROWSER_RELEASE_UNCONFIRMED');
+  assert.equal(env.track.confirmations, 0);
+});
+
 test('the pending-launch deadline reports false only at ten seconds, then reports a genuinely closed late handle', async (t) => {
   const env = await fixture(t);
   const running = runTaskWorker(env.config, env.options);

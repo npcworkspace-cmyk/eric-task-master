@@ -31,7 +31,7 @@ class RecoveryWorker extends EventEmitter {
     callback?.(null);
     if (message.type === 'start') this.started = true;
     if (message.type === 'stop') setImmediate(() => {
-      this.emit('message', { type: 'cleanup', browserClosed: true, cleanupId: `cleanup-${this.pid}` });
+      if (this.confirmCleanup !== false) this.emit('message', { type: 'cleanup', browserClosed: true, cleanupId: `cleanup-${this.pid}` });
       this.exit();
     });
   }
@@ -146,6 +146,20 @@ test('recovery captures a Worker whose lease acquisition was already in flight',
   assert.equal(f.alive.size, 0);
   assert.equal(f.workers[0].started, undefined, 'a fenced startup must never receive task code');
   assert.equal(await readFile(f.taskFile, 'utf8'), expectedTasks);
+  assert.equal(await readFile(f.profileFile, 'utf8'), expectedProfiles);
+});
+
+test('state recovery never uses an inactive local binding directory as BitBrowser closure proof', async (t) => {
+  let usageProbes = 0;
+  const f = await fixture(t, { profileUsageProbe: async () => { usageProbes += 1; return 'inactive'; } });
+  const bit = await f.profiles.create({ name: 'Bit recovery', bitProfileId: 'test-recovery' });
+  await f.service.createOperation({ profileId: bit.id });
+  await until(() => f.workers[0]?.started);
+  f.workers[0].confirmCleanup = false;
+  const expectedProfiles = await readFile(f.profileFile, 'utf8');
+  await assert.rejects(f.service.containForStateRecovery(), { code: 'MANAGER_RECOVERY_CONTAINMENT_FAILED' });
+  assert.equal(f.alive.size, 0);
+  assert.equal(usageProbes, 0);
   assert.equal(await readFile(f.profileFile, 'utf8'), expectedProfiles);
 });
 
