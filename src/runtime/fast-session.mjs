@@ -208,6 +208,22 @@ export function createFastSession(runtime) {
   const protectedScope = async (command, { bootstrap = false, backgroundRead = false, readOnly = false, selectedPage, version = false } = {}) => {
     const state = selectedPage ? await assertPage(selectedPage, { version }) : await readPageMetadata();
     const background = backgroundRead ? { backgroundRead: true } : {};
+    // A failed navigation can commit Chromium's own error document. Never
+    // expose its contents or permit actions on it. A new explicit observation
+    // can bootstrap exactly one authorized, read-only navigation away.
+    if (state.url === 'chrome-error://chromewebdata/' && bootstrap && authority.scope === 'profile') {
+      const { actions, preconditions, stopConditions } = command.payload || {};
+      const next = actions?.[0];
+      if (command.kind !== 'observe' && !(command.kind === 'batch' && actions?.length === 1 &&
+          next?.type === 'navigate' && next.effect === false && !next.guard && !next.beforeTarget &&
+          !next.preconditions?.length && !preconditions?.length && !stopConditions?.length &&
+          !next.interaction && !next.preflightId && !next.transport && !next.target)) {
+        throw fastError('ORIGIN_OUT_OF_SCOPE', 'Browser error page requires a fresh observation and a new navigation');
+      }
+      await refreshAuthority(command, background);
+      if (authority.scope !== 'profile') throw fastError('ORIGIN_OUT_OF_SCOPE', 'Cannot bootstrap this scope');
+      return { state: { pageId: state.pageId, pageVersion: state.pageVersion, url: 'about:blank', title: '', navigationError: true }, identity: null, bootstrap: true };
+    }
     if (state.url === 'about:blank' && bootstrap) {
       await refreshAuthority(command, background);
       return { state: { pageId: state.pageId, pageVersion: state.pageVersion, url: 'about:blank', title: '' }, identity: null, bootstrap: true };

@@ -326,6 +326,26 @@ test('empty initial page returns only bootstrap metadata and can navigate withou
   await h.session.dispose();
 });
 
+test('an observed Chrome error page is opaque and allows only a fresh profile navigation', async t => {
+  const authorization = { scope: 'profile', version: 1, accountId: 'profile:test', resourceIds: ['*'], origins: ['http://fixture.test'], allowedActions: ['*'] };
+  const h = harness({ authorization, act: async a => { h.state.url = a.value; } });
+  t.after(() => h.session.dispose());
+  Object.assign(h.runtime.input.authorization, authorization);
+  h.state.url = 'chrome-error://chromewebdata/';
+  const observe = () => h.session.execute(h.command('observe', {}));
+  const scene = await observe();
+  assert.equal(scene.navigationError, true);
+  assert.equal(scene.title, '');
+  assert.deepEqual(scene.result.items, []);
+  assert.equal((await h.session.execute(h.batch())).reason, 'ORIGIN_OUT_OF_SCOPE');
+  await observe();
+  const navigate = value => h.session.execute(h.batch({ preconditions: [], verify: [], actions: [{ actionId: 'nav-' + h.records.length, type: 'navigate', effect: false, value }] }));
+  assert.equal((await navigate('http://not-allowed.test/')).reason, 'ORIGIN_OUT_OF_SCOPE');
+  await observe();
+  assert.equal((await navigate('http://fixture.test/next')).status, 'confirmed');
+  assert.equal(h.effects.length, 1);
+});
+
 test('reconciliation always emits actual identity and observed URL for Manager provenance checks', async () => {
   const h = harness();
   const reply = await h.session.execute(h.command('reconcile', { actionIds: ['old'], verify: [{ target: { selector: '#proof' }, text: 'pass' }] }));

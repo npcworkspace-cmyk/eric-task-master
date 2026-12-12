@@ -104,7 +104,8 @@ async function openProfileEndpoint({ apiUrl, profileId, apiKey, fetchImpl, timeo
     response = await fetchImpl(new URL('/browser/open', apiUrl), {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...(apiKey ? { 'x-api-key': apiKey } : {}) },
-      body: JSON.stringify({ id: profileId, queue: true, args: ['--start-minimized'] }),
+      body: JSON.stringify({ id: profileId, queue: true, args: ['--start-minimized',
+        '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'] }),
       redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -358,6 +359,10 @@ export async function openBitBrowserTask(playwright, {
             // navigation starts on an exact, empty about:blank document.
             await bounded(() => page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: timeoutMs }), timeoutMs);
             if (page.url() !== 'about:blank') throw bitError('BITBROWSER_TAB_UNAVAILABLE', 'The owned task tab did not confirm a blank startup page');
+            // A hidden Chromium target may never deliver a frame to Playwright's
+            // actionability checks. Keep focus local to this owned renderer.
+            const focus = await bounded(() => borrowed.newCDPSession(page), timeoutMs);
+            await bounded(() => focus.send('Emulation.setFocusEmulationEnabled', { enabled: true }), timeoutMs);
             events.emit('page', page);
             return page;
           }

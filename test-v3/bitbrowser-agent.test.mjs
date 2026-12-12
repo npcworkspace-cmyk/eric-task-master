@@ -30,6 +30,14 @@ function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal
   }
   const manual = addTarget('manual', 'https://example.com/manual');
   const borrowed = {
+    async newCDPSession(page) {
+      assert.notEqual(page, manual);
+      return { async send(method, data) {
+        assert.equal(method, 'Emulation.setFocusEmulationEnabled');
+        assert.equal(data.enabled, true);
+        cdpCalls.push({ method, data });
+      } };
+    },
     pages: () => [...targets.values()].filter(({ state }) => state.visible && !state.closed).map(({ page }) => page),
     close() { assert.fail('must not close the borrowed context'); },
     newPage() { assert.fail('must not create a foreground tab through the borrowed context'); },
@@ -122,7 +130,9 @@ test('uses official lifecycle, cleans five task tabs, and never uses CDP to clos
   const f = fixture();
   const task = await openBitBrowserTask(f.playwright, { profileId: 'bit:key-1', apiKey: 'test-key', ...f.options });
   const apiOpen = f.apiCalls.find(({ url }) => url.endsWith('/browser/open'));
-  assert.deepEqual(JSON.parse(apiOpen.options.body), { id: 'key-1', queue: true, args: ['--start-minimized'] });
+  assert.deepEqual(JSON.parse(apiOpen.options.body), { id: 'key-1', queue: true, args: ['--start-minimized',
+    '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'] });
+  assert.equal(f.cdpCalls.filter(call => call.method === 'Emulation.setFocusEmulationEnabled').length, 1);
   assert.equal(apiOpen.options.headers['x-api-key'], 'test-key');
   assert.equal(apiOpen.options.redirect, 'error');
   assert.equal(f.connectCalls[0].options.noDefaults, true);
