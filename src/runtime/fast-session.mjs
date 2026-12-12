@@ -472,7 +472,9 @@ export function createFastSession(runtime) {
     };
     const verifyExpected = async (action) => {
       if (action.expected === undefined) return;
-      await within(() => activeCommand.trace.measure('verification', () => waitFor({ condition: action.expected, timeoutMs: remaining(5000) }, undefined, deadlineAt), { actionId: action.actionId, actionType: action.type }));
+      // A late async transition needs more readback time, not a second action.
+      const readbackMs = remaining(action.effect === false ? 16000 : 5000);
+      await within(() => activeCommand.trace.measure('verification', () => waitFor({ condition: action.expected, timeoutMs: readbackMs }, undefined, deadlineAt), { actionId: action.actionId, actionType: action.type }));
       expectedMatched.add(action.actionId);
     };
     const pending = [];
@@ -543,7 +545,8 @@ export function createFastSession(runtime) {
         action, context: proofContext(scope), verify: (guards) => conditions(guards, true, remaining)
       })) : null;
       const dispatchAction = prepared ? { ...action, target: prepared.target } : action;
-      await within(() => activeCommand.trace.measure('target-resolution', () => browser.validateAction?.(dispatchAction, remaining(5000)), { actionId: action.actionId, actionType: action.type }));
+      const resolveMs = action.effect === false && action.expected ? 10000 : 5000;
+      await within(() => activeCommand.trace.measure('target-resolution', () => browser.validateAction?.(dispatchAction, remaining(resolveMs)), { actionId: action.actionId, actionType: action.type }));
       const identity = scope.identity;
       if (action.guard && !await within(() => browser.condition(action.guard))) throw fastError('RESOURCE_CHANGED', 'Current resource no longer matches the approved before-value');
       if (action.beforeTarget && String(await within(() => browser.read(action.beforeTarget))).trim() !== String(action.before)) throw fastError('RESOURCE_CHANGED', 'Before-value readback differs from the approved change');
@@ -618,7 +621,12 @@ export function createFastSession(runtime) {
           const frame = action.target?.frameId || action.target?.frameUrl ? frameTools.resolveFrame(browser.page, action.target) : undefined;
           witness = armAgentActionEvidence(browser.page, action.evidence, { origins, frame, timeoutMs: remaining(10000), signal: activeCommand.controller.signal });
         }
-        let actionResult = await within(() => activeCommand.trace.measure('browser-action', () => browser.act(dispatchAction, remaining(10000), { ...beforeAction, deadlineAt, signal: activeCommand.controller.signal, ...(prepared?.dropSignature ? { dropSignature: prepared.dropSignature } : {}) }), { actionId: action.actionId, actionType: action.type }));
+        // An occluded Chrome window can spend several seconds just waiting
+        // for compositor frames. Use spare group time, never repeat a gesture.
+        const localWait = action.effect === false && !action.evidence && !action.dialog && !guarded &&
+          (action.type === 'navigate' || action.expected && ['drag', 'click'].includes(action.type));
+        const dispatchMs = localWait ? Math.min(18000, Math.max(1, remaining() - 500)) : remaining(10000);
+        let actionResult = await within(() => activeCommand.trace.measure('browser-action', () => browser.act(dispatchAction, dispatchMs, { ...beforeAction, deadlineAt, signal: activeCommand.controller.signal, ...(prepared?.dropSignature ? { dropSignature: prepared.dropSignature } : {}) }), { actionId: action.actionId, actionType: action.type }));
         if (witness) {
           const { evidence, popup, download } = await within(() => witness.awaitEvidence());
           const artifact = popup ? await within(() => browser.adoptActionPopup(popup, new URL(action.evidence.url).href)) :

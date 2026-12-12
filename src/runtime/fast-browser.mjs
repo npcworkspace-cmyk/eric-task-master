@@ -333,6 +333,126 @@ export function observationDelta(previous, current) {
   };
 }
 
+// Bootstrap-style dialogs can be visible while their keyboard handler still
+// ignores dismissal. Wait for finite entrance transitions, never a spinner.
+async function settleDialog(modal, timeoutMs, check) {
+  const end = performance.now() + Math.min(timeoutMs, 6000);
+  for (;;) {
+    check();
+    const left = Math.ceil(end - performance.now());
+    if (left <= 0) throw fastError('TARGET_NOT_ACTIONABLE', 'Dialog is still transitioning');
+    const pending = await modal.evaluate(el => {
+      if (!el.matches('dialog,[role="dialog"],[aria-modal="true"],.modal')) return false;
+      return el.getAnimations({ subtree: true }).some(a =>
+        (a.pending || a.playState === 'running') && Number.isFinite(a.effect?.getComputedTiming().endTime));
+    }, undefined, { timeout: left });
+    if (!pending) return;
+    await delay(Math.min(75, left));
+  }
+}
+
+function optionPoint(el, point) {
+  if (window !== window.top || el.getRootNode() !== document || !el.isConnected ||
+      !el.matches('[role="option"]') || el.closest('a,button,[data-private],[inert],[disabled],[aria-disabled=true],[aria-hidden=true]')) return null;
+  const box = el.getBoundingClientRect();
+  const x = point?.x ?? Math.floor(box.left + box.width / 2), y = point?.y ?? Math.floor(box.top + box.height / 2);
+  if (x < box.left + 2 || x > box.right - 2 || y < box.top + 2 || y > box.bottom - 2) return null;
+  for (let parent = el; parent; parent = parent.parentElement) {
+    const style = getComputedStyle(parent);
+    if (Number(style.opacity) === 0 || style.visibility !== 'visible') return null;
+  }
+  const hit = document.elementFromPoint(x, y);
+  if (!hit || !el.contains(hit) || hit.closest('a,button,input,select,textarea,label,[contenteditable],[role=button],[role=link]')) return null;
+  return { x, y };
+}
+
+async function clickOnce(page, locator, options, check, proof, resolve) {
+  const end = performance.now() + options.timeout;
+  const remaining = () => {
+    check();
+    const ms = Math.ceil(end - performance.now());
+    if (ms <= 0) throw fastError('TARGET_NOT_ACTIONABLE', 'Click deadline expired before dispatch');
+    return ms;
+  };
+  const menu = await locator.evaluate(el => el.matches('[role="option"]') && !el.closest('button,a,[data-private]') &&
+    el.getRootNode() === document && window === window.top, undefined, { timeout: remaining() });
+  if (!menu) {
+    // A slow map redraw can lose the native ACK after a radio already
+    // switched. Only accept a transition of the same labelled control.
+    const checkable = typeof proof.checked === 'boolean' && proof.selector &&
+      await locator.evaluate(el => el.matches('label,input[type=radio],input[type=checkbox]'), undefined, { timeout: remaining() });
+    if (!checkable) return locator.click({ ...options, timeout: remaining() });
+    const control = await resolve({ selector: proof.selector }).catch(error => {
+      if (error.code === 'TARGET_NOT_FOUND') return null;
+      throw error;
+    });
+    if (!control) return locator.click({ ...options, timeout: remaining() });
+    const node = await control.elementHandle({ timeout: remaining() });
+    try {
+      const bound = () => locator.evaluate((el, input) => input.isConnected && input.matches('input[type=radio],input[type=checkbox]') &&
+        (el === input || el.control === input) && !input.indeterminate ? input.checked : null, node, { timeout: remaining() });
+      const before = await bound();
+      try { return await locator.click({ ...options, timeout: remaining() }); }
+      catch (error) {
+        if (error.name !== 'TimeoutError' || before !== !proof.checked) throw error;
+        check();
+        if (!await node.evaluate((el, checked) => el.isConnected && !el.indeterminate && el.checked === checked, proof.checked) ||
+            !await control.evaluate((el, previous) => el === previous, node, { timeout: 500 })) throw error;
+        check();
+        return { method: 'checked-transition-after-timeout' };
+      }
+    } finally { await node.dispose().catch(() => {}); }
+  }
+  const node = await locator.elementHandle({ timeout: remaining() });
+  try {
+    const label = el => [el.id, el.getAttribute('role'), el.getAttribute('aria-label'), el.textContent].join('\u0000');
+    const original = await node.evaluate(label);
+    // A focused search box can keep an off-screen list scrolling for seconds
+    // on an occluded window. Settle both scroll containers before hit testing.
+    await node.evaluate(el => {
+      const box = el.getBoundingClientRect();
+      if (box.top < 0 || box.bottom > innerHeight || box.left < 0 || box.right > innerWidth) {
+        el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+      }
+    });
+    const verify = async () => {
+      if (await locator.count() !== 1 || !await locator.evaluate((el, bound) => el === bound, node, { timeout: remaining() }) ||
+          await node.evaluate(label) !== original) throw fastError('STALE_OBSERVATION', 'Menu option changed before click');
+      check();
+    };
+    // A second scroll during a real elementHandle.click can stall on an
+    // occluded window even after a successful trial. Only the trial may time
+    // out here: after dispatch there is deliberately no retry.
+    let trialTimedOut = false;
+    try {
+      await node.click({ ...options, timeout: Math.min(2200, remaining()), trial: true });
+    } catch (error) {
+      if (error.name !== 'TimeoutError') throw error;
+      trialTimedOut = true;
+    }
+    await verify();
+    let point = await node.evaluate(optionPoint);
+    // A transient opening backdrop can outlast the short trial when the
+    // tab is in the background. Only wait before moving, never after a hit
+    // changed. The same option must still be uniquely bound at each sample.
+    while (!point && trialTimedOut && remaining() > 350) {
+      await delay(100);
+      await verify();
+      point = await node.evaluate(optionPoint);
+    }
+    if (!point) throw fastError('TARGET_NOT_ACTIONABLE', 'Menu option is not directly reachable');
+    for (const move of [false, true]) {
+      if (move) { remaining(); await page.mouse.move(point.x, point.y); }
+      await delay(Math.min(95, remaining()));
+      await verify();
+      if (!await node.evaluate(optionPoint, point)) throw fastError('TARGET_NOT_ACTIONABLE', 'Menu option moved or is covered');
+    }
+    remaining();
+    await page.mouse.click(point.x, point.y);
+    return { method: 'verified-option-point', trialTimedOut };
+  } finally { await node.dispose().catch(() => {}); }
+}
+
 export function createFastBrowser({ page: initialPage, context, signal, outputDir, pageTools, frameTools, showCursor = false, onEvent = async () => {} }) {
   const key = `__etm_${randomUUID().replaceAll('-', '')}`;
   const ids = new WeakMap();
@@ -800,7 +920,13 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
         page = context.pages().find((value) => !value.isClosed()) || await context.newPage(); refs.clear(); baselines.clear(); attach(page); await cursor.select(page);
         result = { pageId: id(page), url: page.url() };
       } else if ((action.type === 'key' || action.type === 'type') && !action.target) {
-        if (action.type === 'key') await native(() => page.keyboard.press(String(action.value)));
+        if (action.type === 'key') {
+          if (action.value === 'Escape' && action.effect === false && action.expected?.state === 'hidden' && action.expected.selector) {
+            const modal = await locator({ selector: action.expected.selector });
+            await settleDialog(modal, timeoutMs, checkCurrent);
+          }
+          await native(() => page.keyboard.press(String(action.value)));
+        }
         else await native(() => page.keyboard.type(String(action.value)));
       } else if (action.type === 'scroll' && !action.target) {
         const delta = action.value || {};
@@ -857,7 +983,17 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
         // Native locator actions already scroll and perform their own actionability
         // waits. A preparatory scroll duplicates stable-frame waits, even for fill.
         await cursor.point(page, value, { click: action.type === 'click' });
-        if (action.type === 'click') await native(() => value.click({ timeout: timeoutMs, button: action.button || 'left', clickCount: action.clickCount || 1, modifiers: action.modifiers }));
+        if (action.type === 'click') {
+          const options = { timeout: timeoutMs, button: action.button || 'left', clickCount: action.clickCount || 1, modifiers: action.modifiers };
+          const proof = action.expected;
+          const local = action.effect === false && (!action.kind || action.kind === 'click') && (proof?.selector || proof?.target) &&
+            !['hidden', 'absent'].includes(proof.state) && (proof.state === 'visible' || proof.state === 'actionable' ||
+              ['text', 'includes', 'checked', 'attribute', 'value', 'values'].some(key => Object.hasOwn(proof, key))) &&
+            !boundFrames.length && !action.target.deepRef && !action.dialog && !action.transport &&
+            !action.interaction && !action.evidence && !action.preflightId && !action.modifiers && options.button === 'left' && options.clickCount === 1;
+          if (local) result = await native(() => clickOnce(page, value, options, checkCurrent, proof, locator));
+          else await native(() => value.click(options));
+        }
         else if (action.type === 'hover') await native(() => value.hover({ timeout: timeoutMs }));
         else if (action.type === 'fill') await native(() => value.fill(String(action.value), { timeout: timeoutMs }));
         else if (action.type === 'type') await native(() => value.pressSequentially(String(action.value), { timeout: timeoutMs }));
@@ -876,7 +1012,25 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
         else if (action.type === 'select') await native(() => value.selectOption(action.value, { timeout: timeoutMs }));
         else if (action.type === 'set-checked') await native(() => value.setChecked(action.value, { timeout: timeoutMs }));
         else if (action.type === 'key') await native(() => value.press(String(action.value), { timeout: timeoutMs }));
-        else if (action.type === 'drag') { const destination = await locator(action.to, { timeoutMs }); await native(() => value.dragTo(destination, { timeout: timeoutMs })); }
+        else if (action.type === 'drag') {
+          const destination = await locator(action.to, { timeoutMs });
+          let targetPosition;
+          if (action.effect === false && action.expected && !boundFrames.length && !action.target.deepRef && !action.to.deepRef) {
+            const node = await value.elementHandle({ timeout: timeoutMs });
+            try {
+              targetPosition = await destination.evaluate((to, from) => {
+                if (!from.isConnected || !from.parentElement || from.parentElement !== to.parentElement || from === to) return;
+                const a = from.getBoundingClientRect(), b = to.getBoundingClientRect();
+                if (from.tagName !== to.tagName || Math.abs(a.left - b.left) > 2 || Math.abs(a.width - b.width) > 2 ||
+                    Math.min(a.bottom, b.bottom) > Math.max(a.top, b.top) + 2 || to.clientHeight < 12) return;
+                // A moving list changes order at the midpoint. Stop well
+                // inside the destination, on the far side of that threshold.
+                return { x: to.clientWidth / 2, y: to.clientHeight * (b.top > a.top ? 0.78 : 0.22) };
+              }, node, { timeout: timeoutMs });
+            } finally { await node.dispose(); }
+          }
+          await native(() => value.dragTo(destination, { timeout: timeoutMs, targetPosition }));
+        }
         else if (action.type === 'upload') { await native(() => value.setInputFiles(action.value, { timeout: timeoutMs })); result = { uploadedFiles: Array.isArray(action.value) ? action.value.length : 1 }; }
         else if (action.type === 'upload-chooser') await native(async () => {
           const [chooser] = await Promise.all([page.waitForEvent('filechooser', { timeout: timeoutMs }), value.click({ timeout: timeoutMs })]);

@@ -19,6 +19,12 @@ test('real Chrome uses two raster verifications and refuses a repainted or inter
     await chromiumBrowser.close();
   });
   const clip = { x: 120, y: 100, width: 120, height: 90 };
+  // Fractional layout must not pick up the hover border of the next button.
+  await page.setContent('<canvas id="fractional" style="position:absolute;left:15.98px;top:50.25px;width:200px;height:100px"></canvas>');
+  const cropped = await tools.capture(page, { target: { selector: '#fractional' } });
+  assert.deepEqual([cropped.width, cropped.height], [200, 100]);
+  const explicit = await tools.capture(page, { clip: { x: 15.98, y: 50.25, width: 200, height: 100 } });
+  assert.deepEqual([explicit.width, explicit.height], [201, 101]);
   for (const [selector, change, errorCode] of [
     ['#area:hover #target', 'background: red', undefined],
     ['#area:hover #target', 'background: blue', 'STALE_CAPTURE_PAINT'],

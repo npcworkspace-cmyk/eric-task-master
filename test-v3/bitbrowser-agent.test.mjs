@@ -11,7 +11,7 @@ import { openBitBrowserTask } from '../src/runtime/bitbrowser-agent.mjs';
 import { createTaskService } from '../src/runtime/task-service.mjs';
 import { removeTestTree } from './test-fs.mjs';
 
-function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal = true, loseCreateReply = false, replace = false, alreadyOpen = false, lostCloseReply = false } = {}) {
+function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal = true, loseCreateReply = false, replace = false, alreadyOpen = false, lostCloseReply = false, lateTab = false } = {}) {
   const apiCalls = [];
   const cdpCalls = [];
   const connectCalls = [];
@@ -74,6 +74,10 @@ function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal
                   const target = targets.get(data.targetId);
                   if (!target || data.targetId === 'manual') assert.fail('attempt to close an unowned target');
                   target.state.closed = true;
+                  if (lateTab) {
+                    addTarget('late', 'https://example.com/new');
+                    ownerIds.set('late', owner);
+                  }
                   return { success: true };
                 }
                 assert.fail(`unexpected CDP call: ${method}`);
@@ -205,6 +209,14 @@ test('a replacement PID forbids window closure even if task tabs were cleaned', 
   assert.deepEqual(await task.close(), { tabClosed: true, windowClosed: false });
   await assert.rejects(task.context.close(), { code: 'BITBROWSER_RELEASE_UNCONFIRMED' });
   assert.equal(f.apiCalls.filter(({ url }) => url.endsWith('/browser/close')).length, 0);
+});
+
+test('a tab arriving during task-tab teardown prevents a vendor window close', async () => {
+  const f = fixture({ lateTab: true });
+  const task = await openBitBrowserTask(f.playwright, { profileId: 'key-1', ...f.options });
+  assert.deepEqual(await task.close(), { tabClosed: true, windowClosed: false });
+  assert.equal(f.targets.get('late').state.closed, false);
+  assert(!f.apiCalls.some(call => call.url.endsWith('/browser/close')));
 });
 
 test('a new unrelated tab prevents window closure without blocking cleanup of task-owned tabs', async () => {

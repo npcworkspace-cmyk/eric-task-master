@@ -327,6 +327,16 @@ export async function openBitBrowserTask(playwright, {
         try { foreign = collectOwnedPages(await listPages()); } catch { foreign = browser.isConnected(); }
       }
       const closed = await Promise.all([...tabs].map(([targetId, page]) => closeOwnedTab(targetId, page)));
+      // A user or extension can open another tab while our targets are
+      // closing. Never take a successful closeTarget ACK as proof of ownership
+      // of this new tab. Keep the window when the second inventory is unclear.
+      if (!foreign && startupPages && browser.isConnected()) {
+        try {
+          const remaining = await listPages();
+          foreign = remaining.some(({ targetId }) => !startupPages.has(targetId) && !tabs.has(targetId));
+          if (foreign && remaining.some(({ targetId }) => tabs.has(targetId))) closed.push(false);
+        } catch { foreign = browser.isConnected(); }
+      }
       const windowClosed = !foreign && await closeWindow(connection, ownedWindow);
       // A verified gone window cannot retain a live task tab. On failure only
       // detach the client; never use Playwright / CDP to close the window.

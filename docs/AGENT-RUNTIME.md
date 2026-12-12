@@ -63,6 +63,13 @@ An Agent can propose a changed locator under an existing rule by adding `replace
 
 ## Stronger real-time effects
 
+For a local-only interaction (`effect:false`), describe the intended result with an exact `expected` predicate. A slow repaint can use the remaining batch budget for readback without dispatching the action a second time. Keep external changes classified as effects: a missing acknowledgement is not permission to repeat them.
+
+- For a rendered option, prefer an exact semantic target and a positive selection check. Before a single pointer click the worker verifies the same option, its label, and the actual hit point before and after pointer movement. Re-observe if it moves, becomes disabled, or is covered.
+- To dismiss an animated modal, send an untargeted `Escape` with `expected: {selector: "#dialog", state: "hidden"}`. A bounded wait lets finite entrance transitions settle. Infinite spinners do not hold the key.
+- Verify a reorder by reading the complete intended sequence, not just the new first row. When a drag times out, inspect the list before deciding what remains to do.
+- On a busy desktop keep independent Profiles alive, but stagger page-heavy work at the caller. Start with two simultaneous navigations or complex widgets and increase only when measured receipts stay responsive. This is not an automatic global limit.
+
 For interactive performance, keep the CLI process open with `ops stream` when sending multiple short steps. Prefer exact semantic refs for visible controls and get a fresh scoped capture for pixel-only controls. A pixel click still verifies the original capture before reserving the action and again after pointer movement, immediately before dispatch; only the intermediate check can reuse the hit proof. Pointer movement or Canvas rendering can change what gets clicked even if the DOM appears unchanged.
 
 Current Managers check the server generation in the stream submission itself, without a separate health request per line. A replacement Manager still rejects an old stream; older Managers retain the per-line health check.

@@ -109,6 +109,23 @@ test('Windows runtime guard rejects a real live process and permits its exit', {
   await check();
 });
 
+test('Windows guard resamples transient unknown paths but never ignores a live or persistently unknown process', { skip: process.platform !== 'win32' }, async () => {
+  const guard = path.join(ROOT, 'src/lib/assert-runtime-idle.ps1').replaceAll("'", "''");
+  const probe = (mode) => execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', `
+    $global:sampleIndex=0
+    function Get-CimInstance {
+      $global:sampleIndex++
+      if ($global:sampleIndex -eq 1 -or '${mode}' -eq 'persistent') { [pscustomobject]@{ExecutablePath=$null} }
+      if ('${mode}' -eq 'occupied') { [pscustomobject]@{ExecutablePath='C:\\test-etm\\runtime\\node.exe'} }
+    }
+    & '${guard}' -AppRoot 'C:\\test-etm'
+    exit $LASTEXITCODE
+  `], { windowsHide: true, timeout: 20000 });
+  await probe('transient');
+  await assert.rejects(probe('occupied'), { code: 10 });
+  await assert.rejects(probe('persistent'), { code: 11 });
+});
+
 test('native installer smoke tests simulate stale v2 payload while preserving external state', async () => {
   const [windows, mac, linux] = await Promise.all([
     source('scripts/install/smoke-windows.ps1'),

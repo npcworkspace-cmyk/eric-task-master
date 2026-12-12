@@ -501,7 +501,14 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
     }
     const bounds = await locator.boundingBox({ timeout: 1500 });
     if (!bounds) throw toolError('CAPTURE_REGION_NOT_VISIBLE', 'The capture target is not displayed');
-    return bounds;
+    // A fractional Windows scale can report 15.999999 instead of 16.
+    // Rounding outwards would include a neighboring control's hover paint.
+    // Clip target captures to the rendered pixel edges; explicit clips keep
+    // their outward rounding. Never exclude a visible full target pixel.
+    const x = Math.round(bounds.x), y = Math.round(bounds.y);
+    const width = Math.round(bounds.x + bounds.width) - x;
+    const height = Math.round(bounds.y + bounds.height) - y;
+    return width && height ? { x, y, width, height } : bounds;
   }
   async function confirmVisualHit(page, entry, point, proof) {
     if (!entry.hitLayout || await hitLayoutDigest(page, entry.rect) !== entry.hitLayout) {

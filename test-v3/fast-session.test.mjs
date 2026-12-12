@@ -42,6 +42,41 @@ function harness(options = {}) {
   return { session, records, effects, browser, state, runtime, command, batch, control: (value) => onControl(value) };
 }
 
+test('a late local transition extends readback without repeating the action', async t => {
+  let changedAt;
+  const h = harness({
+    act: async () => { changedAt = performance.now() + 5250; },
+    browser: { condition: async predicate => predicate.selector === '#ready' && performance.now() >= changedAt }
+  });
+  t.after(() => h.session.dispose());
+  await h.session.execute(h.command('observe', {}));
+  const actions = [{ actionId: 'wait-once', type: 'click', target: { selector: '#go' },
+    effect: false, expected: { selector: '#ready', state: 'visible' } }];
+  const reply = await h.session.execute(h.batch({ timeoutMs: 9000, preconditions: [], verify: [], actions }));
+  assert.equal(reply.status, 'confirmed');
+  assert.equal(reply.result.actions[0].expectedMatched, true);
+  assert.deepEqual(h.effects, ['wait-once']);
+});
+
+test('a background click uses spare budget only when allowed; an explicit group deadline still wins', async t => {
+  const timeouts = [];
+  const h = harness({ browser: {
+    act: async (_action, ms) => timeouts.push(ms),
+    condition: async () => true
+  } });
+  t.after(() => h.session.dispose());
+  for (const [effect, timeoutMs] of [[false, 20000], [false, 4500], [true, 20000]]) {
+    await h.session.execute(h.command('observe', {}));
+    const actions = [{ actionId: 'click-' + timeouts.length, type: 'click', target: { selector: '#go' },
+      effect, expected: { selector: '#ready', state: 'visible' } }];
+    const r = await h.session.execute(h.batch({ timeoutMs, actions }));
+    assert.equal(r.status, 'confirmed', r.reason);
+  }
+  assert.ok(timeouts[0] > 10000 && timeouts[0] <= 18000);
+  assert.ok(timeouts[1] > 0 && timeouts[1] < 4500);
+  assert.equal(timeouts[2], 10000);
+});
+
 test('versioned commands reject oversized groups and missing safety conditions', () => {
   assert.throws(() => validateFastCommand({ schemaVersion: 1, commandId: 'c', kind: 'batch', payload: { actions: [] } }), { code: 'INVALID_COMMAND' });
 });
