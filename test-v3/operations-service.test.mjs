@@ -27,6 +27,34 @@ async function setup(t, options = {}) {
   return { service, stateDir, taskService, profileStore, tasks, resumes, controls, input, advance: (milliseconds) => { clock += milliseconds; } };
 }
 
+test('long natural language goals stay intact; only the task label is shortened', async t => {
+  const {service,input,taskService} = await setup(t);
+  const create = taskService.createOperation;
+  let label;
+  taskService.createOperation = body => { label=body.label; return create(body); };
+  const goal = 'X'.repeat(159)+'😀\n'+'Z'.repeat(100);
+  const op = await service.start({...input,goal});
+  assert.equal(label,'X'.repeat(159));
+  assert.equal(op.goal,goal);
+});
+
+test('exploration checks the resolved local Profile even for a saved default', async t => {
+  const {service,profileStore,tasks}=await setup(t);
+  profileStore.getDefault=async()=>({id:'managed',bitProfileId:'external'});
+  await assert.rejects(service.start({localExploration:true}),{code:'LOCAL_EXPLORATION_REQUIRED'});
+  assert.equal(tasks.size,0);
+});
+
+test('browse refuses an identity-bound session before reserving or waking a Worker', async t => {
+  const { service, input, resumes } = await setup(t);
+  const operation = await service.start(input);
+  await assert.rejects(service.command(operation.id, { kind: 'browse', payload: {
+    actions: [{ type: 'click', target: { selector: '#item' } }]
+  } }), { code: 'BROWSE_SCOPE_REQUIRED' });
+  assert.deepEqual(resumes, []);
+  assert.equal((await service.get(operation.id)).pending, null);
+});
+
 test('single-send admission and durable forward bind original action, identity, page and current authority', async (t) => {
   const { service, input } = await setup(t);
   const guard = jsonTransport('http://localhost:5555/api/config', { value: 'approved' });
@@ -142,6 +170,38 @@ async function waitForWake(condition) {
   while (!condition() && Date.now() < limit) await delay(15);
   assert.ok(condition(), 'expected Manager deadline wake did not happen');
 }
+
+test('a worker ending before handoff releases only its undelivered command and wakes the waiter', async t => {
+  const { service, resumes, tasks } = await setup(t);
+  const op = await service.start({ goal: 'Queued worker exits' });
+  const task = tasks.get(op.taskId);
+  task.state = 'queued';
+  const command = { commandId: 'before-ready', kind: 'tabs' };
+  await service.command(op.id, command);
+  const receipt = service.waitCommand(op.id, command.commandId, 2500);
+  Object.assign(task, { state: 'error', error: { code: 'TASK_START_FAILED', message: 'private startup detail' } });
+  await service.tick();
+  const reply = await receipt;
+  assert.equal(reply.status, 'stopped');
+  assert.equal(reply.reason, 'WORKER_ENDED_BEFORE_DISPATCH');
+  assert.deepEqual(reply.result.details, { dispatched: false, taskState: 'error', cause: 'TASK_START_FAILED' });
+  assert.equal(reply.pending, null);
+  assert.equal((await service.command(op.id, command)).reply.reason, reply.reason);
+  assert.equal(tasks.size, 1);
+  assert.equal(resumes.length, 0);
+});
+
+test('a delivered command is never turned into a pre-dispatch failure or sent twice', async t => {
+  const { service, tasks, resumes } = await setup(t);
+  const op = await service.start({ goal: 'Lost acknowledgement' });
+  const body = { commandId: 'already-sent', kind: 'observe' };
+  await service.command(op.id, body);
+  tasks.get(op.taskId).state = 'error';
+  await service.tick();
+  assert.equal((await service.command(op.id, body)).delivered, true);
+  assert.equal(resumes.length, 1);
+  assert.equal((await service.get(op.id)).pending, body.commandId);
+});
 
 test('automatic wake skips dormant sessions and delivered receipts, but retries an undelivered reservation', async (t) => {
   const { service, tasks, resumes } = await setup(t, { now: Date.now, tickMs: 20 });

@@ -15,6 +15,90 @@ const defaults = () => ({ version: 1, operations: [], actions: [], commands: [],
 async function directory(t) { const value = await mkdtemp(path.join(os.tmpdir(), 'etm-journal-faults-')); t.after(() => removeTestTree(value)); return value; }
 const open = async (root, options) => { const store = new OperationsJournalStore(path.join(root, 'operations.json'), defaults(), options); await store.init(); return store; };
 
+test('local projection retains the replay guard and shares only frozen confirmed local history', async t => {
+  const stateDir = await directory(t), store = await new OperationsStore({ stateDir }).init();
+  const createdAt = new Date().toISOString();
+  await store.update(data => {
+    data.operations.push({ id: 'op', taskId: 'task' });
+    data.actions = ['old','live','external','unknown'].map((actionId, i) => ({
+      operationId: 'op', commandId: actionId, actionId, createdAt,
+      status: i === 3 ? 'unknown' : 'confirmed', localReceipt: i !== 2, effect: i === 2,
+      verification: { memo: 'original' }
+    }));
+  });
+  const payload = { actionId:'old', kind:'click', effect:false, localReceipt:true };
+  const read = opts => store.readAuthorizationContext('task','live', { ...payload, ...opts });
+  assert.deepEqual((await read()).actions.map(a => a.actionId), ['old']);
+  assert.equal((await read({actionId:'missing'})).actions.length, 0);
+  for (const opts of [{kind:'social.reply'}, {kind:'ads.adjust'}, {effect:true}, {localReceipt:false}]) {
+    assert.equal((await read(opts)).actions.length, 4);
+  }
+  await store.update(data => {
+    const [old, ...mutable] = data.actions;
+    assert.throws(() => { old.verification.memo = 'changed'; }, TypeError);
+    for (const record of mutable) record.verification.memo = 'new';
+  }, {activeCommandId:'live'});
+  const restored = await (await new OperationsStore({stateDir}).init()).read();
+  assert.deepEqual(restored.actions.map(a=>a.verification.memo), ['original','new','new','new']);
+});
+
+test('effect transitions share only settled foreign history and preserve rollback and reconciliation', async t => {
+  const stateDir = await directory(t), store = await new OperationsStore({ stateDir }).init();
+  const createdAt = new Date().toISOString();
+  const options = { activeCommandId: 'live', shareConfirmedActions: true };
+  await store.update(data => {
+    data.actions = ['confirmed','confirmed','prepared','initiated','unknown','failed'].map((status, i) => ({
+      operationId: 'op', commandId: i === 1 ? 'live' : 'other', actionId: 'a' + i,
+      createdAt, status, effect: true, verification: { memo: 'original' }
+    }));
+  });
+  let prior;
+  await assert.rejects(store.update(({ actions }) => {
+    prior = actions[0];
+    assert.throws(() => { prior.verification.memo = 'overwrite'; }, TypeError);
+    for (const item of actions.slice(1)) item.verification.memo = 'discard';
+    throw new Error('abort transition');
+  }, options), /abort transition/);
+  await store.update(({ actions }) => {
+    assert.equal(actions[0], prior);
+    assert.ok(actions.every(item => item.verification.memo === 'original'));
+    actions[1].verification.memo = 'live';
+    actions[3].status = 'confirmed';
+  }, options);
+  await store.update(({ actions }) => { actions[0].verification.memo = 'reconciled'; });
+  const { actions } = await (await new OperationsStore({ stateDir }).init()).read();
+  assert.deepEqual(actions.map(a => a.verification.memo), ['reconciled','live','original','original','original','original']);
+  assert.equal(actions[3].status, 'confirmed');
+});
+
+test('single-command drafts share sealed history only; active, pending and general updates remain isolated', async t => {
+  const stateDir = await directory(t), store = await new OperationsStore({ stateDir }).init();
+  const at = new Date().toISOString();
+  await store.update(data => {
+    data.commands = ['old', 'active', 'pending', 'unknown'].map((commandId, index) => ({
+      commandId, createdAt: at, status: index < 2 ? 'confirmed' : commandId,
+      envelope: { payload: { text: 'original' } }, ...(index === 0 && { reply: { text: 'long'.repeat(1000) } })
+    }));
+  });
+  let retained;
+  await store.update(data => {
+    const [old, active, pending, unknown] = data.commands;
+    assert.ok(Object.isFrozen(old.envelope.payload) && Object.isFrozen(old.replyRef));
+    assert.throws(() => { old.envelope.payload.text = 'altered'; }, TypeError);
+    for (const record of [active, pending, unknown]) record.envelope.payload.text = 'token=fixture';
+    retained = active;
+  }, { activeCommandId: 'active' });
+  retained.envelope.payload.text = 'mutated after commit';
+  const first = await store.read();
+  assert.equal(first.commands[0].reply.text.length, 4000);
+  assert.equal(first.commands[0].envelope.payload.text, 'original');
+  for (const record of first.commands.slice(1)) assert.equal(record.envelope.payload.text, 'token=[REDACTED]');
+  await store.update(data => { data.commands[0].envelope.payload.text = 'generic edit'; });
+  const restored = await (await new OperationsStore({ stateDir }).init()).read();
+  assert.equal(restored.commands[0].envelope.payload.text, 'generic edit');
+  assert.equal(restored.commands[0].reply.text.length, 4000);
+});
+
 test('admission reserves each pending receipt without pausing work already in flight', async t => {
   const stateDir = await directory(t);
   const options = { stateDir, maxBytes: 300 * 1024 };

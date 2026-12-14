@@ -125,10 +125,11 @@ async function within(promise, ms) {
 }
 
 // Runs in Chromium. Return only bounded, sanitized plain data from the selected DOM.
-function collect(elements, { mode, fields, offset, maxRows, maxChars, rules, privateElements, address }) {
+function collect(elements, { mode, fields, offset, maxRows, maxChars, rules, privateElements, address, publicOnly }) {
   if (location.href !== address) return { error: 'STALE_EXTRACTION' };
   const redact = rules.map(({ source, flags, replacement }) => [new RegExp(source, flags), replacement]);
-  const excluded = `${privateElements},script,style,template,noscript,[hidden],[aria-hidden="true"]`;
+  const excluded = `${privateElements},script,style,template,noscript,[hidden],[aria-hidden="true"]` +
+    (publicOnly?',dialog,[role=dialog],[aria-modal=true],[role=alertdialog]':'');
   let truncated = false;
   const visible = node => !node.closest(excluded) && node.getClientRects().length > 0 && getComputedStyle(node).visibility === 'visible';
   const clean = (text, bound = 700) => {
@@ -151,7 +152,16 @@ function collect(elements, { mode, fields, offset, maxRows, maxChars, rules, pri
       length += part.length;
       pieces.push(part.nodeValue);
     }
-    return clean(pieces.join(''));
+    const text=clean(pieces.join(''));
+    // A verified heading read uses rendered text. Only adopt a provable CSS
+    // transform of the already-filtered heading, never arbitrary descendant text.
+    if(publicOnly && mode==='article' && /^H[1-6]$/u.test(node.tagName) && text && text.length<=160 &&
+       !/redacted|text omitted/iu.test(text) && !node.querySelector(excluded)) {
+      const transform=getComputedStyle(node).textTransform;
+      const expected=transform==='uppercase'?text.toUpperCase():transform==='lowercase'?text.toLowerCase():null;
+      if(expected && clean(node.innerText)===expected)return expected;
+    }
+    return text;
   };
   const attributeOf = (node, attribute) => {
     if (!node || !visible(node)) return null;
@@ -179,7 +189,16 @@ function collect(elements, { mode, fields, offset, maxRows, maxChars, rules, pri
   if (mode !== 'rows') {
     const visibleElements = elements.filter(visible);
     if (visibleElements.length !== 1) return { error: visibleElements.length ? 'AMBIGUOUS_EXTRACTION_SCOPE' : 'EXTRACTION_SCOPE_NOT_FOUND' };
-    const root = visibleElements[0];
+    let root = visibleElements[0];
+    // Prefer a single visible content landmark with a real title. A site
+    // logo in the global header can be an h1 too. Legacy scopes are exact.
+    if (publicOnly && mode === 'article' && root===document.body) {
+      const mains=Array.from(root.querySelectorAll('main,[role="main"]')).filter(visible);
+      if (mains.length===1 && Array.from(mains[0].querySelectorAll('h1,h2')).some(visible)) {
+        root=mains[0];
+        metadata.landmark='main';
+      }
+    }
     if (mode === 'table') {
       if (!root.matches('table,[role="table"],[role="grid"]')) return { error: 'EXTRACTION_SCOPE_NOT_TABLE' };
       metadata.caption = textOf(root.caption) || clean(root.getAttribute('aria-label')) || null;
@@ -192,10 +211,64 @@ function collect(elements, { mode, fields, offset, maxRows, maxChars, rules, pri
     } else {
       const heading = root.querySelector('h1,h2');
       metadata.title = textOf(heading) || null;
-      source = root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,blockquote,li');
-      if (!source.length) source = [root];
-      describe = node => ({ type: /^H[1-6]$/.test(node.tagName) ? 'heading' : 'text',
-        ...(/^H[1-6]$/.test(node.tagName) ? { level: Number(node.tagName[1]) } : {}), text: textOf(node) });
+      source = root.querySelectorAll(publicOnly ? 'h1,h2,h3,h4,h5,h6,p,blockquote,li,pre,dt,dd' :
+        'h1,h2,h3,h4,h5,h6,p,blockquote,li');
+      if (publicOnly && mode==='article') {
+        // Nested navigation and TOCs can consume hundreds of rows before
+        // the article. Keep ordinary lists and visible examples in DOM order.
+        if(source.length<=5000) source=Array.from(source).filter(n=>
+          !n.closest('nav,[role=navigation],footer,[role=contentinfo]') &&
+          !(n.tagName==='LI' && n.querySelector('li,pre,p')) &&
+          !(n.tagName==='LI' && n.querySelector('a') && n.textContent.trim()===n.querySelector('a').textContent.trim()));
+        // Find the content title before spending the row budget on a site menu.
+        // Keep the same order on every page of the bounded extraction.
+        const titles=Array.from(root.querySelectorAll('h1')).filter(h=>visible(h) &&
+          !h.closest('nav,footer,[role="navigation"],[role="contentinfo"]') && textOf(h));
+        if (!titles.length && metadata.landmark==='main') {
+          const outside=Array.from(document.querySelectorAll('h1')).filter(h=>visible(h) &&
+            !h.closest('nav,footer,[role="navigation"],[role="contentinfo"]') &&
+            textOf(h)?.length>1 && document.title.toLowerCase().includes(textOf(h).toLowerCase()));
+          if(outside.length===1 && !root.contains(outside[0]))titles.push(outside[0]);
+        }
+        if (titles.length && titles.length<=8 && source.length<5000) {
+          source=[...titles,...Array.from(source).filter(n=>!titles.includes(n))];
+          metadata.title=textOf(titles[0]);
+        }
+      }
+      if (!source.length && !(publicOnly && root.querySelector('h1,h2,h3,h4,h5,h6,p,blockquote,li,pre,dt,dd'))) source = [root];
+      // Bind evidence to the preceding section *within* its card/section,
+      // before pagination. Never borrow a title from the preceding card.
+      const sections=new WeakMap(), titles=new WeakMap();
+      if(publicOnly && source.length<=5000) {
+        const recent=new WeakMap();
+        for(const node of source) {
+          const owner=node.closest('article,section,li,[role="listitem"],[role="region"],[data-card],tr,details') || root;
+          if(/^H[1-6]$/.test(node.tagName)) {
+            if(!visible(node))continue;
+            if(node.tagName==='H1')recent.delete(owner);
+            else recent.set(owner,node);
+          } else if(node.tagName==='P' && owner.tagName==='LI' && node.parentElement===owner) {
+            recent.set(owner,node);
+          } else if(recent.has(owner)) {
+            const label=recent.get(owner);
+            if(label.tagName!=='P' || node.tagName==='PRE' && visible(label)) sections.set(node,label);
+          }
+        }
+      }
+      describe = node => {
+        const heading=/^H[1-6]$/.test(node.tagName);
+        const record={type:heading?'heading':'text',...(publicOnly && node.tagName==='PRE' && {example:true}),
+          ...(publicOnly && node.tagName==='H1' && node.closest('main,[role=main]') && {inMain:true}),
+          ...(heading && {level:Number(node.tagName[1])}),text:textOf(node)};
+        const label=sections.get(node);
+        if(label) {
+          if(!titles.has(label))titles.set(label,textOf(label));
+          const title=titles.get(label);
+          if(title && title.length<=120 && !/redacted|text omitted|[@<>]/iu.test(title) &&
+            (label.tagName!=='P' || /[:：]$/u.test(title))) record.section=title;
+        }
+        return record;
+      };
     }
   }
   const records = [];
@@ -311,23 +384,44 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
   const active = page => {
     if (disposed || !page || page.isClosed() || !isPageAllowed(page)) throw toolError('BROWSER_PAGE_UNAVAILABLE', 'Only the current authorized task page is available');
   };
+  const unwatch = (page, entry) => {
+    page.off('framenavigated', entry.navigate);
+    page.off('frameattached', entry.changed);
+    page.off('framedetached', entry.detached);
+    page.off('close', entry.close);
+  };
   const watch = page => {
     let entry = touched.get(page);
     if (!entry) {
+      active(page);
       entry = { epoch: 0, frameEpoch: 0, scopes: new Set(), navigate: frame => {
         entry.frameEpoch++;
         if (frame === page.mainFrame()) entry.epoch++;
       }, changed: () => { entry.frameEpoch++; } };
+      entry.detached = frame => { entry.scopes.delete(frame); entry.changed(); };
+      entry.close = () => {
+        unwatch(page, entry);
+        touched.delete(page);
+        entry.scopes.clear();
+        revoke(page);
+        const state = viewports.get(page);
+        viewports.delete(page);
+        state?.cdp?.detach().catch(() => {});
+      };
+      page.on('close', entry.close);
       page.on('framenavigated', entry.navigate);
       page.on('frameattached', entry.changed);
-      page.on('framedetached', entry.changed);
+      page.on('framedetached', entry.detached);
       touched.set(page, entry);
     }
     return entry;
   };
   const scene = async (page, { scope = page, ...options } = {}) => {
     const watcher = watch(page);
-    if (!options.cleanup) watcher.scopes.add(scope);
+    if (!options.cleanup) {
+      if (scope !== page && scope.isDetached?.()) throw toolError('STALE_CAPTURE', 'Frame detached before capture');
+      watcher.scopes.add(scope);
+    }
     const value = await scope.evaluate(pageScene, { key, seed: randomUUID(), cursorKey, privateElements: PRIVATE_ELEMENTS, embeddedElements: EMBEDDED_ELEMENTS, ownerMarker, ...options });
     return { ...value, navigationEpoch: watcher.epoch };
   };
@@ -335,7 +429,7 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
   const assertScene = (before, after) => {
     if (Object.keys(before).some(property => before[property] !== after[property])) throw toolError('STALE_CAPTURE', 'Page, layout or scroll changed; take a fresh capture');
   };
-  const imageOf = (page, { quality, clip, fullPage = false, native, frameId, format = 'jpeg' }) => {
+  const imageOf = (page, { quality, clip, fullPage = false, native, frameId, format = 'jpeg', timeout = 5000 }) => {
     const selector = `${PRIVATE_ELEMENTS},${EMBEDDED_ELEMENTS}`;
     const settings = format === 'jpeg' ? { quality } : {};
     const takeNative = async () => {
@@ -344,7 +438,7 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
       return Buffer.from(data, 'base64');
     };
     const shot = frameId ? () => maskedFrameImage(page, frameId, native ? takeNative : () => page.screenshot({
-      type: 'jpeg', quality, scale: 'css', caret: 'initial', timeout: 5000, clip
+      type: 'jpeg', quality, scale: 'css', caret: 'initial', timeout, clip
     })) : native ? async () => {
       const token = randomUUID();
       const mask = action => page.evaluate(nativeCaptureMask, { key, token, selector, action });
@@ -354,7 +448,7 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
         if (!await mask('verify')) throw toolError('CAPTURE_MASK_UNAVAILABLE', 'Private control masking changed during capture');
         return data;
       } finally { await mask('remove').catch(() => {}); }
-    } : () => page.screenshot({ type: format, ...settings, scale: 'css', caret: 'initial', timeout: 5000, fullPage,
+    } : () => page.screenshot({ type: format, ...settings, scale: 'css', caret: 'initial', timeout, fullPage,
       ...(clip ? { clip } : {}), mask: [page.locator(selector)], maskColor: '#292929' });
     const protectedShot = !frameId && frameTools ? async () => {
       await frameTools.assertVisualPrivacy(page, undefined, cursorKey);
@@ -485,6 +579,14 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
       return;
     }
     if (imageDigest(await imageOf(page, entry)) !== entry.digest) throw toolError('STALE_CAPTURE_PAINT', 'Captured frame content changed; take a fresh capture');
+    // A clipped raster temporarily changes Chrome's compositor surface. An
+    // OOPIF can still have valid DOM geometry while its input surface is
+    // being restored. Wait for the unmasked frame chain to paint *before*
+    // the final route/layout/hit check, never after it or by replaying input.
+    const scopes = frameChain(page, entry.frameId);
+    if (!(await Promise.all(scopes.map(scope => scope.evaluate(afterMaskPaint)))).every(Boolean)) {
+      throw toolError('CAPTURE_TARGET_MISMATCH', 'Could not verify a restored frame surface before input');
+    }
     const last = await check();
     active(page);
     if (watch(page).frameEpoch !== entry.frameEpoch || first !== last || entry.hits.has(cacheKey) && entry.hits.get(cacheKey) !== last) {
@@ -553,7 +655,45 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
     setCursorKey(value) { cursorKey = value; },
     setTargetResolver(value) { resolveTarget = value; },
     setCaptureWrapper(value) { captureWrapper = value; },
-    async extract(page, { mode, selector, fields = [], offset, maxRows, maxChars } = {}) {
+    // Only the one locked re-read following a title-only public article.
+    // No polling in the Manager, no renderer data returned. The subsequent
+    // extraction still rechecks the page and applies all privacy filters.
+    async waitForBody(page,url) {
+      active(page);
+      await page.evaluate(({url,privateElements})=>{
+        const root=document.querySelector('main,[role=main]') || document.body;
+        if(!root || location.href!==url)return;
+        const ready=()=>{
+          if(location.href!==url || !root.isConnected)return true;
+          const nodes=root.querySelectorAll('p,pre,blockquote,dt,dd,li');
+          for(let i=0;i<Math.min(100,nodes.length);i++){
+            const n=nodes[i];
+            if(!n.closest(privateElements+',nav,footer,[role=navigation],[aria-hidden=true],[hidden]') &&
+              n.getClientRects().length && n.textContent.trim().length>3)return true;
+          }
+          return false;
+        };
+        return new Promise(resolve=>{
+          let scheduled;
+          function finish(){
+            observer.disconnect();
+            clearTimeout(deadline);
+            clearTimeout(scheduled);
+            resolve();
+          }
+          const settle=()=>{
+            clearTimeout(scheduled);
+            scheduled=setTimeout(()=>{if(ready())finish();},175);
+          };
+          const observer=new MutationObserver(settle);
+          const deadline=setTimeout(finish,1800);
+          observer.observe(root,{childList:true,subtree:true,characterData:true});
+          settle();
+        });
+      },{url,privateElements:PRIVATE_ELEMENTS});
+      active(page);
+    },
+    async extract(page, { mode, selector, fields = [], offset, maxRows, maxChars, publicOnly } = {}) {
       active(page);
       if (!['rows', 'table', 'article'].includes(mode)) throw toolError('INVALID_PAGE_TOOL', 'Extraction mode must be rows, table or article');
       if (mode === 'rows') {
@@ -571,7 +711,7 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
         const watcher = watch(page), epoch = watcher.epoch;
         if (!selector && mode === 'article') selector = await page.locator('css=article:visible').count() ? 'article' : 'main,[role="main"]';
         const result = await page.locator(`css=${selector ?? 'table,[role="table"],[role="grid"]'}`).evaluateAll(collect,
-          { mode, fields, ...limits, privateElements: PRIVATE_ELEMENTS, rules: TEXT_RULES, address });
+          { mode, fields, ...limits, privateElements: PRIVATE_ELEMENTS, rules: TEXT_RULES, address, publicOnly });
         active(page);
         if (address !== page.url() || epoch !== watcher.epoch) throw toolError('STALE_EXTRACTION', 'The page changed during extraction');
         if (result.error) throw toolError(result.error, 'Extraction could not return an unambiguous bounded result');
@@ -588,8 +728,13 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
       if (reset && state) { await restore(page, state); viewports.delete(page); state = undefined; }
       else if (width !== undefined) {
         if (!state) {
+          watch(page);
           state = { original: page.viewportSize() };
-          if (!state.original) state.cdp = await page.context().newCDPSession(page);
+          if (!state.original) {
+            state.cdp = await page.context().newCDPSession(page);
+            try { active(page); }
+            catch (error) { await state.cdp.detach().catch(() => {}); throw error; }
+          }
           viewports.set(page, state);
         }
         if (state.cdp) await state.cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 0, mobile: false, dontSetVisibleSize: true });
@@ -641,7 +786,9 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
       const layout = fullPage || evidencePng ? null : route ? await frameLayout(route, rect) : await hitLayoutDigest(page, rect);
       if (route && !layout) throw toolError('CAPTURE_FRAME_UNSUPPORTED', 'Frame layout is too complex to bind to pixels safely');
       const image = await imageOf(page, { quality, clip: fullPage ? (native ? documentRect : undefined) : rect, fullPage, native, frameId,
-        format: evidencePng ? 'png' : 'jpeg' });
+        // Give a hidden renderer time to rasterize the initial image, never
+        // relax the two immediate pre-click checks or remove their masks.
+        timeout: 10000, format: evidencePng ? 'png' : 'jpeg' });
       active(page);
       assertScene(before, await scene(page));
       if (image.length > (evidencePng ? 5 * 1024 * 1024 : MAX_CAPTURE_BYTES)) throw toolError('CAPTURE_TOO_LARGE', 'Choose a smaller screenshot region or reduce JPEG quality');
@@ -656,6 +803,7 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
       if (route && after.signature !== route.signature) throw toolError('STALE_CAPTURE', 'Frame changed during capture');
       const stableLayout = layout && layout === (after ? await frameLayout(after, rect) : await hitLayoutDigest(page, rect)) ? layout : null;
       assertScene(before, await scene(page));
+      active(page);
       while (captures.size >= 12) captures.delete(captures.keys().next().value);
       const captureId = `capture_${randomUUID().replaceAll('-', '')}`;
       captures.set(captureId, { page, scene: before, rect, clip: rect, quality, native, frameId, frameSignature: route?.signature, frameEpoch,
@@ -753,10 +901,8 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
     async dispose() {
       disposed = true;
       captures.clear();
+      for (const [page, entry] of touched) unwatch(page, entry);
       await Promise.allSettled([...viewports].map(([page, state]) => restore(page, state)));
-      for (const [page, entry] of touched) {
-        page.off('framenavigated', entry.navigate); page.off('frameattached', entry.changed); page.off('framedetached', entry.changed);
-      }
       await Promise.allSettled([...touched].filter(([page]) => !page.isClosed()).flatMap(([page, entry]) =>
         [...entry.scopes].map(scope => scene(page, { scope, cleanup: true }))));
       viewports.clear(); touched.clear();

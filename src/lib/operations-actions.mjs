@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { normalizeBrowseOutcome } from './operations-outcome.mjs';
 
 // Shared by the Manager, worker and offline schema. Host/model integrations do
 // not get a different action vocabulary or a different permission default.
 export const MAX_BATCH_ACTIONS = 16;
 export const ACTION_TYPES = Object.freeze(['navigate', 'back', 'forward', 'reload', 'new-tab', 'close-tab', 'click', 'hover', 'fill', 'type', 'key', 'select', 'set-checked', 'scroll', 'drag', 'upload', 'upload-chooser', 'drop-files', 'paste-image', 'paste-content', 'download', 'read', 'read-selection', 'locate', 'wait']);
 export const VERIFICATION_COMMANDS = Object.freeze(['verification-request', 'verification-status', 'verification-wait', 'verification-handback']);
-export const AGENT_PAGE_COMMANDS = Object.freeze(['find', 'prepare', 'capture', 'viewport', 'extract', 'frames', 'network-start', 'network-read', 'network-wait', 'network-stop', ...VERIFICATION_COMMANDS]);
+export const AGENT_PAGE_COMMANDS = Object.freeze(['find', 'probe', 'plan', 'prepare', 'capture', 'viewport', 'extract', 'frames', 'network-start', 'network-read', 'network-wait', 'network-stop', ...VERIFICATION_COMMANDS]);
 const LOCAL_ACTIONS = new Set(['navigate', 'back', 'forward', 'reload', 'new-tab', 'close-tab', 'hover', 'scroll', 'download', 'read', 'read-selection', 'locate', 'wait']);
 
 export function actionHasEffect(action) {
@@ -75,6 +76,9 @@ export function validateDropFilesAction(action) {
 // Static input rules are shared by Manager admission and Worker dispatch.
 // Live page, Profile and authority checks remain with each caller.
 export function validateAgentActionShape(action) {
+  if (action?.type === 'key' && (typeof action.value !== 'string' || !action.value.length)) {
+    throw Object.assign(new Error('Use {type:"key", target:{...}, value:"Escape"}; key names belong in value.'), { code: 'INVALID_ACTION', statusCode: 400 });
+  }
   validateAgentTableAction(action);
   if (action?.type === 'drop-files') validateDropFilesAction(action);
   if (action?.type === 'paste-content') validatePasteContent(action);
@@ -91,12 +95,33 @@ export function normalizeOperationsCommand(value = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
   const commandId = value.commandId || `cmd_${randomUUID().replaceAll('-', '')}`;
   const command = { ...value, schemaVersion: value.schemaVersion ?? 1, commandId, payload: { ...value.payload } };
+  // Only the Agent can declare a public browsing intent. Never guess from link
+  // text, a site lesson or the task goal. Keep ordinary batch defaults intact.
+  const browsing = command.kind === 'browse';
+  if (browsing) {
+    command.kind = 'batch';
+    command.payload.browse = true;
+  }
   if (command.kind === 'batch') {
+    if (command.payload.browse === true && command.payload.businessRecord !== undefined) {
+      throw Object.assign(new Error('Browsing commands cannot record business results.'), { code: 'INVALID_BROWSE_ACTION', statusCode: 400 });
+    }
     const prefix = createHash('sha256').update(commandId).digest('hex').slice(0, 24);
     command.payload.preconditions ??= [];
     command.payload.stopConditions ??= [];
     command.payload.verify ??= [];
-    if (Array.isArray(command.payload.actions)) command.payload.actions = command.payload.actions.map((action, index) => ({ ...action, actionId: action.actionId || `action_${prefix}_${index + 1}`, effect: actionHasEffect(action) }));
+    if (Array.isArray(command.payload.actions)) command.payload.actions = command.payload.actions.map((action, index) => {
+      if (command.payload.browse === true) {
+        if (!action || !['click', 'hover', 'scroll', 'fill', 'select', 'key', 'read', 'locate', 'wait', 'navigate', 'new-tab', 'back', 'forward'].includes(action.type) ||
+            (!browsing || action.effect !== undefined) && action.effect !== false || action.kind !== undefined && action.kind !== action.type ||
+            ['preflightId', 'dialog', 'interaction', 'transport', 'evidence', 'businessKey', 'proposed', 'strategy'].some(key => action[key] !== undefined) ||
+            action.target?.x !== undefined || action.type === 'key' && !action.target) {
+          throw Object.assign(new Error('Browsing requires local page actions only. Keep submissions and guarded actions in a regular batch.'), { code: 'INVALID_BROWSE_ACTION', statusCode: 400 });
+        }
+      }
+      return { ...action, actionId: action.actionId || `action_${prefix}_${index + 1}`, effect: command.payload.browse === true ? false : actionHasEffect(action) };
+    });
+    if (command.payload.outcome !== undefined) command.payload.outcome = normalizeBrowseOutcome(command.payload);
   }
   return command;
 }

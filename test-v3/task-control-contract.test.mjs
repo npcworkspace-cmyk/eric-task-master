@@ -102,6 +102,61 @@ async function waitingTask(env) {
   return { task, worker };
 }
 
+test('live diagnostics retain a contiguous tail and expose cursor gaps, preserving verification waits', async t => {
+  const samples = [];
+  const env = await fixture(t, { runtimeMetrics: { record: (key, ms) => samples.push({ key, ms }) } });
+  const task = await env.service.createOperation({ profileId: env.profile.id });
+  await env.service.get(task.id);
+  const worker = env.workers[0];
+  for (let i = 0; i < 44; i++) {
+    const id = 'waiting-' + i;
+    worker.emit('message', { type: 'waiting', waiting: { id, reason:'operations-command' } });
+    await env.service.resume(task.id, null, { waitId:id });
+  }
+  const tail = await env.service.events(task.id);
+  assert.equal(tail.truncated, true);
+  assert.equal(tail.events.length, 128);
+  assert.equal(tail.nextAfter, tail.task.eventSequence);
+  assert.deepEqual(tail.events.map(e => e.sequence), Array.from({length:128}, (_, i) => tail.nextAfter - 127 + i));
+  const after = tail.events[0].sequence - 1;
+  assert.equal((await env.service.events(task.id, { after })).truncated, false);
+  assert.equal((await env.service.events(task.id, { after: after - 1 })).truncated, true);
+  const file = await readFile(path.join(env.root, 'tasks', 'tasks.json'), 'utf8');
+  assert.equal(file.trim().split('\n').length, 1);
+  assert.deepEqual(JSON.parse(file).tasks[0].events.map(e => e.sequence), tail.events.map(e => e.sequence));
+  assert.ok(samples.every(({ ms }) => Number.isFinite(ms) && ms >= 0));
+  for (const key of ['snapshot', 'taskQueue']) assert.ok(samples.filter(s => s.key === key).length >= 132);
+  worker.emit('message', { type:'waiting', waiting:{ id:'verify', reason:'verification' } });
+  worker.emit('message', { type:'event', event:{ type:'verification.probe', waitId:'verify', probeId:'p1' } });
+  const waiting = await env.service.events(task.id, { after });
+  assert.equal(waiting.truncated, false);
+  assert.equal(waiting.task.waiting.probeId, 'p1');
+  assert.equal(waiting.events.at(-1).data.type,'verification.probe');
+});
+
+test('script history and recovered fast operations retain the original event window', async t => {
+  const env = await fixture(t);
+  const task = await env.service.create(env.body);
+  await env.service.get(task.id);
+  const worker = env.workers[0];
+  for (let i = 0; i < 132; i++) worker.emit('message', { type:'event', event:{ type:'test', i } });
+  worker.finish();
+  const history = await env.service.events(task.id);
+  assert.equal(history.task.state, 'finished');
+  assert.equal(history.truncated, false);
+  assert.ok(history.events.length > 128);
+  const stateDir = path.join(env.root, 'previous');
+  const data = JSON.parse(await readFile(path.join(env.root, 'tasks', 'tasks.json'), 'utf8'));
+  data.tasks[0].builtin = 'fast-operations';
+  await new JsonStore(path.join(stateDir, 'tasks.json'), data).init();
+  const recovered = createTaskService({ stateDir, profileStore:env.profileStore });
+  try {
+    const tail = await recovered.events(task.id);
+    assert.equal(tail.truncated, false);
+    assert.deepEqual(tail.events, history.events);
+  } finally { await recovered.close(); }
+});
+
 test('request keys admit one task across concurrent, sequential and completed-task retries', async (t) => {
   const env = await fixture(t);
   const body = { ...env.body, requestKey: 'contract:submission', input: { a: 1, b: 2 } };
@@ -245,11 +300,14 @@ test('the existing reaper completes containment and releases the Profile after a
   // Advance the real reaper callback once after its failed attempt settles.
   // A 10 ms wall-clock interval floods a slow CI filesystem with lease reads.
   t.mock.timers.enable({ apis: ['setInterval'] });
-  const env = await fixture(t, { reaperIntervalMs: 10 });
+  const snapshots = [];
+  const env = await fixture(t, { reaperIntervalMs: 10,
+    runtimeMetrics:{ record(key, ms) { if (key === 'snapshot') snapshots.push(ms); } } });
   const task = await env.service.create(env.body);
   await env.service.get(task.id);
   const worker = env.workers[0];
   const replace = JsonStore.prototype.replace;
+  snapshots.length = 0;
   let failures = 0;
   let failedAttempt;
   const outageObserved = new Promise((resolve) => { failedAttempt = resolve; });
@@ -271,6 +329,7 @@ test('the existing reaper completes containment and releases the Profile after a
       (async () => {
         await outageObserved;
         await nextTurn();
+        assert.equal(snapshots.length, 2, 'both failed snapshot attempts must be timed');
         assert.equal(worker.messages.filter((message) => message.type === 'stop').length, 0);
         t.mock.timers.tick(10);
         await exited;

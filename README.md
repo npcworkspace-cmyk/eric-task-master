@@ -4,7 +4,7 @@
 
 # Eric Task Master
 
-The supported baseline has been restored to **3.1.11**: write a small `.mjs` task, run it through the CLI, and follow its progress and results. This version does **not** include the `ops / operations` mode introduced in 3.2.0. Start new deployments from [Latest](https://github.com/npcworkspace-cmyk/eric-task-master/releases/latest) and use the matching 3.1.11 runtime and Skill; later versions remain available only as release history.
+This source tree supports [live Agent control, batch collection, Site Skills and BitBrowser](docs/AGENT-RUNTIME.md) alongside standalone `.mjs` tasks. [Latest](https://github.com/npcworkspace-cmyk/eric-task-master/releases/latest) is a separate packaged build. Use its matching Skill. If `taskmaster --help` does not list `ops`, the installed runtime supports scripts only; copying a newer Skill does not upgrade the runtime.
 
 **Keep the task running after the Agent leaves the chat.**
 

@@ -1,13 +1,17 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { OperationsStore, operationId, safeOperationsValue } from '../lib/operations-store.mjs';
+import { createRuntimeMetrics } from './runtime-metrics.mjs';
 import { assertAuthorized, fingerprint, opsError, selectMode, validateAuthorization, operationAuthorization } from '../lib/operations-contracts.mjs';
 import { actionHasEffect, MAX_BATCH_ACTIONS, normalizeOperationsCommand, sameDocument, validateAgentActionShape, AGENT_PAGE_COMMANDS } from '../lib/operations-actions.mjs';
 import { scheduleDue, validateSchedule } from '../lib/operations-scheduler.mjs';
 import { dispatchHost } from '../lib/host-dispatch.mjs';
 import { validateTransport } from './single-send-transport.mjs';
+import { normalizeGoalPlan } from './agent-goal.mjs';
 import { compactOperationsReply } from '../lib/operations-reply.mjs';
-import { hashSiteSkillName } from '../lib/agent-site-skills.mjs';
+import { hashSiteSkillName, siteSkillReadTemplate, siteSkillRoute } from '../lib/agent-site-skills.mjs';
+import { createApproachTracker, contiguousApproaches } from '../lib/agent-approach.mjs';
+import { inferReadPath } from '../lib/agent-review-path.mjs';
 
 const READ_KINDS = new Set(['observe', 'wait', 'screenshot', 'tabs', 'select-tab', 'reconcile', ...AGENT_PAGE_COMMANDS]);
 const POSSIBLE_WRITE = new Set(['click', 'fill', 'type', 'key', 'select', 'set-checked', 'drag', 'upload', 'upload-chooser', 'drop-files', 'paste-image', 'paste-content']);
@@ -46,6 +50,7 @@ const commandReceiptInfo = (item) => ({ commandId: item.commandId, status: item.
   ...(Object.hasOwn(item, 'reply') ? { reply: item.reply } : {}), ...(Object.hasOwn(item, 'replyRef') ? { replyRef: item.replyRef } : {}) });
 function operationInfo(operation) {
   return { id: operation.id, taskId: operation.taskId, status: operation.status, mode: operation.mode,
+    ...(operation.profileDispatch ? { profileDispatch: operation.profileDispatch } : {}),
     browserSelection: operation.browserSelection ? { kind: operation.browserSelection.kind, profileId: operation.browserSelection.profileId, provider: operation.browserSelection.provider } : undefined,
     ...(operation.profileName ? { profileName: operation.profileName } : {}),
     cursorEnabled: operation.cursorEnabled ?? operation.mode === 'operations', cursorApplyState: operation.cursorApplyState || 'initial',
@@ -124,18 +129,28 @@ function receiptReadError(error, id, record, context = {}) {
   return error;
 }
 
-export async function createOperationsService({ stateDir, taskService, profileStore, now = Date.now, tickMs = 500, hostDispatch = dispatchHost, storeOptions = {} }) {
-  const store = await new OperationsStore({ stateDir: path.join(stateDir, 'operations'), now, ...storeOptions }).init();
+function goalLabel(goal) {
+  return String(goal || '').replace(/[\p{Cc}]+/gu, ' ').trim().slice(0,160).replace(/[\uD800-\uDBFF]$/u,'');
+}
+export async function createOperationsService({ stateDir, taskService, profileStore, now = Date.now, tickMs = 500, hostDispatch = dispatchHost, storeOptions = {}, onBrowseReceipt, shortcutTarget, runtimeMetrics = createRuntimeMetrics() }) {
+  const store = await new OperationsStore({ stateDir: path.join(stateDir, 'operations'), now, ...storeOptions,
+    journalOptions:{ ...storeOptions.journalOptions, runtimeMetrics } }).init();
   await store.recover();
   let closed = false; let ticking = false; let tickFinished = Promise.resolve(); let finishTick = () => {};
   let timer, nextTimerAt = Infinity, ipcRetryAt = Infinity, wakeRevision = 0;
   let scheduledWake = { revision: 0, deadline: Infinity, retryIPC: false };
-  const dispatching = new Set(); const redispatch = new Set(); const listeners = new Set();
+  const dispatching = new Set(); const redispatch = new Set(); const listeners = new Map();
+  const poolStarts = new Set();
+  const cancelPoolStarts = () => { for (const controller of poolStarts) controller.abort(); };
   store.onCapacity = async (paused) => {
     try { for (const operation of paused) await taskService.operationControl?.(operation.taskId, { action: 'pause', reason: 'OPERATIONS_STORAGE_LIMIT' }); }
     finally { if (!closed) await refreshWake().catch(() => {}); }
   };
-  const notify = () => { for (const listener of listeners) listener(); };
+  // Only wake the owning operation and unscoped event listeners. Shutdown
+  // and fencing still wake every waiter, regardless of ownership.
+  const notify = id => {
+    for (const [listener, owner] of listeners) if (!id || !owner || owner === id) listener();
+  };
   function addEvent(data, operation, value) {
     const dedupeKey = String(value.dedupeKey || `${value.type}:${value.commandId || ''}`);
     const previous = data.events.find((event) => event.operationId === operation.id && event.dedupeKey === dedupeKey && event.state !== 'handled');
@@ -145,7 +160,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       type: value.type || 'decision', priority: value.priority || 'normal', createdAt: timestamp(now),
       expiresAt: value.expiresAt || operation.authorization.expiresAt, state: 'pending', attempts: 0,
       summary: String(value.summary || value.type || 'Decision required').slice(0, 2000), nextAttemptAt: now() };
-    data.events.push(event); notify(); return event;
+    data.events.push(event); notify(operation.id); return event;
   }
   function checkBudget(operation, { host = false, admission = false } = {}) {
     const limits = operation.budgets;
@@ -179,6 +194,15 @@ export async function createOperationsService({ stateDir, taskService, profileSt
         actions: commandId || compact ? actions.filter(unresolved).map(unresolvedInfo) : actions,
         records: commandId || compact ? [] : data.records.filter((item) => item.operationId === id), storageFailure: data.storageFailure,
         completedActionCount: actions.filter((item) => !['initiated', 'unknown'].includes(item.status)).length,
+        ...(commandId && !compact && operation.localExploration && { exploration: {
+          directory:selected[0]?.envelope?.kind==='find' && selected[0].envelope.payload?.directory===true,
+          clicks:commands.filter(c=>c.envelope?.payload?.actions?.some(a=>a.type==='click')).length,
+          current:operation.currentStep===commandId && commands.at(-1)?.commandId===commandId,
+          authorized:operation.authorization.scope==='profile' && operation.browserSelection.provider==='chrome' &&
+            operation.authorization.version===1 && operation.authorization.origins.length===1 &&
+            !operation.identity && !operation.verificationLock && !operation.authorization.revokedAt,
+          origin:operation.authorization.origins[0], count:commands.length
+        }}),
         otherCommandCount: commands.length - selected.length,
         businessRecordCount: data.records.filter((item) => item.operationId === id).length };
     });
@@ -194,7 +218,9 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     if (commandId) {
       const command = data.commands[0];
       if (!command) throw opsError('COMMAND_NOT_FOUND', 'Command was not found', 404);
-      const result = { id, taskId: operation.taskId, ...(!compact ? { goal: operation.goal } : {}), status: operation.status, mode: operation.mode, cursorEnabled: operation.cursorEnabled ?? operation.mode === 'operations',
+      const result = { id, taskId: operation.taskId, ...(!compact ? { goal: operation.goal } : {}),
+        ...(data.exploration && {exploration:data.exploration}),
+        status: operation.status, mode: operation.mode, cursorEnabled: operation.cursorEnabled ?? operation.mode === 'operations',
         ...(compact ? { browserSelection: operation.browserSelection, authorizationScope: operation.authorizationScope, authorizationLimits: operation.authorizationLimits,
           ...(operation.profileName ? { profileName: operation.profileName } : {}) } : {}),
         cursorApplyState: operation.cursorApplyState || 'initial', cursorRequested: operation.cursorRequested ?? operation.cursorEnabled ?? operation.mode === 'operations', manualLock: operation.manualLock,
@@ -229,6 +255,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
         const latest = last.get(op.id);
         const blocked = data.storageFailure || op.authorization.revokedAt || Date.parse(op.authorization.expiresAt) <= now();
         return { id: op.id, taskId: op.taskId, profileId: op.browserSelection.profileId, provider: op.browserSelection.provider,
+          ...(op.profileDispatch ? { profileDispatch: op.profileDispatch } : {}),
           profileName: op.profileName, goal: (op.goal || '').slice(0, 160), status: op.status, updatedAt: op.updatedAt,
           lastCommandId: latest?.commandId ?? null, lastStatus: latest?.status ?? null, pending: op.pending,
           ...(op.collectionBlocked && { collectionBlocked: op.collectionBlocked }),
@@ -248,10 +275,40 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     }));
     return snapshot;
   }
-  async function start(body = {}, { detail = 'full' } = {}) {
+  async function start(body = {}, { detail = 'full', signal } = {}) {
     operationsReplyDetail(detail);
     if (closed) throw opsError('OPERATIONS_CLOSED', 'Operations service is closing', 503);
+    if (body.commandLimit !== undefined && (!Number.isSafeInteger(body.commandLimit) || body.commandLimit < 1 || body.commandLimit > 100)) {
+      throw opsError('INVALID_COMMAND', 'commandLimit must be an integer from 1 to 100');
+    }
     const browserSelection = body.browserSelection;
+    if (body.profilePool !== undefined) {
+      if (body.profileId !== undefined || body.profile !== undefined || browserSelection !== undefined) {
+        throw opsError('PROFILE_SELECTION_CONFLICT', 'Use either a fixed Profile or an authorized local Profile pool');
+      }
+      if (body.identity != null || body.authorization?.accountId != null || body.authorization?.scope != null && body.authorization.scope !== 'profile' ||
+          body.siteSkillScope === 'public' || body.businessContext != null || body.businessKind != null && body.businessKind !== 'general' ||
+          body.singleSendTransport || body.effectPolicy === 'prepared' || body.hostAdapter || body.schedule) {
+        throw opsError('PROFILE_POOL_SCOPE', 'Use a fixed Profile for account-bound work, effects, scheduled jobs or public learning');
+      }
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      if (signal?.aborted) cancel();
+      else signal?.addEventListener('abort', cancel, { once: true });
+      poolStarts.add(controller);
+      let reservation, result;
+      try {
+        reservation = await taskService.reserveProfilePool(body.profilePool, body.profileWaitMs, controller.signal);
+        if (closed || controller.signal.aborted) throw opsError('PROFILE_POOL_CANCELLED', 'Profile selection cancelled', 409);
+        result = await startOnProfile(body, detail, reservation.profile, reservation.profileDispatch);
+        return result;
+      } finally {
+        poolStarts.delete(controller);
+        signal?.removeEventListener('abort', cancel);
+        reservation?.release(result?.taskId);
+      }
+    }
+    if (body.profileWaitMs !== undefined) throw opsError('INVALID_PROFILE_POOL', 'profileWaitMs requires profilePool');
     if (browserSelection && browserSelection.kind !== 'profile') throw opsError('INVALID_BROWSER_SELECTION', 'Task Master uses its own Profiles; select profileId or use the saved default');
     if (new Set([body.profileId, body.profile, browserSelection?.profileId].filter((value) => value != null)).size > 1) {
       throw opsError('PROFILE_SELECTION_CONFLICT', 'Conflicting Profile selections; choose exactly one Profile');
@@ -259,11 +316,22 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     const profileIdentifier = body.profileId || body.profile || browserSelection?.profileId;
     const profile = profileIdentifier ? await profileStore.get(profileIdentifier) : await profileStore.getDefault?.();
     if (!profile) throw opsError('DEFAULT_PROFILE_REQUIRED', 'Choose an existing Task Master Profile or set its default in the Dashboard', 409);
+    return startOnProfile(body, detail, profile);
+  }
+  async function startOnProfile(body, detail, profile, profileDispatch) {
+    if (body.localExploration === true && profile.bitProfileId) {
+      throw opsError('LOCAL_EXPLORATION_REQUIRED', 'Information exploration requires a local Chrome Profile');
+    }
     const authorization = operationAuthorization(body.authorization, profile.id, now());
     if (body.effectPolicy !== undefined && !['standard', 'prepared'].includes(body.effectPolicy)) {
       throw opsError('INVALID_EFFECT_POLICY', 'The effect policy is standard or prepared');
     }
     const siteSkillScope = body.siteSkillScope ?? 'private';
+    if (body.autoLearn !== undefined && (typeof body.autoLearn !== 'boolean' ||
+        body.autoLearn && (siteSkillScope !== 'private' || authorization.scope !== 'profile' || body.identity ||
+          body.businessKind && body.businessKind !== 'general'))) {
+      throw opsError('INVALID_AUTO_LEARN', 'Automatic learning is a boolean for private general Profile reads only');
+    }
     if (!['private', 'public'].includes(siteSkillScope)) throw opsError('INVALID_SITE_SKILL_SCOPE', 'Site Skill scope must be public or private');
     if (siteSkillScope === 'public' && (authorization.origins.includes('*') ||
         authorization.allowedActions.some((type) => !['navigate', 'read', 'locate', 'wait', 'scroll', 'new-tab', 'close-tab', 'back', 'forward', 'reload'].includes(type)))) {
@@ -277,16 +345,25 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     if (body.showCursor !== undefined && typeof body.showCursor !== 'boolean') throw opsError('INVALID_CURSOR_PREFERENCE', 'showCursor must be a boolean');
     if (body.singleSendTransport !== undefined && typeof body.singleSendTransport !== 'boolean') throw opsError('INVALID_TRANSPORT_POLICY', 'singleSendTransport must be an explicit boolean');
     const operation = { id: operationId(), taskId: null, goal: String(body.goal || '').slice(0, 2000), businessKind: body.businessKind || 'general',
+      ...(body.autoLearn && { autoLearn:true }),
+      ...(body.localExploration===true && { localExploration:true }),
       browserSelection: { kind: 'profile', profileId: profile.id, provider: profile.bitProfileId ? 'bitbrowser' : 'chrome' },
+      ...(profileDispatch ? { profileDispatch } : {}),
       ...(profile.name ? { profileName: profile.name } : {}), authorization, ...selected, siteSkillScope, modePolicy: profile.modePolicy || 'auto', manualLock: false,
       currentStep: null, completedActionIds: [], pending: null, nextTrigger: null, decisionSummary: '', status: 'running',
       budgets, counters: { runs: 0, hostCalls: 0, inputTokens: null, outputTokens: null, cost: null, retries: 0 },
       cursorEnabled: body.showCursor ?? selected.mode === 'operations', singleSendTransport: body.singleSendTransport === true,
       identity: body.identity || null, runtimeOptions: { effectPolicy: body.effectPolicy || 'standard', singleSendTransport: body.singleSendTransport === true, businessContext: body.businessContext, commandLimit: body.commandLimit, safetyConditions: body.safetyConditions, ...(body.showCursor === undefined ? {} : { showCursor: body.showCursor }) },
       schedule: validateSchedule(body.schedule), hostAdapter: body.hostAdapter || null, createdAt: timestamp(now), updatedAt: timestamp(now) };
+    if (shortcutTarget && operation.localExploration && operation.autoLearn && operation.goal.trim() &&
+        typeof body.explorationStart==='string' && URL.canParse(body.explorationStart) &&
+        authorization.origins.length===1 && authorization.origins[0]===new URL(body.explorationStart).origin) {
+      const target=await shortcutTarget(profile.id,operation.goal,body.explorationStart).catch(()=>null);
+      if (target) operation.runtimeOptions.shortcut=target;
+    }
     await store.update((data) => { data.operations.push(operation); });
     try {
-      const task = await taskService.createOperation({ profileId: profile.id, label: body.label || body.goal || 'Operations session',
+      const task = await taskService.createOperation({ profileId: profile.id, label: body.label || goalLabel(operation.goal) || 'Operations session',
         input: { ...operation.runtimeOptions, showCursor: operation.cursorEnabled, operationId: operation.id, businessKind: operation.businessKind, authorization, identity: operation.identity, browserSelection: operation.browserSelection, mode: operation.mode, initialUrl: body.initialUrl },
         mode: operation.mode, modeReason: operation.reason, outputBudget: body.outputBudget || {}, timeoutMs: body.timeoutMs ?? null });
       const stoppedDuringStart = await update((data) => {
@@ -305,7 +382,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 30000) throw opsError('INVALID_COMMAND_WAIT', 'Command wait must be 0-30000 milliseconds');
     const deadline = Date.now() + waitMs;
     const read = () => store.project((data) => {
-      const operation = find(data, id), command = data.commands.find((item) => item.operationId === id && item.commandId === commandId);
+      const operation = find(data, id), command = store.findCommand(data, id, commandId);
       if (!command) throw opsError('COMMAND_NOT_FOUND', 'Command was not found', 404);
       return { taskId: operation.taskId, status: operation.status, pending: operation.pending, pauseReason: operation.pauseReason || null,
         storageFailure: data.storageFailure || null, manualLock: operation.manualLock,
@@ -313,13 +390,16 @@ export async function createOperationsService({ stateDir, taskService, profileSt
         unresolvedActions: data.actions.filter((item) => item.operationId === id && unresolved(item)).map(unresolvedInfo) };
     });
     let snapshot = await read();
-    while (!snapshot.command.reply && !snapshot.command.replyRef && !closed && Date.now() < deadline) {
+    while (snapshot.command.status === 'pending' && !snapshot.command.reply && !snapshot.command.replyRef && !closed && Date.now() < deadline) {
       await new Promise((resolve) => {
         const done = () => { clearTimeout(timer); listeners.delete(done); resolve(); };
         const timer = setTimeout(done, Math.max(1, deadline - Date.now()));
-        listeners.add(done);
+        listeners.set(done, id);
         // A result can commit between the read above and listener registration.
-        void store.project((data) => data.commands.some((item) => item.operationId === id && item.commandId === commandId && (item.reply || item.replyRef))).then((replied) => { if (replied) done(); }, done);
+        void store.project(data => {
+          const item = store.findCommand(data, id, commandId);
+          return !item || item.status !== 'pending' || Boolean(item.reply || item.replyRef);
+        }).then(replied => { if (replied || closed) done(); }, done);
       });
       snapshot = await read();
     }
@@ -352,6 +432,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       body = { ...body }; delete body.sessionGuard;
     }
     body = normalizeOperationsCommand(body);
+    if (body?.kind === 'plan') body.payload = normalizeGoalPlan(body.payload);
     if (!body || typeof body !== 'object') throw opsError('INVALID_COMMAND', 'Command must be a JSON object');
     if (!/^[A-Za-z0-9._:-]{1,160}$/u.test(body.commandId || '')) throw opsError('INVALID_COMMAND_ID', 'A stable commandId is required');
     if (![...READ_KINDS, 'batch', 'control'].includes(body.kind) || Buffer.byteLength(JSON.stringify(body)) > 128 * 1024) throw opsError('INVALID_COMMAND', 'Unknown or oversized command');
@@ -367,12 +448,17 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     const candidateTaskId = await store.project((data) => find(data, id).taskId);
     const candidateTask = candidateTaskId && typeof taskService.get === 'function' ? await taskService.get(candidateTaskId).catch(() => null) : null;
     const candidateWaiting = candidateTask?.state === 'waiting' && candidateTask.waiting?.reason === 'operations-command' && typeof candidateTask.waiting.id === 'string';
-    let immediateDelivery, previousReceiptContext, createdReservation = false, ownsDispatch = candidateWaiting && !dispatching.has(id);
+    // Fence the entire admission/recreation interval, including queued
+    // workers. A ready callback or retry tick can arrive before reattachment.
+    let immediateDelivery, previousReceiptContext, createdReservation = false, ownsDispatch = !dispatching.has(id);
     if (ownsDispatch) dispatching.add(id);
     try {
     const result = await update((data) => {
       const operation = find(data, id);
       if (body.kind === 'batch') for (const action of body.payload.actions) {
+        if (operation.profileDispatch && (actionHasEffect(action) || action.interaction || action.preflightId)) {
+          throw opsError('PROFILE_POOL_REQUIRES_BROWSE', 'Pool sessions are for local browsing; use an explicit Profile for external effects', 403);
+        }
         if (operation.runtimeOptions?.effectPolicy === 'prepared' && (POSSIBLE_WRITE.has(action.type) || actionHasEffect(action)) &&
             (!actionHasEffect(action) || typeof action.preflightId !== 'string' || !/^proof_[a-f0-9]{32}$/u.test(action.preflightId))) {
           throw opsError('ACTION_PREFLIGHT_REQUIRED', 'This operation requires a current effect rehearsal before dispatch', 409);
@@ -396,6 +482,21 @@ export async function createOperationsService({ stateDir, taskService, profileSt
           unresolvedActions: data.actions.filter((item) => item.operationId === id && unresolved(item)).map(unresolvedInfo) };
         return previous;
       }
+      if ((body.kind === 'batch' || body.kind === 'plan') && body.payload.outcome) {
+        const goal = body.payload.outcome;
+        const prior = data.commands.find(c => c.operationId === id &&
+          (c.envelope?.kind === 'plan' || c.envelope?.kind === 'batch' && c.envelope.payload?.browse === true) &&
+          c.envelope.payload.outcome?.id === goal.id);
+        const definition = ({ timeoutMs, ...contract }) => fingerprint(contract);
+        if (prior && definition(prior.envelope.payload.outcome) !== definition(goal)) {
+          throw opsError('OUTCOME_CONFLICT', 'The original outcome is fixed for this operation. Change the route, not the evidence.', 409);
+        }
+      }
+      if ((body.kind === 'plan' || body.kind === 'batch' && body.payload.browse === true) &&
+          (operation.authorization.scope !== 'profile' || operation.singleSendTransport || operation.runtimeOptions?.effectPolicy === 'prepared' ||
+           operation.status === 'reconcile-required' || data.actions.some(item => item.operationId === id && unresolved(item)))) {
+        throw opsError('BROWSE_SCOPE_REQUIRED', 'Use browse only in a general Profile with no pending external effect or strict policy', 409);
+      }
       if (guard?.collection && operation.collectionBlocked) throw opsError('LIVE_READ_REQUIRED', 'Inspect the failed step and verify a live read in the same session first', 409);
       if (guard && (operation.taskId !== guard.taskId || operation.taskId !== candidateTaskId ||
           !candidateTask || ['error', 'stopped', 'finished'].includes(candidateTask.state) ||
@@ -416,14 +517,15 @@ export async function createOperationsService({ stateDir, taskService, profileSt
         catch (error) { return pausedRejection(operation, error); }
       }
       const envelope = { schemaVersion: 1, ...safeOperationsValue(body), operationId: id, authorizationVersion: operation.authorization.version };
-      const delivered = ownsDispatch && operation.taskId === candidateTaskId;
+      const delivered = ownsDispatch && candidateWaiting && operation.taskId === candidateTaskId;
       const record = { operationId: id, commandId: body.commandId, fingerprint: hash, envelope, status: 'pending', delivered, createdAt: timestamp(now),
+        ...(operation.autoLearn === true && { autoLearn:true, learningTask:operation.taskId, previousStep:operation.currentStep }),
         ...(guard?.collection && { collection: true }) };
       createdReservation = true;
       data.commands.push(record); operation.pending = body.commandId; operation.counters.runs += 1; operation.updatedAt = timestamp(now);
       if (delivered) immediateDelivery = { commandId: body.commandId, taskId: candidateTaskId, waitId: candidateTask.waiting.id };
       return record;
-    });
+    }, body.commandId);
     await rejectAfterPersistence(result);
     if (!createdReservation) {
       // A stable ID is a receipt lookup, never permission to restart a stopped
@@ -437,12 +539,13 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     const current = await store.project((data) => ({ operations: data.operations.filter((item) => item.id === id),
       actions: data.actions.filter((item) => item.operationId === id && item.effect !== false && ['initiated', 'unknown'].includes(item.status)) })); const operation = find(current, id);
     const oldTask = operation.taskId ? await taskService.get(operation.taskId).catch(() => null) : null;
-    if (!oldTask || ['stopped', 'error', 'finished'].includes(oldTask.state)) {
+    const admittedAlive = candidateTask && candidateTaskId === operation.taskId && !['stopped', 'error', 'finished'].includes(candidateTask.state);
+    if (!admittedAlive && (!oldTask || ['stopped', 'error', 'finished'].includes(oldTask.state))) {
       if (guard) {
         await deliveryFailed(id, result.commandId, opsError('LIVE_SESSION_CHANGED', 'The original browser task ended'));
         throw opsError('LIVE_SESSION_CHANGED', 'The original browser task ended before dispatch', 409);
       }
-      const task = await taskService.createOperation({ profileId: operation.browserSelection.profileId, label: operation.goal || 'Recovered operations',
+      const task = await taskService.createOperation({ profileId: operation.browserSelection.profileId, label: goalLabel(operation.goal) || 'Recovered operations',
         input: { ...operation.runtimeOptions, browserSelection: operation.browserSelection, showCursor: operation.cursorEnabled ?? operation.mode === 'operations', operationId: id, businessKind: operation.businessKind, authorization: operation.authorization, identity: operation.identity, mode: operation.mode,
           reconcileRequired: current.actions.some((item) => item.operationId === id && item.effect !== false && ['initiated', 'unknown'].includes(item.status)),
           completedActionIds: operation.completedActionIds }, mode: operation.mode, modeReason: 'recovered-reconciliation' });
@@ -479,15 +582,16 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       if (!terminal) operation.status = 'reconcile-required';
       addEvent(data, operation, { type: 'disconnection', priority: 'safety', summary: error.message, dedupeKey: `delivery:${commandId}` });
       return terminal ? null : operation.taskId;
-    });
+    }, commandId);
     if (pauseTask) await taskService.operationControl?.(pauseTask, { action: 'pause', reason: 'DELIVERY_UNCONFIRMED' });
+    notify(id);
   }
   async function deliverReserved(id, reservation) {
     try {
       // A single durable transaction reserved both the command and its one IPC
       // attempt. Re-read authority after commit; never treat this as a grant.
       const data = await store.project((data) => ({ operations: data.operations.filter((item) => item.id === id),
-        commands: data.commands.filter((item) => item.operationId === id && item.commandId === reservation.commandId) }));
+        commands: [store.findCommand(data, id, reservation.commandId)] }));
       const operation = find(data, id), record = data.commands[0], envelope = record?.envelope;
       const dialogAcknowledgement = envelope?.kind === 'control' && envelope.payload?.action === 'acknowledge-dialog';
       const inspectionBatch = operation.status === 'reconcile-required' && envelope?.kind === 'batch' && !envelope.payload.actions.some(actionHasEffect);
@@ -514,22 +618,50 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       if (!record || !['running', 'paused', 'reconcile-required'].includes(operation.status)) return;
       assertAuthorized(operation, { ...record.envelope, kind: record.envelope.kind === 'batch' ? undefined : record.envelope.kind }, now());
       const task = await taskService.get(operation.taskId);
-      if (closed || task.state !== 'waiting' || task.waiting?.reason !== 'operations-command') return;
-      // Reservation is durable before IPC; failure is unknown, never automatically resent.
-      await update((current) => { current.commands.find((item) => item.operationId === id && item.commandId === record.commandId).delivered = true; });
-      try { await taskService.resume(task.id, record.envelope, { waitId: task.waiting.id }); }
-      catch (error) {
-        await deliveryFailed(id, record.commandId, error);
+      if (closed) return;
+      if (['error', 'finished', 'stopped'].includes(task.state)) {
+        // Only an undelivered reservation has a provable non-dispatch. A
+        // delivered command still belongs to its original reconciliation path.
+        await update(current => {
+          const op = find(current, id);
+          const reserved = current.commands.find(c => c.operationId === id && c.commandId === record.commandId);
+          if (op.taskId !== task.id || op.pending !== record.commandId || reserved?.status !== 'pending' ||
+              reserved.delivered || reserved.reply || reserved.replyRef) return;
+          const reason = 'WORKER_ENDED_BEFORE_DISPATCH';
+          reserved.status = 'stopped';
+          reserved.reply = { commandId: reserved.commandId, status: 'stopped', reason, needsDecision: true,
+            result: { code: reason, details: { dispatched: false, taskState: task.state,
+              ...(/^[A-Z][A-Z0-9_]{0,79}$/u.test(task.error?.code || '') && { cause: task.error.code }) } } };
+          reserved.updatedAt = op.updatedAt = timestamp(now);
+          op.pending = null;
+          addEvent(current, op, { type: 'disconnection', priority: 'high', summary: 'Worker ended before command delivery',
+            dedupeKey: `undelivered:${reserved.commandId}` });
+        }, record.commandId);
+        notify(id);
+        return;
       }
+      if (task.state !== 'waiting' || task.waiting?.reason !== 'operations-command') return;
+      // Reservation is durable before IPC; failure is unknown, never automatically resent.
+      const reserved = await update(current => {
+        const op = find(current, id);
+        const item = current.commands.find(c => c.operationId === id && c.commandId === record.commandId);
+        if (op.taskId !== task.id || op.pending !== record.commandId || item?.status !== 'pending' || item.delivered) return false;
+        item.delivered = true;
+        return true;
+      }, record.commandId);
+      if (reserved) await deliverReserved(id, { commandId: record.commandId, taskId: task.id, waitId: task.waiting.id });
     } finally {
       releaseDispatch(id);
     }
   }
   async function durable(taskId, type, payload) {
+    let browseContext, owner;
+    const started = performance.now();
     const apply = (data) => {
       const operation = data.operations.find((item) => item.taskId === taskId);
       if (!operation) throw opsError('OPERATION_NOT_FOUND', 'Worker is not bound to an operation', 404);
-      const record = data.commands.find((item) => item.operationId === operation.id && item.commandId === payload?.commandId);
+      owner = operation.id;
+      const record = store.findCommand(data, operation.id, payload?.commandId);
       if (type === 'authorize' || type === 'action' && payload.status === 'initiated') {
         try { checkBudget(operation); }
         catch (error) { return pausedRejection(operation, error); }
@@ -727,6 +859,21 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       }
       if (type === 'command-result') {
         if (!record) throw opsError('COMMAND_NOT_RESERVED', 'Result has no reserved command', 409);
+        // A lost delivery ACK may leave an empty unknown reservation. Only
+        // that original delivery can fill it; a persisted reply (even unknown)
+        // is evidence, never a new slot for a second result or local actions.
+        const late = record.status === 'unknown' && record.delivered === true;
+        if ((record.status !== 'pending' && !late) || Object.hasOwn(record, 'reply') || Object.hasOwn(record, 'replyRef')) {
+          throw opsError('COMMAND_RESULT_SEALED', 'Command result is closed; inspect the original command without resubmitting it', 409);
+        }
+        if (onBrowseReceipt && !late && record.delivered && !record.collection && record.envelope?.payload?.browse === true &&
+            operation.siteSkillScope === 'private' && operation.authorization.scope === 'profile' &&
+            operation.status === 'running' && operation.pending === record.commandId &&
+            !operation.manualLock && !operation.verificationLock && !data.storageFailure &&
+            record.envelope.authorizationVersion === operation.authorization.version) {
+          browseContext = { profileId: operation.browserSelection.profileId,
+            ...(operation.autoLearn && !operation.identity && !operation.storageFailure && {goal:operation.goal}) };
+        }
         if (payload.localActions !== undefined) {
           if (!Array.isArray(payload.localActions) || payload.localActions.length > MAX_BATCH_ACTIONS) throw opsError('INVALID_LOCAL_RECEIPT', 'Local receipt batch exceeds its bound', 409);
           const seen = new Set();
@@ -744,6 +891,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
               ...(receipt.status === 'confirmed' ? { confirmedAt: timestamp(now) } : {}) };
           });
           data.actions.push(...receipts);
+          if (browseContext && receipts.length === 1) browseContext.receipt = receipts[0];
           operation.completedActionIds.push(...receipts.filter((receipt) => receipt.status === 'confirmed').map((receipt) => receipt.actionId));
         }
         const { localActions: _localActions, ...publicPayload } = payload;
@@ -765,7 +913,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
         }
         operation.currentStep = payload.commandId;
         if (payload.needsDecision) addEvent(data, operation, { type: payload.reason || 'decision', dedupeKey: `decision:${record.commandId}`, summary: payload.reason || 'Main Agent decision required', payload: payload.result });
-        notify(); return record;
+        return record;
       }
       if (type === 'business-record') { const item = { ...safeOperationsValue(payload), operationId: operation.id, createdAt: timestamp(now) }; data.records.push(item); return item; }
       throw opsError('INVALID_DURABLE_TYPE', 'Unknown durable record type');
@@ -783,8 +931,17 @@ export async function createOperationsService({ stateDir, taskService, profileSt
         return apply(data);
       });
       else result = safeOperationsValue(result);
-    } else result = await update(apply);
-    if (type === 'command-result' || type === 'event' || type === 'verification') notify();
+    } else result = await update(apply, type === 'command-result' || type === 'action' ? payload.commandId : undefined);
+    // Publish only from a committed transaction, never from a command request
+    // or receipt lookup. Advice cannot invalidate or retry the original result.
+    if (browseContext) {
+      try { onBrowseReceipt(browseContext, result); } catch { /* Optional private advice. */ }
+    }
+    if (type === 'command-result') {
+      runtimeMetrics.record('receipt',performance.now()-started);
+      runtimeMetrics.record('action',payload.result?.elapsedMs);
+    }
+    if (type === 'command-result' || type === 'event' || type === 'verification') notify(owner);
     return rejectAfterPersistence(result);
   }
   async function events(id, { after = 0, waitMs = 0, detail = 'full' } = {}) {
@@ -802,7 +959,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       await new Promise((resolve) => {
         const done = () => { clearTimeout(timer); listeners.delete(done); resolve(); };
         const timer = setTimeout(done, waitMs);
-        listeners.add(done);
+        listeners.set(done, id);
         void read().then(current => { if (ready(current)) done(); }, done);
       });
       result = await read();
@@ -904,7 +1061,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       }
       operation.updatedAt = timestamp(now);
     });
-    notify();
+    notify(id);
     let cleanup;
     if (['stop', 'revoke'].includes(body.action)) {
       // A simultaneous start may have persisted the operation but not yet
@@ -988,13 +1145,15 @@ export async function createOperationsService({ stateDir, taskService, profileSt
   const refreshWake = async () => adoptWake(await store.project((data) => wakePlan(data)));
   // Plan from the existing transaction draft, but only arm after it commits.
   // No extra journal read or periodic owner check on the command hot path.
-  async function update(change) {
+  async function update(change, activeCommandId) {
     let plan;
     const result = await store.update((data) => {
       const value = change(data);
       plan = wakePlan(data);
       return value;
-    });
+    // An explicit command only appends actions or advances unsettled ones.
+    // Reconciliation and other general updates deliberately omit the ID.
+    }, { activeCommandId, shareConfirmedActions: typeof activeCommandId === 'string' });
     adoptWake(plan);
     return result;
   }
@@ -1068,18 +1227,110 @@ export async function createOperationsService({ stateDir, taskService, profileSt
   }
   await refreshWake();
   taskService.setOperationDurableHandler?.(durable);
+  taskService.setBitRecoveryHandler?.(async (id, taskId, profileId, { probe = false } = {}) => {
+    // Fence this exact abandoned operation before releasing its window lease.
+    // A late command, takeover or uncertain write must win over the reaper.
+    const safe = data => {
+      const op = data.operations.find(item => item.id === id);
+      return !closed && !data.storageFailure && op?.taskId === taskId &&
+        op.browserSelection?.provider === 'bitbrowser' && op.browserSelection.profileId === profileId &&
+        ['running', 'failed', 'stopped', 'revoked'].includes(op.status) && !op.manualLock && !op.verificationLock &&
+        !op.pending && !data.commands.some(item => item.operationId === id && item.status === 'pending') &&
+        !data.actions.some(item => item.operationId === id && unresolved(item));
+    };
+    if (probe) return store.project(safe);
+    return update(data => {
+      if (!safe(data)) return false;
+      const op = find(data, id);
+      if (op.status === 'running') {
+        op.status = 'failed';
+        op.error = { code: 'TASK_WORKER_EXITED', message: 'The original Worker exited. No commands were replayed.' };
+        op.updatedAt = timestamp(now);
+      }
+      return true;
+    });
+  });
   taskService.setOperationReadyHandler?.(async (taskId) => {
     if (closed) return;
     const id = await store.project((data) => data.operations.find((item) => item.taskId === taskId && item.pending)?.id || null);
     if (id) await deliver(id);
   });
-  async function siteSkillContext(id, commandId) {
-    const snapshot = await store.project((data) => ({
-      operation: find(data, id),
-      record: commandId ? data.commands.find((item) => item.operationId === id && item.commandId === commandId) : null
-    }));
-    const { operation, record } = snapshot;
-    const context = { taskId: operation.taskId, profileId: operation.browserSelection.profileId, scope: operation.siteSkillScope || 'private' };
+  async function siteSkillContext(id, commandId, { currentCommandId, routeCommandIds, auto = false, review = false } = {}) {
+    if (routeCommandIds !== undefined && (!commandId || !Array.isArray(routeCommandIds) || routeCommandIds.length < 2 ||
+        routeCommandIds.length > 6 || routeCommandIds.some(key => typeof key !== 'string' || !key || key.length > 160) ||
+        new Set([...routeCommandIds, commandId]).size !== routeCommandIds.length + 1)) {
+      throw opsError('INVALID_SITE_ROUTE', 'Provide one starting scene and 1–5 ordered browse click command IDs');
+    }
+    // Project intent and lineage only; avoid cloning the growing operation
+    // history for every hint. Never rebind a receipt after another command.
+    const { context, record, route, audit } = await store.project((data) => {
+      const operation = find(data, id);
+      if (currentCommandId && (operation.currentStep !== currentCommandId || operation.pending ||
+          operation.status !== 'running' || operation.manualLock || operation.verificationLock)) return {};
+      let route;
+      if (routeCommandIds) {
+        const commands = data.commands.filter(c => c.operationId === id);
+        const first = commands.findIndex(c => c.commandId === routeCommandIds[0]);
+        const last = commands.findIndex(c => c.commandId === commandId);
+        if (first < 0 || last <= first || operation.authorization.scope !== 'profile' || operation.siteSkillScope === 'public' ||
+            operation.manualLock || operation.verificationLock || operation.storageFailure ||
+            data.actions.some(item => item.operationId === id && unresolved(item))) {
+          throw opsError('INVALID_SITE_ROUTE', 'Use an uninterrupted private browsing task with a final read');
+        }
+        route = [];
+        // Permit passive discovery between steps, but never skip a failed
+        // command, write, tab switch, or a different navigation.
+        for (const c of commands.slice(first, last)) {
+          if (c.status !== 'confirmed' || c.collection || c.envelope.authorizationVersion !== commands[last].envelope.authorizationVersion) {
+            throw opsError('INVALID_SITE_ROUTE', 'An intervening command interrupted this route');
+          }
+          if (c.commandId === routeCommandIds[route.length]) {
+            const receipt = route.length ? data.actions.find(a => a.operationId === id && a.commandId === c.commandId) : undefined;
+            route.push({ command: c, receipt });
+          } else if (!['observe', 'find', 'probe'].includes(c.envelope.kind)) {
+            throw opsError('INVALID_SITE_ROUTE', 'Missing or reordered route step');
+          }
+        }
+        if (route.length !== routeCommandIds.length) throw opsError('INVALID_SITE_ROUTE', 'Route step unavailable in this operation');
+      }
+      let audit;
+      if (review) {
+        const commands=data.commands.filter(c=>c.operationId===id);
+        const last=commands.findIndex(c=>c.commandId===commandId);
+        let first=last-1;
+        // Only consider a single provisional read directly between two
+        // article extracts. The tracker revalidates both payloads and proofs.
+        const bridge=commands[first-1];
+        const recheckedRead=commands[first]?.envelope.kind==='extract' &&
+          bridge?.envelope.kind==='batch' && bridge.envelope.payload.actions?.[0]?.type==='read' &&
+          commands[first-2]?.envelope.kind==='extract' ? bridge.commandId : undefined;
+        if (recheckedRead) first-=2;
+        while (first>=0 && commands[first].envelope.kind==='extract' && last-first<=4) first--;
+        const click=commands[first], action=click?.envelope.payload.actions?.[0];
+        const receipt=data.actions.find(a=>a.operationId===id && a.commandId===click?.commandId && a.actionId===action?.actionId);
+        const segment=commands.slice(first-1,last+1);
+        if (first<1 || first>=last-1 || first<last-5 || commands[first-1].envelope.kind!=='find' ||
+            action?.type!=='click' || !receipt?.localReceipt || receipt.status!=='confirmed' || receipt.effect!==false ||
+            receipt.pageId!==click.envelope.pageId || receipt.pageVersion!==click.envelope.pageVersion ||
+            receipt.accountId!==operation.authorization.accountId || receipt.kind!=='click' ||
+            !['running','stopped'].includes(operation.status) || operation.manualLock || operation.verificationLock ||
+            !operation.autoLearn || !operation.goal?.trim() || operation.pending ||
+            segment.some(c=>!c.autoLearn || c.learningTask!==operation.taskId || c.collection || !c.delivered || c.status!=='confirmed' ||
+              c.envelope.authorizationVersion!==operation.authorization.version) ||
+            data.actions.some(a=>a.operationId===id && unresolved(a))) {
+          throw opsError('SITE_REVIEW_NOT_BOUND','Review requires an original learned entrance and a verified title read',409);
+        }
+        audit={segment,receipt,recheckedRead};
+      }
+      return {
+        context: { taskId: operation.taskId, profileId: operation.browserSelection.profileId, scope: operation.siteSkillScope || 'private',
+          ...(auto && operation.autoLearn === true && operation.siteSkillScope === 'private' && operation.authorization.scope === 'profile' &&
+            !operation.identity && !operation.storageFailure && !data.storageFailure &&
+            { autoLearn:true, goal: operation.goal, version:operation.authorization.version }) },
+        route, audit,
+        record: commandId ? store.findCommand(data, id, commandId) : null
+      };
+    });
     if (!commandId) return context;
     const actions = record?.envelope?.payload?.actions;
     if (record?.envelope?.kind !== 'batch' || actions?.length !== 1) {
@@ -1087,7 +1338,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     }
     const action = actions[0];
     const target = action.target;
-    if (action.type !== 'read' || !target?.role || typeof target.name !== 'string' || target.ref || target.selector ||
+    if (action.type !== 'read' || !target?.role || typeof target.name !== 'string' || !target.name.trim() || target.name.includes('[REDACTED]') || target.ref || target.selector ||
         target.frame || target.frameId || target.frameUrl || target.text || action.transport || action.interaction || action.expected || actions[0].pageId) {
       throw opsError('SITE_SKILL_READ_RECEIPT_REQUIRED', 'Only exact semantic role and name reads can teach a Site Skill');
     }
@@ -1096,7 +1347,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     const read = reply?.result?.actions?.find((item) => item.actionId === action.actionId);
     const proof = reply?.readProof;
     const success = record.status === 'confirmed' && reply?.status === 'confirmed' && proof?.outcome === 'verified' &&
-      typeof read?.text === 'string' && read.text.length > 0;
+      typeof read?.text === 'string' && read.text.trim().length > 0 && !read.text.includes('[REDACTED]');
     const notFound = record.status === 'stopped' && reply?.status === 'stopped' && proof?.outcome === 'failed' &&
       proof.reason === reply.reason && ['TARGET_NOT_FOUND', 'AMBIGUOUS_TARGET'].includes(reply.reason);
     if ((!success && !notFound) || proof.actionId !== action.actionId ||
@@ -1113,16 +1364,152 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     // Command IDs are scoped to an operation; two independent tasks may use the
     // same command ID without representing the same receipt.
     const receiptId = createHash('sha256').update(JSON.stringify([record.operationId, record.commandId])).digest('hex');
-    return { ...context, site: siteUrl.hostname, receiptId, outcome: success ? 'verified' : 'failed',
-      recipe: { operation: 'read-text', locator: { role: target.role, nameHash: hashSiteSkillName(target.name) } } };
+    let steps;
+    if (route) {
+      const history = await store.hydrateCommands(route.map(item => item.command));
+      steps = siteSkillRoute(history.map((command, i) => ({ command, receipt: route[i].receipt })), hydrated, target, read?.text);
+    }
+    const templateHash = !steps && success && context.scope === 'private' &&
+      siteSkillReadTemplate(reply, record.envelope.payload.observation, target, read.text);
+    const evidence = { taskId:context.taskId, profileId:context.profileId, scope:context.scope,
+      site: siteUrl.hostname, receiptId, outcome: success ? 'verified' : 'failed',
+      ...(templateHash ? { templateHash } : {}),
+      recipe: { operation: 'read-text', locator: { role: target.role, nameHash: hashSiteSkillName(target.name) }, ...(steps && { steps }) } };
+    if (!auto) return evidence;
+    const safeRead = context.autoLearn && record.delivered && !record.collection &&
+      record.envelope.authorizationVersion === context.version && !reply.identityStatus?.warning && (notFound || !reply.needsDecision) &&
+      proof.pageId === reply.pageId && new URL(reply.url || reply.observation?.url).origin === proof.origin &&
+      Object.keys(target).length === 2 && !/[\p{Cc}\p{Cf}@…]/u.test(target.name) && target.name.length <= 160 &&
+      (!success || hashSiteSkillName(read.text) === evidence.recipe.locator.nameHash);
+    const eligible = safeRead && proof.pageVersion === reply.pageVersion;
+    if (review) {
+      const tracker=createApproachTracker();
+      const history=await store.hydrateCommands(audit.segment);
+      let tracked;
+      for (const c of history) {
+        if (c.reply?.commandId!==c.commandId || c.envelope.operationId!==id ||
+            c.envelope.commandId!==c.commandId) break;
+        tracked=await tracker(id,context,c,c.reply,{approaches:async()=>[]});
+      }
+      const after=audit.receipt.after;
+      if (!eligible || !success || !tracked?.approach || audit.receipt.origin!==proof.origin ||
+          tracked.recheckedRead!==audit.recheckedRead ||
+          review==='chain' && (!sameDocument(after?.pageVersion,reply.pageVersion) ||
+            audit.receipt.authorizationVersion!==context.version) ||
+          after?.url!==reply.url || after.pageId!==reply.pageId || history[1].reply.url!==reply.url)
+        throw opsError('SITE_REVIEW_NOT_BOUND','No matching private title and path evidence',409);
+      // Count only Manager-reserved work, never time between CLI decisions
+      // or latency / scores supplied by a page or review request.
+      const durations=history.map(c=>Date.parse(c.updatedAt)-Date.parse(c.createdAt));
+      const metrics=durations.every(ms=>Number.isSafeInteger(ms) && ms>=0 && ms<=60000) ?
+        {elapsedMs:durations.reduce((sum,ms)=>sum+ms,0),checks:history.length-2} : undefined;
+      // Only this sealed, complete directory can establish that an old
+      // name disappeared. A targeted find cannot prove absence. Transient:
+      // never expose or persist the list of alternative names.
+      const directory=history[0], items=directory.reply.result.items;
+      const sourceNames=review==='chain' && directory.envelope.payload.directory &&
+        !directory.envelope.payload.query && !directory.envelope.payload.offset &&
+        items.every(i=>typeof i.name==='string' && !i.nameRange && !i.nameContinuation && i.nameExact!==false) ?
+        items.map(i=>hashSiteSkillName(i.name)) : undefined;
+      return {evidence,url:reply.url,goal:context.goal,approach:tracked.approach,metrics,sourceNames,observedAt:Date.parse(history[1].createdAt),
+        ...(tracked.recheckedRead && {recheckedRead:tracked.recheckedRead})};
+    }
+    // A drifting read is never an eligible receipt itself. Feed it only to
+    // the short-lived entrance tracker, not the persistent learning store.
+    if (safeRead && !eligible && success && target.role==='heading' &&
+        sameDocument(proof.pageVersion,reply.pageVersion))
+      return {evidence,driftContext:{goal:context.goal,autoLearn:true,version:context.version}};
+    return { evidence, ...(eligible && { url:reply.url || reply.observation?.url, goal:context.goal }) };
   }
 
-  return { start, get, handoff, command, waitCommand, commandReply, replyDetail: operationsReplyDetail, events, action, durable, tick, store, siteSkillContext,
+  async function reviewSitePath(id,path) {
+    // Each single-hop audit replays the actual find/click/article/read segment
+    // and checks its sealed click receipt. Audit the intervening commands too.
+    const parts=await Promise.all(path.map(commandId=>siteSkillContext(id,commandId,{auto:true,review:'chain'})));
+    const reject=()=>{throw opsError('SITE_REVIEW_NOT_BOUND','Expected one continuous, private same-origin reading path',409);};
+    const commands=await store.project(data=>{
+      const op=find(data,id);
+      const history=data.commands.filter(c=>c.operationId===id);
+      const end=history.findIndex(c=>c.commandId===path.at(-1));
+      if (end<0 || end>=48 || !['running','stopped'].includes(op.status) || op.pending ||
+          op.manualLock || op.verificationLock || op.storageFailure || data.storageFailure || !op.autoLearn ||
+          parts.some(p=>p.evidence.taskId!==op.taskId || p.evidence.profileId!==op.browserSelection.profileId ||
+            p.goal!==op.goal) || data.actions.some(a=>a.operationId===id && unresolved(a))) reject();
+      const prefix=history.slice(0,end+1);
+      if (prefix.some((c,i)=>!c.autoLearn || c.learningTask!==op.taskId || c.collection || !c.delivered ||
+          c.status!=='confirmed' || c.envelope.authorizationVersion!==op.authorization.version ||
+          c.envelope.operationId!==id || c.envelope.commandId!==c.commandId ||
+          (c.previousStep??null)!==(prefix[i-1]?.commandId??null))) reject();
+      return prefix;
+    });
+    if (!contiguousApproaches(await store.hydrateCommands(commands),path,parts)) reject();
+    return parts;
+  }
+
+  // Read only for a potential route miss, never on the normal click path.
+  async function confirmedArrival(id,command,reply) {
+    return store.project(data=>{
+      const op=find(data,id);
+      const event=data.actions.find(a=>a.operationId===id && a.commandId===command.commandId &&
+        a.actionId===command.envelope.payload.actions[0].actionId);
+      return op.currentStep===command.commandId && !op.pending && op.autoLearn && op.taskId===command.learningTask &&
+        op.status==='running' && !op.manualLock && !op.verificationLock && !data.storageFailure &&
+        event?.localReceipt===true && event.effect===false && event.status==='confirmed' && event.kind==='click' &&
+        event.authorizationVersion===op.authorization.version && event.accountId===op.authorization.accountId &&
+        event.pageVersion===command.envelope.pageVersion && event.pageId===reply.pageId &&
+        event.after?.url===reply.url && event.after.pageId===reply.pageId && event.after.pageVersion===reply.pageVersion;
+    });
+  }
+
+  // Called only on explicit repair. Reconstruct the checkpoint from this
+  // task's committed prefix; neither a path ID nor a URL comes from the CLI.
+  async function repairPrefix(id,after,skills) {
+    const reject=()=>{throw opsError('EXPLORE_INSPECT_REQUIRED','No continuous reviewed prefix. Inspect the current directory.',409);};
+    const {commands,context}=await store.project(data=>{
+      const op=find(data,id), commands=data.commands.filter(c=>c.operationId===id);
+      if (!op.localExploration || !op.autoLearn || op.currentStep!==after || commands.at(-1)?.commandId!==after ||
+          commands.length>36 || op.status!=='running' || op.pending || op.identity || op.manualLock || op.verificationLock ||
+          data.storageFailure || op.storageFailure || op.authorization.scope!=='profile' || op.siteSkillScope!=='private' ||
+          data.actions.some(a=>a.operationId===id && unresolved(a)) ||
+          commands.some((c,i)=>!c.autoLearn || c.collection || !c.delivered || c.status!=='confirmed' ||
+            c.learningTask!==op.taskId || c.envelope.operationId!==id || c.commandId!==c.envelope.commandId ||
+            c.envelope.authorizationVersion!==op.authorization.version ||
+            (c.previousStep??null)!==(commands[i-1]?.commandId??null))) reject();
+      return {commands,context:{profileId:op.browserSelection.profileId,version:op.authorization.version,
+        goal:op.goal,autoLearn:true}};
+    });
+    const last=commands.findLastIndex(c=>c.envelope.kind!=='find');
+    if (last<0 || last===commands.length-1 || commands[0].commandId!=='open-page') reject();
+    const path=last ? inferReadPath(commands.slice(0,last+1),commands[last].commandId) : [];
+    if (!path || path.length>=3) reject();
+    const parts=path.length ? await reviewSitePath(id,path) : [];
+    const history=await store.hydrateCommands(commands), current=history.at(-1);
+    if (!contiguousApproaches(history,path,parts) || !current.envelope.payload.directory) reject();
+    const {gap} = await createApproachTracker()(id,context,current,current.reply,skills) || {};
+    if (!gap || gap.index!==path.length) reject();
+    for (const [index,p] of parts.entries()) {
+      const choices=await skills.approaches({profileId:context.profileId,site:p.evidence.site,...p.approach});
+      if (!choices.some(r=>r.chain?.id===gap.id && r.chain.index===index && r.review==='accepted' &&
+          r.nameHash===p.approach.nameHash && r.destinationHash===hashSiteSkillName(p.url) &&
+          r.titleHash===p.evidence.recipe.locator.nameHash)) reject();
+    }
+    return {...gap,prefix:path};
+  }
+
+  return { start, get, handoff, command, waitCommand, commandReply, replyDetail: operationsReplyDetail, events, action, durable, tick, store, siteSkillContext, reviewSitePath, repairPrefix, confirmedArrival,
+    performanceSnapshot: async () => ({ capacity:await store.capacity(), ...runtimeMetrics.snapshot(),
+      waiting:listeners.size, dispatching:dispatching.size, comparisonCache:store.comparisonCacheStats() }),
     list: async ({ detail = 'full' } = {}) => { operationsReplyDetail(detail); return store.project((data) => data.operations.map((operation) => detail === 'compact' ? {
       ...operationInfo(operation), unresolvedActionCount: data.actions.filter((item) => item.operationId === operation.id && unresolved(item)).length,
       fullEvidence: `ops get ${operation.id} --detail full`
     } : operation)); },
-    stopAll: async () => { const ids = await store.project((data) => data.operations.filter((item) => !['stopped', 'revoked', 'failed'].includes(item.status)).map((item) => item.id)); const results = await Promise.allSettled(ids.map((id) => action(id, { action: 'stop' }, { detail: 'compact' }))); const stopped = results.filter((item) => item.status === 'fulfilled' && item.value.cleanup?.status !== 'unconfirmed').length; return { scope: 'operations-only', stopped, failed: results.length - stopped }; },
-    close: async () => { closed = true; taskService.setOperationReadyHandler?.(null); cancelWake(); notify(); await tickFinished; },
-    assertUnchanged: () => store.assertUnchanged(), fence: () => { closed = true; taskService.setOperationReadyHandler?.(null); cancelWake(); store.fence(); notify(); } };
+    stopAll: async () => {
+      cancelPoolStarts();
+      const ids = await store.project((data) => data.operations.filter((item) => !['stopped', 'revoked', 'failed'].includes(item.status)).map((item) => item.id));
+      const results = await Promise.allSettled(ids.map((id) => action(id, { action: 'stop' }, { detail: 'compact' })));
+      const stopped = results.filter((item) => item.status === 'fulfilled' && item.value.cleanup?.status !== 'unconfirmed').length;
+      return { scope: 'operations-only', stopped, failed: results.length - stopped };
+    },
+    close: async () => { closed = true; cancelPoolStarts(); taskService.setOperationReadyHandler?.(null); cancelWake(); notify(); await tickFinished; },
+    assertUnchanged: () => store.assertUnchanged(), fence: () => { closed = true; cancelPoolStarts(); taskService.setOperationReadyHandler?.(null); cancelWake(); store.fence(); notify(); } };
 }

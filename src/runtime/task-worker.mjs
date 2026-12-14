@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createOutputBudget } from '../lib/output-budget.mjs';
@@ -290,6 +290,7 @@ export async function runTaskWorker(config, {
   let context;
   let launchPromise;
   let bitBrowserLaunchAttempted = false;
+  let artifactsDir;
   let cleanupPromise;
   let cleanupTimer;
   let cleanupFailedReported = false;
@@ -340,10 +341,15 @@ export async function runTaskWorker(config, {
     });
   });
 
-  const reportCleanup = async (browserClosed, details) => {
+  const reportCleanup = async (browserClosed, details, launchFailed = false) => {
     if (browserClosed ? cleanupSucceededReported : cleanupFailedReported || cleanupSucceededReported) return;
     if (browserClosed) cleanupSucceededReported = true;
     else cleanupFailedReported = true;
+    // The launch may settle after cancellation. Keep its scratch space
+    // until the handle is closed or startup has definitively failed.
+    if (artifactsDir && (browserClosed || launchFailed)) {
+      await rm(artifactsDir, { recursive: true, force: true }).catch(() => {});
+    }
     const acknowledged = await sendCleanup({
       type: 'cleanup', browserClosed, at: new Date().toISOString(),
       ...(details ? { details } : {})
@@ -411,6 +417,9 @@ export async function runTaskWorker(config, {
     heartbeat.unref?.();
     sendMessage({ type: 'heartbeat', at: new Date().toISOString() });
     const playwright = await abortable(loadPlaywright);
+    // Some portable hosts can write the task directory but not OS temp.
+    // Allocate before opening a vendor window; never expose scratch as output.
+    artifactsDir = await mkdtemp(path.join(path.dirname(config.outputDir), '.browser-'));
     context = await abortable(() => {
       launchPromise = config.profile.bitProfileId ? (async () => {
         if (config.builtin !== 'fast-operations') throw Object.assign(new Error('BitBrowser is Agent-operations only'), { code: 'BIT_AGENT_ONLY' });
@@ -420,7 +429,7 @@ export async function runTaskWorker(config, {
         assertActive();
         bitBrowserLaunchAttempted = true;
         const handle = await openBitBrowserTask(playwright, {
-          profileId: config.profile.bitProfileId,
+          profileId: config.profile.bitProfileId, artifactsDir,
           baseUrl: config.bitBrowser?.baseUrl,
           apiKey: config.bitBrowser?.apiKey
         });
@@ -434,7 +443,10 @@ export async function runTaskWorker(config, {
             { code: 'BITBROWSER_SELECTOR_SETUP_FAILED', bitBrowserTabCleanupConfirmed });
         }
         return handle.context;
-      })() : launchChromeProfile(playwright, config.profile, config.builtin === 'fast-operations' && config.input?.singleSendTransport === true ? { serviceWorkers: 'block' } : {});
+      })() : launchChromeProfile(playwright, config.profile, {
+        artifactsDir,
+        ...(config.builtin === 'fast-operations' && config.input?.singleSendTransport === true && { serviceWorkers: 'block' })
+      });
       return launchPromise;
     });
     if (config.profile.bitProfileId) {
@@ -646,7 +658,7 @@ export async function runTaskWorker(config, {
         const confirmed = bitBrowser && (!bitBrowserLaunchAttempted || error?.bitBrowserTabCleanupConfirmed === true);
         await reportCleanup(confirmed, bitBrowser && !confirmed ? {
           phase: 'launch', reason: 'owned_window_cleanup_unconfirmed', error: normalizeTaskError(error)
-        } : undefined);
+        } : undefined, true);
       }).catch(() => {});
     }
   }

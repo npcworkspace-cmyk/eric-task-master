@@ -103,6 +103,14 @@ test('desktop CLI opens, learns, collects, hands back and releases real Chrome',
   await call(['ops', 'stop', second.id]);
   const third = await open();
   assert.ok(third.siteSkills?.some(r => r.ruleId === active.rule.ruleId), JSON.stringify(third));
+  const next = await call(['ops', 'command', third.id], { kind: 'batch', payload: {
+    actions: [{ type: 'navigate', value: origin + '/details', effect: false }]
+  } });
+  assert.equal(next.status, 'confirmed', JSON.stringify(next));
+  const heading = next.result.observation.items.find(item => item.role === 'heading');
+  assert.ok(heading?.ref);
+  assert.deepEqual(next.siteSkills?.find(rule => rule.ruleId === active.rule.ruleId)?.currentTarget,
+    { role: 'heading', name: '商品目录', ref: heading.ref });
   await call(['ops', 'stop', third.id]);
   assert.equal((await call(['ops', 'handoff'])).sessions.length, 0);
   assert.equal((await call(['profiles', 'list'])).profiles[0].state, 'idle');

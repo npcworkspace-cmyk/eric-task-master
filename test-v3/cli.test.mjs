@@ -77,7 +77,10 @@ test('CLI help and the offline Agent schema do not load the Manager graph', asyn
 
   for (const [args, check] of [
     [['--help'], (output) => assert.match(output, /taskmaster manager foreground/u)],
-    [['ops', 'schema', '--json'], (output) => assert.equal(lastJson(output).schemaVersion, 1)]
+    [['ops', 'schema', '--json'], (output) => assert.equal(lastJson(output).schemaVersion, 1)],
+    [['--json', 'ops', 'schema'], (output) => assert.equal(lastJson(output).schemaVersion, 1)],
+    [['ops', '--json', 'schema'], (output) => assert.equal(lastJson(output).schemaVersion, 1)],
+    [['--json', 'true', 'ops', 'schema'], (output) => assert.equal(lastJson(output).schemaVersion, 1)]
   ]) {
     const result = await runCli(args, { cwd: root, entry });
     assert.equal(result.code, 0, result.stderr);

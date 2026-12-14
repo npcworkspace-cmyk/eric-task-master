@@ -27,6 +27,31 @@ async function fixture(t) {
     releaseOnCleanup: release => releases.push(release), track: promise => { pending.add(promise); promise.finally(() => pending.delete(promise)).catch(() => {}); return promise; } };
 }
 
+test('a committed receipt wakes only waiters in its own operation and closure wakes all', async t => {
+  const f=await fixture(t);
+  const a=await f.service.start({goal:'lane A',mode:'operations'});
+  const b=await f.service.start({goal:'lane B',mode:'operations'});
+  for (const op of [a,b]) await f.service.command(op.id,{commandId:'same',kind:'observe'});
+  const {store}=f.service;
+  const find=store.findCommand.bind(store);
+  let reads=0;
+  store.findCommand=(data,id,key)=>{
+    if(id===b.id && Object.isFrozen(data.commands)) reads++;
+    return find(data,id,key);
+  };
+  const waitA=f.track(f.service.waitCommand(a.id,'same',2500));
+  const waitB=f.track(f.service.waitCommand(b.id,'same',2500));
+  for(let i=0;i<40 && reads<2;i++) await new Promise(resolve=>setTimeout(resolve,5));
+  assert.equal(reads,2);
+  await f.service.durable(a.taskId,'command-result',{commandId:'same',status:'confirmed'});
+  assert.equal((await bounded(waitA)).status,'confirmed');
+  assert.equal(reads,2);
+  assert.equal((await f.service.performanceSnapshot()).waiting,1);
+  await f.service.close();
+  assert.equal((await bounded(waitB)).status,'pending');
+  assert.equal((await f.service.performanceSnapshot()).waiting,0);
+});
+
 test('A result clearing pending does not let B overlap the still-held A resume acknowledgement', async t => {
   const f = await fixture(t), op = await f.service.start({ goal: 'Serialized resume acknowledgements', mode: 'operations' });
   const enteredA = deferred(), releaseA = deferred(), enteredB = deferred();

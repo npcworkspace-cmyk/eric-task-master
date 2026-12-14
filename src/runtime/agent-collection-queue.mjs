@@ -76,7 +76,7 @@ function view({ digest, jobs, ...queue }, full = false) {
 
 export const collectionQueueFile = (stateDir) => path.join(stateDir, 'agent-collection-queue.json');
 
-export async function createAgentCollectionQueue({ stateDir, operations, profileStore, assertCurrentState, now = Date.now, tickMs = 750, onError }) {
+export async function createAgentCollectionQueue({ stateDir, operations, profileStore, assertCurrentState, now = Date.now, tickMs = 750, onError, runtimeMetrics }) {
   const store = new JsonStore(collectionQueueFile(stateDir), { version: 1, queues: [] });
   const live = new Map();
   let closed = false, abandoned = false, tickPromise = null;
@@ -129,6 +129,7 @@ export async function createAgentCollectionQueue({ stateDir, operations, profile
     let operationId = null, status = 'completed', errorCode;
     const send = async (commandId, actions, preconditions = []) => {
       await ensureActive(queue.id, job.key);
+      const started = performance.now();
       await operations.command(operationId, { commandId, kind: 'batch', payload: { actions, preconditions } });
       const deadline = Date.now() + 30000;
       do {
@@ -139,7 +140,10 @@ export async function createAgentCollectionQueue({ stateDir, operations, profile
         const finalReceipt = commandId === `page-${job.pages.length}-read` && reply.operationStatus === 'paused' &&
           reply.pauseReason?.code === 'OPERATION_BUDGET_EXCEEDED';
         if (reply.status === 'confirmed' && (reply.operationStatus === 'running' || finalReceipt) &&
-            !reply.needsDecision && !reply.identityStatus?.warning && !reply.manualLock && !reply.storageFailure && !reply.unresolvedActionCount) return reply;
+            !reply.needsDecision && !reply.identityStatus?.warning && !reply.manualLock && !reply.storageFailure && !reply.unresolvedActionCount) {
+          runtimeMetrics?.record('collectionStep',performance.now()-started);
+          return reply;
+        }
         if (reply.status !== 'pending' || reply.operationStatus !== 'running') throw opsError(reply.reason || 'COLLECTION_READ_FAILED', 'Inspect the original operation receipt', 409);
         await ensureActive(queue.id, job.key);
       } while (Date.now() < deadline);
@@ -211,6 +215,10 @@ export async function createAgentCollectionQueue({ stateDir, operations, profile
         // Completion of our own jobs wakes the queue; only the expiry needs a timer.
         if (live.size >= 4 || running >= queue.concurrency || profiles.has(job.boundProfileId)) {
           nextAt = Math.min(nextAt, job.expireAt); continue;
+        }
+        if (runtimeMetrics && live.size >= runtimeMetrics.pressure().width) {
+          nextAt = Math.min(nextAt, job.expireAt, now() + tickMs);
+          continue;
         }
         let profile;
         try { profile = await exactProfile(job.profileId); } catch (error) {

@@ -23,6 +23,20 @@ export class OperationsEvidenceStore {
     this.directory = directory; this.maxBytes = maxBytes; this.fault = fault;
   }
   async init() { await mkdir(this.directory, { recursive: true, mode: 0o700 }); return this; }
+  // Keep only four file reads in flight. On failure, stop admitting new
+  // work and drain the existing reads before the caller fences the store.
+  async scan(items, visit) {
+    let cursor = 0, failure;
+    const worker = async () => {
+      while (!failure && cursor < items.length) {
+        const index = cursor++;
+        try { await visit(items[index], index); }
+        catch (error) { failure ??= { error }; }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, items.length) }, worker));
+    if (failure) throw failure.error;
+  }
   filePath(reference) { validateReplyReference(reference, this.maxBytes); return path.join(this.directory, `${reference.sha256}.json`); }
   prepare(value) {
     const canonical = JSON.stringify(value);

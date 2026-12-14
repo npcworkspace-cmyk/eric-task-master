@@ -54,6 +54,7 @@ test('one-file worker can bare-import Playwright and use raw runtime helpers', a
   const fakePlaywright = {
     chromium: { launchPersistentContext: async (_directory, options) => {
       launchOptions = options;
+      await writeFile(path.join(options.artifactsDir, 'temporary'), 'scratch');
       return context;
     } }
   };
@@ -74,6 +75,9 @@ test('one-file worker can bare-import Playwright and use raw runtime helpers', a
   assert.deepEqual(JSON.parse(await readFile(path.join(outputDir, 'result.json'), 'utf8')), { value: 42 });
   assert.equal(closed, true);
   assert.equal(launchOptions.chromiumSandbox, true);
+  assert.equal(path.dirname(launchOptions.artifactsDir), root);
+  assert.notEqual(launchOptions.artifactsDir, outputDir);
+  await assert.rejects(readFile(path.join(launchOptions.artifactsDir, 'temporary')), { code: 'ENOENT' });
 });
 
 test('one-file worker also accepts a default exported task function', async (t) => {

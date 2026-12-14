@@ -26,7 +26,7 @@ test('oversized JSON line fails before decoding/parsing and never yields its rem
   await assert.rejects(collect(input, 8), { code: 'COMMAND_TOO_LARGE' });
 });
 
-async function fixture(t, respond, { streamSessionId } = {}) {
+async function fixture(t, respond, { streamSessionId, open = false } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-stream-'));
   const instance = 'stream-test-instance-00000001';
   const token = 's'.repeat(48);
@@ -39,7 +39,7 @@ async function fixture(t, respond, { streamSessionId } = {}) {
     requests.push(item);
     if (req.url === '/v1/health') {
       res.end(JSON.stringify({ service: 'eric-task-master', version: VERSION, apiVersion: 3, pid: generation.pid,
-        stateId: managerStateId(instance, directory), stateChanged: false, capabilities: ['operations.durable'],
+        stateId: managerStateId(instance, directory), stateChanged: false, capabilities: ['operations.durable', 'agent.live-workflow'],
         streamSessionId: generation.streamSessionId })); return;
     }
     let body = ''; for await (const chunk of req) body += chunk;
@@ -48,7 +48,8 @@ async function fixture(t, respond, { streamSessionId } = {}) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await removeTestTree(directory); });
-  const child = spawn(process.execPath, [path.join(ROOT, 'src', 'cli.mjs'), 'ops', 'stream', 'op_stream', '--state-dir', directory, '--port', String(server.address().port), '--json'], {
+  const args = open ? ['open-stream', 'https://example.com/'] : ['stream', 'op_stream'];
+  const child = spawn(process.execPath, [path.join(ROOT, 'src', 'cli.mjs'), 'ops', ...args, '--state-dir', directory, '--port', String(server.address().port), '--json'], {
     cwd: ROOT, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, NODE_OPTIONS: '',
       ERIC_TASK_MASTER_HOME: directory, ERIC_TASK_MASTER_PORT: String(server.address().port),
       ERIC_TASK_MASTER_AGENT_ID: 'operations-stream-test', ERIC_TASK_MASTER_AGENT_SKILL_VERSION: VERSION,
@@ -62,6 +63,28 @@ async function fixture(t, respond, { streamSessionId } = {}) {
   return { child, requests, completed, generation };
 }
 const confirmed = (item, res) => res.end(JSON.stringify({ ok: true, result: { commandId: item.body.commandId, status: 'confirmed', result: { echoed: item.body.kind } } }));
+
+for (const stopAt of ['open-page', 'lookup', 'none']) {
+  test('open-stream keeps the initial receipt and halts buffered commands at ' + stopAt, { timeout: 15000 }, async t => {
+    const f = await fixture(t, (item, res) => {
+      if (item.url.startsWith('/v1/operations?')) {
+        res.end(JSON.stringify({ ok: true, operation: { id: 'op_public', taskId: 'task_public' } }));
+        return;
+      }
+      const { commandId } = item.body;
+      res.end(JSON.stringify({ ok: true, command: { commandId, status: commandId === stopAt ? 'stopped' : 'confirmed' } }));
+    }, { open: true, streamSessionId: 'a'.repeat(32) });
+    f.child.stdin.end('{"commandId":"lookup","kind":"probe"}\n{"commandId":"later","kind":"tabs"}\n');
+    const { code, replies, stderr } = await f.completed;
+    assert.equal(code, 0, stderr);
+    assert.equal(replies[0].id, 'op_public');
+    const wanted = ['open-page', 'lookup', 'later'].slice(0, stopAt === 'none' ? 3 : stopAt === 'lookup' ? 2 : 1);
+    assert.deepEqual(replies.map(r => r.commandId), wanted);
+    const sent = f.requests.filter(r => r.method === 'POST').slice(1);
+    assert.deepEqual(sent.map(r => r.body.commandId), wanted);
+    assert.ok(sent.slice(1).every(r => r.url.startsWith('/v1/operations/op_public/stream-commands?')));
+  });
+}
 
 test('persistent CLI keeps common envelopes, ordered replies and selected Manager checks; EOF never stops work', { timeout: 10000 }, async t => {
   let active = 0, peak = 0;

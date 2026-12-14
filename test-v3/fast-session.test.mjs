@@ -42,6 +42,388 @@ function harness(options = {}) {
   return { session, records, effects, browser, state, runtime, command, batch, control: (value) => onControl(value) };
 }
 
+function profileHarness(t, options) {
+  const h = harness(options);
+  t.after(() => h.session.dispose());
+  Object.assign(h.runtime.input.authorization, { scope: 'profile', resourceIds: ['*'], allowedActions: ['*'] });
+  return h;
+}
+
+test('browse is explicit, idempotent and cannot silently reclassify normal or guarded actions', async t => {
+  const h = harness(); t.after(() => h.session.dispose());
+  const click = { type: 'click', target: { ref: 'r1' } };
+  const command = h.command('browse', { actions: [click] });
+  assert.equal(validateFastCommand(h.batch()).payload.actions[0].effect, true);
+  assert.equal(validateFastCommand(validateFastCommand(command)).payload.actions[0].effect, false);
+  assert.throws(() => validateFastCommand(h.batch({ browse: true })), { code: 'INVALID_BROWSE_ACTION' });
+  for (const change of [{ effect: true }, { interaction: {} }, { preflightId: 'id' }, { type: 'upload' }, { target: { x: 1, y: 2 } }]) {
+    assert.throws(() => validateFastCommand(h.command('browse', { actions: [{ ...click, ...change }] })), { code: 'INVALID_BROWSE_ACTION' });
+  }
+  assert.equal((await h.session.execute(command)).reason, 'BROWSE_SCOPE_REQUIRED');
+  assert.deepEqual(h.effects, []);
+});
+
+test('browse retries only the metadata read across a delayed navigation', async t => {
+  const h = profileHarness(t);
+  h.state.pageVersion = '1:doc:0';
+  await h.session.execute(h.command('observe', {}));
+  let reads = 0;
+  h.browser.act = async action => h.effects.push(action.actionId);
+  h.browser.meta = async () => {
+    if (h.effects.length && ++reads === 1) throw Object.assign(Error('transition'), { code: 'OBSERVATION_UNAVAILABLE' });
+    if (reads > 2) h.state.url = 'http://fixture.test/arrived';
+    return { ...h.state };
+  };
+  const reply = await h.session.execute(h.command('browse', { actions: [{ type: 'click', target: { ref: 'r1' } }] }));
+  assert.equal(reply.status, 'confirmed', reply.reason);
+  assert.equal(reply.result.transition, 'page-changed');
+  assert.equal(reply.result.observation.url, 'http://fixture.test/arrived');
+  assert.equal(h.effects.length, 1);
+});
+
+test('transient browse read failures recover within a single dispatch, without retrying authority errors', async t => {
+  for (const error of ['OBSERVATION_UNAVAILABLE', 'AUTHORIZATION_CHANGED']) {
+    const h = profileHarness(t);
+    await h.session.execute(h.command('observe', {}));
+    let reads = 0;
+    h.browser.observe = async () => {
+      if (!reads++) throw Object.assign(new Error('loading'), { code: error });
+      return { ...h.state, items: [], total: 0 };
+    };
+    const r = await h.session.execute(h.command('browse', { actions: [{ type: 'navigate', value: h.state.url }] }));
+    if (error === 'OBSERVATION_UNAVAILABLE') assert.equal(r.status, 'confirmed');
+    else assert.equal(r.reason, error);
+    assert.equal(h.effects.length, 1);
+  }
+});
+
+test('a late native click obstruction remains visible without inferring safe redelivery', async t => {
+  const h = profileHarness(t);
+  await h.session.execute(h.command('observe', {}));
+  h.browser.act = async () => { throw Object.assign(Error('layer intercepts pointer events'), {name:'TimeoutError'}); };
+  const r = await h.session.execute(h.command('browse', {actions:[{type:'click',target:{ref:'r1'}}]}));
+  assert.equal(r.status, 'stopped');
+  assert.equal(r.result.details.pointer, 'covered');
+  assert.equal(r.result.details.next, 'inspect-blocker');
+  assert.equal(r.result.details.doNotReplay, true);
+  assert.notEqual(r.result.details.dispatched, false);
+});
+
+test('a slow document root gets a bounded grace period without repeating the navigation', async t => {
+  const h = profileHarness(t);
+  await h.session.execute(h.command('observe', {}));
+  const observe = h.browser.observe;
+  let reads = 0;
+  h.browser.observe = async opts => {
+    if (++reads <= 5) throw Object.assign(Error('no root'), { code: 'OBSERVATION_UNAVAILABLE', details: { cause: 'DOCUMENT_NOT_READY' } });
+    return observe(opts);
+  };
+  const r = await h.session.execute(h.command('browse', { actions: [{ type: 'navigate', value: h.state.url }] }));
+  assert.equal(r.status, 'confirmed', r.reason);
+  assert.equal(r.result.readRetries, 5);
+  assert.equal(h.effects.length, 1);
+});
+
+test('a missing body after all polls gets one bounded browser event, not another dispatch', async t => {
+  const h = profileHarness(t);
+  await h.session.execute(h.command('observe', {}));
+  const observe = h.browser.observe;
+  let events = 0;
+  h.browser.page.waitForLoadState = async (state, {timeout}) => {
+    assert.equal(state, 'domcontentloaded');
+    assert.ok(timeout > 0 && timeout <= 2000);
+    events++;
+  };
+  h.browser.observe = async opts => {
+    if (!events) throw Object.assign(Error('root missing'), {code:'OBSERVATION_UNAVAILABLE', details:{cause:'DOCUMENT_NOT_READY'}});
+    return observe(opts);
+  };
+  const r = await h.session.execute(h.command('browse', { actions: [{ type: 'navigate', value: h.state.url }] }));
+  assert.equal(r.status, 'confirmed', r.reason);
+  assert.equal(r.result.readRetries, 7);
+  assert.equal(events, 1);
+  assert.equal(h.effects.length, 1);
+});
+
+test('browse read budget starts on late failure; a dispatched action is never replayed', async t => {
+  for (const recovers of [true, false]) {
+    const h = profileHarness(t);
+    await h.session.execute(h.command('observe', {}));
+    const observe = h.browser.observe;
+    let reads = 0;
+    h.browser.observe = async opts => {
+      if (!reads++ && recovers) await new Promise(resolve => setTimeout(resolve, 600));
+      if (opts.scope === 'main' || recovers && reads > 1) return observe();
+      throw Object.assign(Error('context destroyed'), { code: 'OBSERVATION_UNAVAILABLE' });
+    };
+    const r = await h.session.execute(h.command('browse', { actions: [{ type: 'navigate', value: h.state.url }] }));
+    assert.equal(r.status, recovers ? 'confirmed' : 'stopped');
+    assert.equal(h.effects.length, 1);
+    if (recovers) assert.equal(r.result.readRetries, 1);
+    else {
+      assert.ok(r.result.readRetries > 0 && r.result.readRetries <= 4);
+      assert.equal(r.reason, 'OBSERVATION_UNAVAILABLE');
+      assert.deepEqual(r.result.delivery, { actionId: h.effects[0], actionType: 'navigate', dispatched: true, doNotReplay: true, next: 'inspect-current-page' });
+      assert.equal(r.observation.diagnosticScope, 'main');
+      assert.equal(r.result.outcome, undefined);
+      assert.deepEqual(h.records.findLast(e => e.type === 'command-result').payload.result.delivery, r.result.delivery);
+    }
+  }
+});
+
+test('browse preserves dispatch on interrupted metadata but never on a subsequent rejected gesture', async t => {
+  for (const failRead of [true, false]) {
+    const h = profileHarness(t);
+    await h.session.execute(h.command('observe', {}));
+    const meta = h.browser.meta;
+    h.browser.meta = async () => {
+      if (failRead && h.effects.length) throw Object.assign(Error('loading'), { code: 'OBSERVATION_UNAVAILABLE' });
+      return meta();
+    };
+    h.browser.validateAction = async (_, ms, options) => {
+      assert.equal(options.browse, true);
+      if (h.effects.length) throw Object.assign(Error('blocked'), { code: 'TARGET_NOT_ACTIONABLE' });
+    };
+    const actions = ['a', 'b'].map(v => ({ type: 'fill', target: { selector: '#search' }, value: v }));
+    const r = await h.session.execute(h.command('browse', { actions }));
+    assert.equal(r.reason, failRead ? 'OBSERVATION_UNAVAILABLE' : 'TARGET_NOT_ACTIONABLE');
+    assert.equal(h.effects.length, 1);
+    assert.equal(r.result.delivery?.dispatched, failRead ? true : undefined);
+    assert.equal(r.result.details?.dispatched, failRead ? true : undefined);
+    if (!failRead) assert.deepEqual(r.result.priorDelivery, { actionIds: [h.effects[0]], doNotReplay: true });
+  }
+});
+
+test('a completed gesture remains visible when its deadline expires during dispatch', async t => {
+  const h = profileHarness(t, { act: () => new Promise(resolve => setTimeout(resolve, 180)) });
+  await h.session.execute(h.command('observe', {}));
+  const r = await h.session.execute(h.command('browse', { timeoutMs: 100, actions: [{ type: 'click', target: { ref: 'r1' } }] }));
+  assert.equal(r.reason, 'CONDITION_TIMEOUT');
+  assert.equal(r.result.delivery.doNotReplay, true);
+  assert.equal(r.result.progress.next, 'inspect-current-page');
+  assert.equal(h.effects.length, 1);
+});
+
+test('redaction does not invent a navigation or hide a changed destination, and invalid selectors do not retry', async t => {
+  for (const scenario of ['stable', 'changed', 'invalid']) {
+    const h = profileHarness(t);
+    h.state.url += '?token=privateFixtureA';
+    await h.session.execute(h.command('observe', {}));
+    let reads = 0;
+    h.browser.observe = async () => {
+      reads++;
+      if (scenario === 'invalid') throw Object.assign(Error('invalid'), { code: 'OBSERVATION_UNAVAILABLE', details: { cause: 'INVALID_SELECTOR' } });
+      if (scenario === 'changed' && reads === 1) h.state.url = h.state.url.replace('privateFixtureA', 'privateFixtureB');
+      return { ...h.state, url: 'http://fixture.test/social?token=[REDACTED]', items: [], total: 0 };
+    };
+    const r = await h.session.execute(h.command('browse', { actions: [{ type: 'navigate', value: 'http://fixture.test/social' }] }));
+    assert.equal(r.status, scenario === 'invalid' ? 'stopped' : 'confirmed');
+    assert.equal(r.result.readRetries, scenario === 'changed' ? 1 : undefined);
+    assert.doesNotMatch(JSON.stringify(r), /privateFixture/);
+    assert.equal(h.effects.length, 1);
+  }
+});
+
+test('identical scene failures advise route change but do not lock a recovered or narrower inspection', async t => {
+  const h = profileHarness(t);
+  const read = scope => h.session.execute(h.command('observe', { scope }));
+  const observe = h.browser.observe;
+  const broken = async () => { throw Object.assign(Error('loading'), { code: 'OBSERVATION_UNAVAILABLE' }); };
+  h.browser.observe = broken;
+  assert.equal((await read()).result.progress.attempts, 1);
+  assert.equal((await read()).result.progress.next, 'change-route-or-stop');
+  assert.equal((await read('h1')).result.progress.attempts, 1);
+  assert.equal((await read()).result.progress.remaining, 0);
+  h.browser.observe = observe;
+  assert.equal((await read()).status, 'confirmed');
+  h.browser.observe = broken;
+  assert.equal((await read()).result.progress.attempts, 1);
+});
+
+test('outcome contract rejects invalid, sensitive and cross-tab requests before the browser runs', t => {
+  const h = profileHarness(t);
+  const origin = new URL(h.state.url).origin;
+  const actions = [{ type: 'click', target: { ref: 'r1' } }];
+  const check = { selector: 'h1', text: 'Ready' };
+  const outcome = { id: 'inspect', origin, checks: [check] };
+  for (const overrides of [{ checks: [] }, { checks: [check, check] }, { timeoutMs: 10 }, { origin: origin + '/other' },
+    { mode: 'ambiguous' }, { checks: [{ selector: 'h1', text: 'token=secret' }] }, { checks: [{ ...check, contains: 'R' }] },
+    { checks: [{ ...check, text: ' ' }] }, { checks: [{ ...check, selector: '*' }] }, { script: true }]) {
+    assert.throws(() => validateFastCommand(h.command('browse', { actions, outcome: { ...outcome, ...overrides } })), { code: 'INVALID_OUTCOME' });
+  }
+  for (const a of [{ ...actions[0], pageId: 'another' }, { type: 'new-tab', value: origin }]) {
+    assert.throws(() => validateFastCommand(h.command('browse', { actions: [a], outcome })), { code: 'INVALID_OUTCOME' });
+  }
+  assert.throws(() => validateFastCommand(h.batch({ outcome })), { code: 'INVALID_OUTCOME' });
+  assert.deepEqual(h.effects, []);
+});
+
+test('outcome refuses late, disappearing and same-origin unauthorized evidence', async t => {
+  for (const scenario of ['late', 'gone', 'forbidden']) {
+    const h = profileHarness(t);
+    h.state.pageVersion = '1:doc:1';
+    const allowed = h.state.url;
+    h.runtime.input.authorization.resourceIds = [allowed];
+    await h.session.execute(h.command('observe', {}));
+    let sampled = 0, vanished = false;
+    h.browser.act = async action => h.effects.push(action.actionId);
+    h.browser.readOutcome = async (goal, url) => {
+      assert.equal(url, allowed);
+      const after = h.effects.length === 1;
+      if (after && scenario === 'late') await new Promise(resolve => setTimeout(resolve, 120));
+      if (after && scenario === 'forbidden') h.state.url = allowed + '/other';
+      sampled++;
+      return { pageId: h.state.pageId, url, document: 'doc', checks: [
+        after && !vanished ? { matched: true, text: 'Ready' } : { reason: 'different' }
+      ] };
+    };
+    h.browser.observe = async () => {
+      vanished = scenario === 'gone';
+      return { ...h.state, items: [], total: 0 };
+    };
+    const r = await h.session.execute(h.command('browse', { actions: [{ type: 'click', target: { ref: 'r1' } }],
+      outcome: { id: 'test', origin: new URL(allowed).origin, checks: [{ selector: 'h1', text: 'Ready' }], timeoutMs: scenario === 'late' ? 100 : 500 } }));
+    assert.equal(r.reason, scenario === 'forbidden' ? 'OUTCOME_SCOPE_CHANGED' : 'OUTCOME_UNVERIFIED', JSON.stringify(r));
+    assert.equal(sampled, scenario === 'gone' ? 4 : 2);
+    assert.equal(h.effects.length, 1);
+  }
+});
+
+test('nextProbe overlaps only geometry with outcome proof; changed and blocked scenes cannot reuse it', async t => {
+  for (const scenario of ['stable','revision','cover','failure','stalled','proof-lost']) {
+    const h = profileHarness(t);
+    h.state.pageVersion = '1:doc:1';
+    await h.session.execute(h.command('observe', {}));
+    const calls = [];
+    let proofs = 0;
+    h.browser.act = async action => h.effects.push(action.actionId);
+    h.browser.page.url = () => h.state.url;
+    h.browser.page.evaluate = async () => {
+      if (!h.effects.length) return [2,0];
+      calls.push('layout-' + proofs);
+      if (proofs === 1 && scenario === 'stalled') return new Promise(() => {});
+      if (proofs === 1 && scenario === 'failure') throw Error('renderer unavailable');
+      return [2, Number(proofs > 1 && scenario === 'cover')];
+    };
+    h.browser.readOutcome = async (_, url) => {
+      if (h.effects.length) {
+        calls.push('proof-' + (++proofs));
+        if (proofs === 2 && scenario === 'revision') h.state.pageVersion = '1:doc:2';
+      }
+      return { pageId:h.state.pageId, url, document:'doc', checks:[
+        proofs && !(proofs === 3 && scenario === 'proof-lost') ? { matched:true, text:'Done' } : { reason:'different' }
+      ] };
+    };
+    h.browser.observe = async () => {
+      calls.push('observe');
+      return { ...h.state, items:[], total:0, matches:[{recommended:'r1'}] };
+    };
+    const r = await h.session.execute(h.command('browse', {
+      actions:[{type:'click',target:{ref:'r1'}}], nextProbe:{ queries:['Next'] },
+      outcome:{ id:'done',origin:'http://fixture.test',checks:[{selector:'h1',text:'Done'}] }
+    }));
+    assert.equal(h.effects.length,1);
+    assert.deepEqual(calls.slice(0,3),['proof-1','layout-1','proof-2']);
+    assert.equal(proofs,3);
+    if (scenario === 'proof-lost') { assert.equal(r.reason,'OUTCOME_UNVERIFIED'); continue; }
+    assert.equal(r.status,'confirmed',r.reason);
+    assert.equal(r.result.outcome.samples,3);
+    const {stability,matches} = r.result.observation;
+    assert.equal(stability.state,scenario === 'cover' ? 'blocked' : scenario === 'stalled' ? 'unknown' : 'stable');
+    assert.equal(matches[0].recommended, stability.state === 'stable' ? 'r1' : undefined);
+    assert.equal(calls.filter(c => c === 'layout-2').length,scenario === 'stable' ? 1 : scenario === 'stalled' ? 0 : 2);
+    assert.deepEqual(calls.slice(-2),['observe','proof-3']);
+  }
+});
+
+test('failed final proof consumes the route budget; read-only probes never claim a gesture', async t => {
+  for (const readOnly of [false, true]) {
+    const h = profileHarness(t);
+    h.state.pageVersion = '1:doc:0';
+    await h.session.execute(h.command('observe', {}));
+    let success = false;
+    h.browser.act = async action => { h.effects.push(action.actionId); success = true; };
+    h.browser.observe = async () => { success = false; return { ...h.state, items: [], total: 0 }; };
+    h.browser.readOutcome = async (_, url) => ({ pageId: h.state.pageId, url, document: 'doc',
+      checks: [success ? { matched: true, text: 'Done' } : { reason: 'different' }] });
+    const outcome = { id: 'flash', origin: 'http://fixture.test', checks: [{ selector: 'h1', text: 'Done' }], timeoutMs: 200 };
+    const run = () => h.session.execute(h.command('browse', { actions: [{ type: readOnly ? 'read' : 'click', target: { ref: 'r1' } }], outcome }));
+    for (let i = 1; i <= 2; i++) {
+      const r = await run();
+      assert.equal(r.reason, 'OUTCOME_UNVERIFIED');
+      assert.equal(r.result.details.dispatched, !readOnly);
+      assert.equal(r.result.progress.attempts, i);
+    }
+    assert.equal((await run()).reason, 'NO_PROGRESS');
+    assert.equal(h.effects.length, readOnly ? 0 : 2);
+  }
+});
+
+test('unchanged browse clicks cannot turn into an unbounded loop or business success', async t => {
+  const h = profileHarness(t);
+  h.state.pageVersion = '1:doc:42';
+  h.browser.act = async action => {
+    h.effects.push(action.actionId);
+    h.state.pageVersion = (1 + h.effects.length) + ':doc:42';
+  };
+  await h.session.execute(h.command('observe', {}));
+  const click = () => h.session.execute(h.command('browse', { actions: [{ type: 'click', target: { ref: 'r1' } }] }));
+  const first = await click();
+  assert.equal(first.result.transition, 'same-document');
+  assert.equal(first.result.progress.reason, 'no-visible-transition');
+  assert.equal(first.result.verification.businessResultVerified, false);
+  assert.equal((await click()).result.progress.remaining, 0);
+  assert.equal((await click()).reason, 'NO_PROGRESS');
+  assert.equal(h.effects.length, 2);
+});
+
+test('two misses stop identical actions and finds, not a different route or a corrected page', async t => {
+  const h = profileHarness(t);
+  h.state.pageVersion = '1:doc:0';
+  let attempts = 0;
+  h.browser.validateAction = async action => {
+    if (action.target.ref !== 'r1') return;
+    attempts++;
+    throw Object.assign(Error('covered'), { code: 'TARGET_NOT_ACTIONABLE' });
+  };
+  const find = query => h.session.execute(h.command('find', { query }));
+  const click = ref => h.session.execute(h.command('browse', { actions: [{ type: 'click', target: { ref },
+    expected: { selector: '#menu', state: 'visible' } }] }));
+  assert.equal((await find('open')).result.progress.remaining, 1);
+  assert.equal((await find(' OPEN ')).result.progress.remaining, 0);
+  assert.equal((await find('open')).reason, 'NO_PROGRESS');
+  assert.equal((await find('alternative')).result.progress.remaining, 1);
+  assert.equal((await click('r1')).result.progress.remaining, 1);
+  h.state.pageVersion = '2:doc:15';
+  assert.equal((await click('r1')).result.progress.remaining, 0);
+  await h.session.execute(h.command('observe', {}));
+  assert.equal((await click('r1')).reason, 'NO_PROGRESS');
+  assert.equal(attempts, 2);
+  assert.equal((await click('r2')).status, 'confirmed');
+  assert.equal((await click('r1')).result.progress.remaining, 1);
+  assert.equal(attempts, 3);
+});
+
+test('a failed scene allows only a scoped bare navigation from the same readable origin and document', async t => {
+  for (const scenario of ['ok', 'unsafe-target', 'wrong-origin', 'new-document', 'handback']) {
+    const h = profileHarness(t);
+    const observe = h.browser.observe;
+    await h.session.execute(h.command('observe', {}));
+    h.browser.observe = async () => { throw Object.assign(Error('unavailable'), { code: 'OBSERVATION_UNAVAILABLE' }); };
+    const read = await h.session.execute(h.command('observe', {}));
+    assert.equal(read.result.recovery, 'navigate-only');
+    const action = { type: 'navigate', value: 'http://fixture.test/next' };
+    if (scenario === 'handback') { h.control({ action: 'takeover' }); h.control({ action: 'resume' }); }
+    if (scenario === 'new-document') h.state.pageVersion = 'v2';
+    if (scenario === 'wrong-origin') action.value = 'http://not-allowed.test/';
+    if (scenario === 'unsafe-target') action.target = { ref: 'r7' };
+    h.browser.observe = observe;
+    const next = await h.session.execute(h.command('batch', { actions: [action] }));
+    assert.equal(next.status, scenario === 'ok' ? 'confirmed' : 'stopped', scenario + ': ' + next.reason);
+    assert.equal(h.effects.length, scenario === 'ok' ? 1 : 0);
+  }
+});
+
 test('a late local transition extends readback without repeating the action', async t => {
   let changedAt;
   const h = harness({
@@ -390,6 +772,24 @@ test('reconciliation always emits actual identity and observed URL for Manager p
   assert.equal(result.url, h.state.url);
   assert.ok(h.records.some((item) => item.type === 'authorize'));
   await h.session.dispose();
+});
+
+test('completed one-shot watches release their slots; active watches remain bounded', async t => {
+  const h = harness();
+  t.after(() => h.session.dispose());
+  const start = (watchId, once) => h.session.execute(h.command('wait', {
+    watch:true, once, watchId, condition:{ target:{ selector:'#ready' }, state:'visible' }, pollMs:100
+  }));
+  for (let i = 0; i < 16; i++) {
+    const reply = await start('complete-' + i, true);
+    assert.equal(reply.status, 'confirmed', reply.reason);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(h.records.filter(r => r.type === 'event' && r.payload.type === 'watch.changed').length, 16);
+  for (let i = 0; i < 8; i++) assert.equal((await start('continuous-' + i, false)).status, 'confirmed');
+  assert.equal((await start('overflow', false)).reason, 'WATCH_LIMIT');
+  await h.session.execute(h.command('wait', { cancelWatch:'continuous-0' }));
+  assert.equal((await start('replacement', false)).status, 'confirmed');
 });
 
 test('watcher rebinds once after a bounded navigation context failure and checks live read authority', async () => {

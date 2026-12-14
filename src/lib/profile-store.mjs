@@ -75,9 +75,10 @@ function safeDeletionPath(root, profileId, deletionId, recordedPath = null, alia
 
 function findProfile(data, identifier) {
   const key = String(identifier ?? '').trim();
-  const profile = key.startsWith('bit:') ? data.profiles.find((item) => item.bitProfileId === key.slice(4)) : data.profiles.find((item) => (
-    item.id === key || item.name.toLowerCase() === key.toLowerCase()
-  ));
+  // Once a task is bound, another Profile renamed to resemble its ID must
+  // never intercept a lease, cleanup, or lookup of the original Profile.
+  const profile = key.startsWith('bit:') ? data.profiles.find((item) => item.bitProfileId === key.slice(4)) :
+    data.profiles.find(item => item.id === key) || data.profiles.find(item => item.name.toLowerCase() === key.toLowerCase());
   if (!profile) throw new ProfileStoreError('PROFILE_NOT_FOUND', `Profile ${key || '(empty)'} was not found`, 404);
   return profile;
 }
@@ -562,6 +563,26 @@ export class ProfileStore {
     return released;
   }
 
+  // Only called after the Manager verified the original BitBrowser binding.
+  // Compare the whole snapshot, including expiry: a concurrent renewal also
+  // invalidates the proof, even if generation and nonce have not changed.
+  async releaseInactiveBitLease({ id, bitProfileId, lease }) {
+    let released = false;
+    await this.#store.update(data => {
+      const profile = findProfile(data, id);
+      if (!bitProfileId || profile.bitProfileId !== bitProfileId || profile.state !== 'error' ||
+          !validLease(lease) || lease.identityUntrusted || lease.kind !== 'task' ||
+          lease.generation !== profile.leaseGeneration || lease.ownerId !== `task:${lease.taskId}` ||
+          JSON.stringify(profile.lease) !== JSON.stringify(lease) || Date.parse(lease.expiresAt) > this.#now() ||
+          this.#processAlive(lease.pid)) return;
+      profile.lease = null;
+      profile.state = 'idle';
+      profile.updatedAt = nowIso(this.#now);
+      released = true;
+    });
+    return released;
+  }
+
   async recoverExpiredLeases() {
     const data = await this.#store.read();
     const recoverable = new Map();
@@ -590,8 +611,8 @@ export class ProfileStore {
         continue;
       }
       // The directory of a Bit binding is local bookkeeping, never the
-      // external browser's profile. Only trusted Worker cleanup proof can
-      // release this lease, even after the Worker dies or its lease expires.
+      // external browser's profile. Without Worker proof only a separate
+      // verified external recheck may release a previously ready Bit task.
       if (profile.bitProfileId || Date.parse(lease.expiresAt) > this.#now()) continue;
       const usage = await this.#profileUsageProbe(profile.userDataDir).catch(() => 'unknown');
       if (usage === false || usage === 'inactive') {

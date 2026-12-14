@@ -4,7 +4,7 @@
 
 # Eric Task Master · 任务大师
 
-当前支持基线已回退至 **3.1.11**：编写小型 `.mjs` 任务，通过 CLI 执行并持续读取进度与结果。本版**不包含** 3.2.0 起引入的 `ops / operations` 运营模式。新部署统一从 [Latest](https://github.com/npcworkspace-cmyk/eric-task-master/releases/latest) 获取匹配的 3.1.11 运行时与 Skill；后续版本保留为发布历史。
+当前源码支持[实时交互、批量采集、Site Skill 和比特桥接](docs/AGENT-RUNTIME.md)，也能继续运行独立的 `.mjs` 任务。[Latest 安装包](https://github.com/npcworkspace-cmyk/eric-task-master/releases/latest) 与源码分开发布，请使用和安装包匹配的 Skill。如果 `taskmaster --help` 中没有 `ops`，表示本机运行时仅支持脚本，单独更新 Skill 不会升级运行时。
 
 **让 Agent 离开对话框以后，任务仍然继续。**
 

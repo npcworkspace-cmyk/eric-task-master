@@ -3,7 +3,7 @@ import { mkdtemp, readFile, readdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { createAgentSiteSkills, hashSiteSkillName } from '../src/lib/agent-site-skills.mjs';
+import { createAgentSiteSkills, hashSiteSkillName, matchingSiteSkillHints } from '../src/lib/agent-site-skills.mjs';
 import { removeTestTree } from './test-fs.mjs';
 
 const site = 'example.com';
@@ -42,6 +42,40 @@ test('private learning requires independent evidence, invalidates failed reads a
   assert.deepEqual(await skills.list({ profileId: secondProfile, site }), []);
   assert.equal((await skills.learn(proof(3, { outcome: 'failed' }))).rule.status, 'invalidated');
   assert.deepEqual(await skills.list({ profileId: firstProfile, site }), []);
+});
+
+test('fresh private reads only activate explicitly learned candidates, never manual rules, unrelated tasks or rolled back lessons', async t => {
+  const { skills, filePath } = await fixture(t);
+  const proof = (n, edits) => receipt(n, firstProfile, { scope: 'private', ...edits });
+  const verify = evidence => skills.learn(evidence, { verifyOnly: true });
+  assert.equal((await verify(proof(1))).learned, false);
+  assert.deepEqual(await skills.list({ site, profileId: firstProfile, includeCandidates: true }), []);
+  const candidate = (await skills.learn(proof(1))).rule;
+  const saved = await readFile(filePath, 'utf8');
+  for (const edits of [{ taskId: 'operation_1' }, { site: 'sub.example.com' }, { profileId: secondProfile }, { outcome: 'failed' }]) {
+    assert.equal((await verify(proof(2, edits))).learned, false);
+  }
+  assert.equal(await readFile(filePath, 'utf8'), saved);
+  assert.equal((await verify(proof(2))).rule.status, 'active');
+  assert.equal((await verify(proof(3))).learned, false);
+  await skills.rollback({ ruleId: candidate.ruleId, profileId: firstProfile });
+  assert.equal((await verify(proof(4))).learned, false);
+  await skills.propose({ site, scope: 'private', recipe: firstRecipe, evidence: proof(5) });
+  assert.equal((await verify(proof(6))).learned, false);
+  assert.deepEqual(await skills.list({ site, profileId: firstProfile }), []);
+  await assert.rejects(verify(proof(7, { site: 'catalog.localhost' })), { code: 'INVALID_SITE_SKILL' });
+});
+
+test('hints rebind to a unique current semantic match, deduplicate and skip hidden or disabled controls', () => {
+  const rule = { recipe: firstRecipe, status: 'active' };
+  const target = { role: 'heading', name: 'Changes', ref: 'r9' };
+  const hints = matchingSiteSkillHints([rule, rule], [target]);
+  assert.deepEqual(hints, [{ ...rule, currentTarget: target }]);
+  for (const items of [[target, { ...target, ref: 'r8' }], [{ ...target, pointer: 'hidden' }],
+    [{ ...target, disabled: true }], [{ ...target, role: 'link' }]]) {
+    assert.deepEqual(matchingSiteSkillHints([rule], items), []);
+  }
+  assert.deepEqual(matchingSiteSkillHints([{ ...rule, status: 'candidate' }], [target]), []);
 });
 
 test('public rules require same-recipe receipts from a different task and Profile, then survive Manager restart', async (t) => {

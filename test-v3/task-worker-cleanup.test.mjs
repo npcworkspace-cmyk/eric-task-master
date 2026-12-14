@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -84,6 +84,25 @@ test('stopping a pending launch returns immediately and acknowledges its eventua
   await nextTurn();
   assert.equal(env.cleanups.length, 1);
   assert.equal(env.track.confirmations, 1);
+});
+
+test('BitBrowser uses task-private artifacts even if system temp is unavailable; clean after a confirmed launch failure', async (t) => {
+  const env = await fixture(t);
+  let scratch;
+  const result = await runTaskWorker({ ...env.config, builtin: 'fast-operations', profile: { bitProfileId: 'qa-bit' } }, {
+    ...env.options, loadPlaywright: async () => ({}),
+    loadBitBrowser: async () => ({ openBitBrowserTask: async (_, options) => {
+      scratch = options.artifactsDir;
+      await writeFile(path.join(scratch, 'sample'), 'temporary');
+      throw Object.assign(new Error('No browser opened'), { code:'BITBROWSER_WINDOW_BUSY', bitBrowserTabCleanupConfirmed:true });
+    } })
+  });
+  assert.equal(result.error.code, 'BITBROWSER_WINDOW_BUSY');
+  assert.equal(path.dirname(scratch), env.root);
+  assert.notEqual(scratch, env.config.outputDir);
+  await eventually(() => env.track.confirmations === 1, 'cleanup confirmed');
+  await assert.rejects(access(scratch), {code:'ENOENT'});
+  await access(env.config.outputDir);
 });
 
 test('BitBrowser disconnection ends the Worker and cannot turn a failed window close into a cleanup ACK', async (t) => {
@@ -188,8 +207,8 @@ test('a normal close finishing after its deadline still acknowledges real cleanu
   assert.deepEqual(env.cleanups[0].details, { phase: 'close', reason: 'timeout', elapsedMs: 10_000 });
   assert.equal(env.track.confirmations, 0);
   closed.resolve();
-  // Give the already-started close and its acknowledgement time to settle.
-  for (let turn = 0; turn < 10; turn++) await nextTurn();
+  // Wait for the original close, including asynchronous scratch disposal.
+  await eventually(() => env.track.confirmations === 1, 'late cleanup acknowledged');
   assert.deepEqual(env.cleanups.map((message) => message.browserClosed), [false, true]);
   assert.equal(env.track.confirmations, 1);
   assert.equal(env.track.closes, 1);

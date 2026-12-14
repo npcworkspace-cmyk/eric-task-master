@@ -1,5 +1,6 @@
 import { fingerprint, opsError, scopeIncludes } from './operations-contracts.mjs';
 import { redactSensitiveText } from './redaction.mjs';
+import { entrySearch } from '../runtime/agent-probe.mjs';
 
 function pageUrl(value) {
   let url;
@@ -13,6 +14,7 @@ function pageUrl(value) {
 
 export async function openLivePage({ url, body, start, request, detail, waitMs }) {
   const page = pageUrl(url);
+  if (body.openProbe !== undefined) entrySearch(body.openProbe);
   const scope = body.authorization;
   if (scope?.scope === 'identity' || (scope?.accountId && scope.scope !== 'profile')) {
     throw opsError('STRICT_BOOTSTRAP_REQUIRED', 'Use ops start and observe for an identity-scoped session');
@@ -28,9 +30,11 @@ export async function openLivePage({ url, body, start, request, detail, waitMs }
   try {
     const { command } = await request(`/v1/operations/${id}/commands?waitMs=${waitMs}&detail=${detail}`, 'POST', {
       commandId, sessionGuard: { taskId: operation.taskId, after: null }, kind: 'batch',
-      payload: { actions: [{ type: 'navigate', effect: false, value: page.href }] }
+      payload: { actions: [{ type: 'navigate', effect: false, value: page.href }],
+        ...(body.openProbe !== undefined && {openProbe:body.openProbe}) }
     });
     return { ...command, id, taskId: operation.taskId, profileName: operation.profileName,
+      ...(operation.profileDispatch ? { profileDispatch: operation.profileDispatch } : {}),
       browserSelection: operation.browserSelection, mode: operation.mode, commandId };
   } catch (error) {
     error.details = { ...error.details, operationId: id, taskId: operation.taskId, commandId };

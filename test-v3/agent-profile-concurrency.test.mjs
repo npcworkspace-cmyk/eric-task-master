@@ -82,7 +82,12 @@ test('native Chrome runs two isolated Profiles in parallel and fences a second t
     const { command: value } = await api(`/operations/${operation.id}/commands?waitMs=20000&detail=full`, {
       commandId: `concurrency-${++sequence}`, kind, payload
     });
-    assert.equal(value.status, status, JSON.stringify(value));
+    if (value.status !== status) {
+      const { operation: current } = await api('/operations/' + operation.id + '?detail=full');
+      const owner = (await profiles())[operation.browserSelection.profileId];
+      assert.fail(JSON.stringify({ expected: status, value, worker: current.task?.state, cause: current.task?.error?.code,
+        delivered: current.commands.find(c => c.commandId === value.commandId)?.delivered, ownerState: owner?.state, leaseTask: owner?.lease?.taskId }));
+    }
     return value;
   };
   const batch = (operation, ...actions) => command(operation, 'batch', { actions });
@@ -152,7 +157,8 @@ test('native Chrome runs two isolated Profiles in parallel and fences a second t
   assert.deepEqual(new Set((await tabs(a)).map(tab => tab.pageId)), new Set(pagesA.filter(pageId => pageId !== pagesA[1])));
   assert.deepEqual(new Set((await tabs(b)).map(tab => tab.pageId)), new Set([firstB.pageId, probeB.pageId]));
 
-  await stop(a);
+  const stopped = await stop(a);
+  assert.notEqual(stopped.result?.task?.error?.code, 'TASK_CLEANUP_UNCONFIRMED');
   const [fresh, stillB] = await Promise.all([tabs(contender), batch(b, read(firstB.pageId))]);
   assert.ok(fresh.length > 0 && fresh.every(tab => !pagesA.includes(tab.pageId) && tab.url === 'about:blank'), JSON.stringify(fresh));
   assert.equal(stillB.result.actions[0].text, 'Page B-1');

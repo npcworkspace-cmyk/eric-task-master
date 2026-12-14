@@ -40,13 +40,17 @@ Profiles:
 Agent:
   taskmaster ops schema
   taskmaster ops open URL [--profile NAME_OR_ID] [--goal TEXT] [--input JSON_OR_@FILE_OR_-]
+  taskmaster ops open-stream URL [--profile NAME_OR_ID] [--goal TEXT] [--input JSON_OR_@FILE] < commands.ndjson
   taskmaster ops start [--profile NAME_OR_ID] [--input JSON_OR_@FILE_OR_-]
   taskmaster ops handoff [OPERATION_ID]
+  taskmaster ops performance
+  taskmaster ops explore URL --goal TEXT [--profile NAME_OR_ID] [--input JSON_OR_@FILE_OR_-]
+  taskmaster ops explore-next OP_ID --input JSON_OR_@FILE_OR_-
   taskmaster ops collect OPERATION_ID --input JSON_OR_@FILE_OR_-
   taskmaster ops bind-bit BIT_PROFILE_ID [--name NAME]
   taskmaster ops command|stream|get|events|stop OPERATION_ID
   taskmaster ops queue-create --input JSON_OR_@FILE | queue-list | queue-get|queue-cancel QUEUE_ID
-  taskmaster sites list|learn|propose|replay|promote|rollback --input JSON_OR_@FILE_OR_-
+  taskmaster sites list|learn|propose|replay|promote|rollback|review --input JSON_OR_@FILE_OR_-
 
 Manager:
   taskmaster panel
@@ -76,7 +80,11 @@ function parseArgs(argv) {
     }
     const key = value.slice(2);
     const next = argv[index + 1];
-    if (next !== undefined && !next.startsWith('--')) {
+    // A global JSON flag can precede a command. Only consume explicit
+    // boolean values for it; leave positional commands and IDs intact.
+    if (key === 'json' && next !== 'true' && next !== 'false') {
+      options[key] = true;
+    } else if (next !== undefined && !next.startsWith('--')) {
       options[key] = next;
       index += 1;
     } else {

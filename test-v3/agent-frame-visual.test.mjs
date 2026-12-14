@@ -94,6 +94,23 @@ test('real cross-origin nested visual capture maps native input and rejects stal
   await leaf.locator('#hit-rule').evaluate(node => { node.sheet.cssRules[0].style.pointerEvents = 'auto'; });
   await assert.rejects(tools.resolvePoint(page, makePoint(geometryOnly)), { code: 'CAPTURE_TARGET_MISMATCH' });
   await leaf.locator('#hit-rule').evaluate(node => { node.sheet.cssRules[0].style.pointerEvents = 'none'; });
+
+  // Only the first unmasked frame after the raster reveals the interceptor.
+  // A final DOM check made before the surface is restored would miss it.
+  const restoring = await take();
+  await leaf.evaluate(() => {
+    const raf = window.requestAnimationFrame;
+    window.requestAnimationFrame = callback => raf.call(window, time => {
+      if (!document.adoptedStyleSheets.length) {
+        window.requestAnimationFrame = raf;
+        document.querySelector('#hit-rule').sheet.cssRules[0].style.pointerEvents = 'auto';
+      }
+      callback(time);
+    });
+  });
+  await assert.rejects(tools.resolvePoint(page, makePoint(restoring)), { code: 'CAPTURE_TARGET_MISMATCH' });
+  assert.equal(await leaf.evaluate(() => document.elementFromPoint(36, 34).id), 'interceptor');
+  await leaf.locator('#hit-rule').evaluate(node => { node.sheet.cssRules[0].style.pointerEvents = 'none'; });
   const repainted = await take();
   await leaf.evaluate(() => paint('#8844aa'));
   await assert.rejects(tools.resolvePoint(page, makePoint(repainted)), { code: 'STALE_CAPTURE_PAINT' });

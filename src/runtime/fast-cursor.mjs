@@ -10,14 +10,21 @@ export function cursorPoint(box, viewport) {
 // Decorative only: no Playwright mouse/focus APIs, input handlers or OS cursor.
 export function createFastCursor({ enabled = false } = {}) {
   const key = `__etm_cursor_${randomUUID().replaceAll('-', '')}`;
-  const touched = new Set();
+  const touched = new Map();
   let preference = Boolean(enabled), paused = false, disposed = false, generation = 0;
   let selected = null;
   let lastPosition = null;
   const available = () => preference && !paused && !disposed;
   const evaluate = async (page, payload) => {
     if (!page || page.isClosed?.()) return null;
-    touched.add(page);
+    if (!disposed && !touched.has(page)) {
+      const close = () => {
+        touched.delete(page);
+        if (selected === page) { generation++; selected = null; lastPosition = null; }
+      };
+      touched.set(page, close);
+      page.once?.('close', close);
+    }
     return page.evaluate(({ key: storageKey, action, point, click, visible }) => {
       let state = window[storageKey];
       if (!state) { state = { host: null, ownedHosts: new WeakSet(), hiddenDepth: 0, wantedVisible: false, animation: null }; window[storageKey] = state; }
@@ -49,8 +56,8 @@ export function createFastCursor({ enabled = false } = {}) {
     get enabled() { return preference; },
     get paused() { return paused; },
     get position() { return lastPosition; },
-    async select(page) { generation += 1; if (selected && selected !== page) await remove(selected); selected = page; lastPosition = null; },
-    async setEnabled(value) { preference = Boolean(value); generation += 1; if (!preference) await Promise.all([...touched].map((page) => evaluate(page, { action: 'remove' }))); },
+    async select(page) { generation += 1; if (selected && selected !== page) await remove(selected); selected = disposed || page?.isClosed?.() ? null : page; lastPosition = null; },
+    async setEnabled(value) { preference = Boolean(value); generation += 1; if (!preference) await Promise.all([...touched.keys()].map((page) => evaluate(page, { action: 'remove' }))); },
     async setPaused(value) { paused = Boolean(value); generation += 1; if (paused) await remove(selected); },
     async navigation(page) { if (page === selected) { generation += 1; lastPosition = null; await remove(page); } },
     async point(page, locator, { click = false, anchor = false } = {}) {
@@ -74,6 +81,11 @@ export function createFastCursor({ enabled = false } = {}) {
       try { return await capture(); }
       finally { await evaluate(page, { action: 'capture-restore', visible: available() && atGeneration === generation && selected === page }).catch(() => {}); }
     },
-    async dispose() { disposed = true; generation += 1; await Promise.allSettled([...touched].map(remove)); touched.clear(); selected = null; lastPosition = null; }
+    async dispose() {
+      disposed = true; generation += 1;
+      for (const [page, close] of touched) page.off?.('close', close);
+      await Promise.allSettled([...touched.keys()].map(remove));
+      touched.clear(); selected = null; lastPosition = null;
+    }
   };
 }

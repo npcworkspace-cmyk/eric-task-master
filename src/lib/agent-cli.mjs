@@ -11,13 +11,22 @@ export async function runAgentCli(group, action, args, options, {
     return emit(operationsSchema({ section: options.section }), Boolean(options.json));
   }
   const isSites = group === 'sites';
+  const performanceReport = group === 'ops' && action === 'performance';
+  if (performanceReport) {
+    assertAllowedOptions(options, []);
+    if (args.length) throw cliError('INVALID_ARGUMENT', 'ops performance reports the current Manager, not a single operation');
+  }
   const isQueue = group === 'ops' && ['queue-create', 'queue-list', 'queue-get', 'queue-cancel'].includes(action);
   assertAllowedOptions(options, isSites || isQueue ? ['input'] : ['input', 'profile', 'name', 'goal', 'after', 'wait-ms', 'detail', 'command', 'timeout']);
+  const openStream = group === 'ops' && action === 'open-stream';
+  if (openStream && (process.stdin.isTTY || options.input === '-')) {
+    throw cliError('STDIN_INPUT_REQUIRED', 'Pipe one command per line; use an inline object or @file for opening options');
+  }
   const context = await apiContext(options);
   if (!context.manager.capabilities?.includes('operations.durable')) {
     throw cliError('AGENT_RUNTIME_REQUIRED', 'Start this Agent build with a separate --state-dir; the running Manager does not support Agent operations.');
   }
-  if (['open', 'handoff', 'collect', 'learn'].includes(action) && !context.manager.capabilities.includes('agent.live-workflow')) {
+  if (['open', 'open-stream', 'handoff', 'collect', 'learn'].includes(action) && !context.manager.capabilities.includes('agent.live-workflow')) {
     throw cliError('LIVE_WORKFLOW_REQUIRED', 'This Manager does not support live workflows. Preserve active work and use a matching Manager.');
   }
   const detail = options.detail || 'compact';
@@ -31,7 +40,13 @@ export async function runAgentCli(group, action, args, options, {
     emit(result, Boolean(options.json));
     return result;
   };
-  const id = args[0];
+  let id = args[0];
+  if (performanceReport) {
+    if (!context.manager.capabilities.includes('agent.performance')) throw cliError('PERFORMANCE_UNAVAILABLE', 'Use a Manager with runtime performance reporting');
+    return output(await request('/v1/agent/performance'));
+  }
+  const lineReply = value => new Promise((resolve, reject) =>
+    process.stdout.write(JSON.stringify(value) + '\n', error => error ? reject(error) : resolve()));
   if (isQueue) {
     if (!context.manager.capabilities.includes('agent.collection-queue')) throw cliError('AGENT_QUEUE_REQUIRED', 'Use a Manager that supports the Agent collection queue');
     const queueRoute = '/v1/agent/collection-queues';
@@ -41,7 +56,7 @@ export async function runAgentCli(group, action, args, options, {
     return output(action === 'queue-cancel' ? await request(`${queueRoute}/${id}/cancel`, 'POST') : await request(`${queueRoute}/${id}`));
   }
   if (isSites) {
-    if (!['list', 'learn', 'propose', 'replay', 'promote', 'rollback'].includes(action)) throw cliError('UNKNOWN_COMMAND', `Unknown Site Skill command: ${action}`);
+    if (!['list', 'learn', 'propose', 'replay', 'promote', 'rollback','review'].includes(action)) throw cliError('UNKNOWN_COMMAND', `Unknown Site Skill command: ${action}`);
     return output(await request(`/v1/agent/site-skills/${action}`, 'POST', await parseJsonInput(options.input)));
   }
   if (action === 'bind-bit') {
@@ -56,27 +71,126 @@ export async function runAgentCli(group, action, args, options, {
     assertAllowedOptions(options, []);
     return output(await request(`/v1/agent/handoff${id ? '?id=' + encodeURIComponent(id) : ''}`));
   }
-  if (action === 'start' || action === 'open') {
+  const explore = action === 'explore';
+  if (explore || action==='explore-next') {
+    assertAllowedOptions(options,explore ? ['profile','goal','input']:['input']);
+    if (!context.manager.capabilities.includes('agent.explore-next'))
+      throw cliError('EXPLORATION_RUNTIME_REQUIRED','Use the matching Manager for protected exploration.');
+  }
+  if (action==='explore-next') {
+    const input=await parseJsonInput(options.input);
+    const {exploreInformation,cleanInformationURL,inspectDirectory}=await import('./agent-explore.mjs');
+    if (args.length!==1 || !/^op_[a-z0-9_-]+$/iu.test(id) || !input ||
+        !/^[a-z0-9_.:-]{1,160}$/iu.test(input.after||'') || typeof input.after!=='string' ||
+        Object.keys(input).some(k=>!['after','ref','offset','focus','repair','shortcut'].includes(k)) ||
+        input.shortcut!==undefined && (input.shortcut!==true || !input.ref || input.repair) ||
+        input.repair!==undefined && (input.repair!==true || !input.ref) ||
+        input.offset!==undefined && (!Number.isSafeInteger(input.offset) || input.offset<0 || input.offset>1000) ||
+        input.focus!==undefined && (typeof input.focus!=='string' || !input.focus.trim() || input.focus.length>100 ||
+          /[@<>\p{Cc}\p{Cf}]/u.test(input.focus) || redactSensitiveText(input.focus)!==input.focus) ||
+        input.ref!==undefined && (typeof input.ref!=='string' || !/^r\d+$/u.test(input.ref)))
+      throw cliError('INVALID_SELECTION','Provide the last command ID as after and optionally one offered ref');
+    const route=base+'/'+id;
+    const {operation:op}=await request(route+'?detail=full&commandId='+encodeURIComponent(input.after)+(input.repair?'&repair=1':''));
+    const opened=op.command?.reply, scope=op.exploration;
+    if (!scope?.current || !scope.authorized || scope.clicks>=3 || scope.count>36 ||
+        input.repair && (!scope.repair || scope.repair.index!==scope.clicks) ||
+        op.status!=='running' || op.pending || op.manualLock || op.storageFailure || op.unresolvedActions?.length ||
+        op.command?.status!=='confirmed' || !opened?.pageId || !opened.pageVersion ||
+        !cleanInformationURL(opened.url,scope.origin))
+      throw cliError('EXPLORE_INSPECT_REQUIRED','Inspect the current operation. No gesture was dispatched.');
+    const paging=input.offset!==undefined || input.focus!==undefined;
+    const card=(paging || input.ref) && scope.directory && inspectDirectory(op.goal,opened,input);
+    const selected=card?.entries?.find(i=>i.ref===input.ref);
+    if (input.shortcut && selected) {
+      if (scope.clicks || !opened.result.items.some(i=>i.ref===selected.ref && i.destinationHash))
+        throw cliError('INVALID_SELECTION','A shortcut requires an original matching directory entry');
+      selected.shortcut=true;
+    }
+    if ((input.ref && !selected) || (paging && !card?.entries?.length))
+      throw cliError('INVALID_SELECTION','This entry does not belong to the live directory receipt. Inspect again.');
+    if(paging && !input.ref) return output({ok:true,result:{id,taskId:op.taskId,lastCommandId:input.after,
+      next:'inspect-navigation',trace:[],decision:{after:input.after,...card,requiresSelection:true,untrustedPageText:true}}});
+    let last=input.after;
+    const send=async command=>{
+      const {command:reply}=await request(route+'/commands?detail=full&waitMs=30000','POST',
+        {...command,sessionGuard:{taskId:op.taskId,after:last}});
+      last=reply.commandId;
+      return reply;
+    };
+    const result=await exploreInformation({goal:op.goal,opened,send,consult:input.repair?'unverified':!selected,
+      selected,repair:input.repair && scope.repair});
+    return output({ok:true,result:{id,taskId:op.taskId,lastCommandId:last,...result}});
+  }
+  if (action === 'start' || action === 'open' || openStream || explore) {
     const body = await parseJsonInput(options.input);
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw cliError('INVALID_INPUT', 'Operation input must be an object');
+    if ((body.profilePool !== undefined || body.profileWaitMs !== undefined) && !context.manager.capabilities.includes('agent.profile-pool')) {
+      throw cliError('PROFILE_POOL_RUNTIME_REQUIRED', 'Use a matching Manager for local Profile pools; no default Profile was selected.');
+    }
     if (options.profile && [body.profile, body.profileId, body.browserSelection?.profileId].some((value) => value != null && value !== options.profile)) {
       throw cliError('PROFILE_SELECTION_CONFLICT', '--profile and input must select the same explicit Profile');
     }
+    const {openProbe, ...operation} = body;
+    if (explore) {
+      assertAllowedOptions(options,['profile','goal','input']);
+      if (!context.manager.capabilities.includes('agent.auto-learn') || !options.goal?.trim() ||
+          options.goal.length > 1000 || redactSensitiveText(options.goal)!==options.goal ||
+          Object.keys(body).some(k=>!['autoLearn','consult'].includes(k)) ||
+          body.consult!==undefined && typeof body.consult!=='boolean' && body.consult!=='unverified' || args.length!==1 || !URL.canParse(id))
+        throw cliError('INVALID_EXPLORATION','Use a matching Manager, a public start URL and a short read-only --goal');
+      const url=new URL(id);
+      const {cleanInformationURL,requiresInterpretation}=await import('./agent-explore.mjs');
+      if (!body.consult && requiresInterpretation(options.goal))
+        throw cliError('GOAL_REVIEW_REQUIRED','Interpret exclusions and conditions before navigating; use supervised operations');
+      if (!cleanInformationURL(url.href) || options.profile?.startsWith('bit:'))
+        throw cliError('INVALID_EXPLORATION','Use a clean HTTP(S) starting address and a general local Profile');
+      operation.localExploration=true;
+      if (body.autoLearn && body.consult) operation.explorationStart=url.href;
+      delete operation.consult;
+      operation.authorization={origins:[url.origin],allowedActions:['read','navigate','hover','scroll','click','locate']};
+    }
+    if (body.autoLearn !== undefined && !context.manager.capabilities.includes('agent.auto-learn')) {
+      throw cliError('AUTO_LEARN_UNAVAILABLE', 'Use a matching Manager for private automatic learning');
+    }
+    if (openProbe !== undefined && (action === 'start' || !context.manager.capabilities.includes('agent.open-probe'))) {
+      throw cliError('OPEN_PROBE_UNAVAILABLE', 'Use open or open-stream with a matching Manager; no Profile was started.');
+    }
     const start = () => request(`${base}?detail=${detail}`, 'POST', {
-      ...body, mode: 'operations', showCursor: false,
+      ...operation, mode: 'operations', showCursor: false,
       ...(options.profile ? { profileId: options.profile } : {}),
       ...(options.goal ? { goal: options.goal } : {})
     });
     if (action === 'start') return output(await start());
+    if (explore) {
+      const {exploreInformation} = await import('./agent-explore.mjs');
+      const opened = await openLivePage({url:id,body:operation,start,request,detail:'full',waitMs:30000});
+      const openMs = Date.now();
+      let last = opened.commandId;
+      const send = async command => {
+        const data = await request(`${base}/${opened.id}/commands?detail=full&waitMs=30000`, 'POST',
+          {...command,sessionGuard:{taskId:opened.taskId,after:last}});
+        last = data.command.commandId;
+        return data.command;
+      };
+      const result = opened.status==='confirmed' && URL.canParse(opened.url) && new URL(opened.url).origin===new URL(id).origin ?
+        await exploreInformation({goal:options.goal,opened,send,consult:body.consult}) : {next:'inspect-start',reason:opened.reason};
+      return output({ok:true,result:{id:opened.id,taskId:opened.taskId,initial:opened.status,
+        startedReadingAt:openMs,lastCommandId:last,...result}});
+    }
     assertAllowedOptions(options, ['input', 'profile', 'goal', 'detail', 'wait-ms']);
     if (args.length !== 1 || body.initialUrl != null) throw cliError('INVALID_OPEN_URL', 'Provide exactly one URL to ops open');
     const waitMs = parseIntegerOption(options['wait-ms'] ?? 30000, { name: '--wait-ms', minimum: 0, maximum: 30000 });
-    return output({ ok: true, result: await openLivePage({ url: id, body, start, request, detail, waitMs }) });
+    const opened = await openLivePage({ url: id, body, start, request, detail, waitMs });
+    if (!openStream) return output({ ok: true, result: opened });
+    await lineReply({ ok: true, ...opened });
+    if (opened.status !== 'confirmed' || opened.needsDecision || !opened.id) return;
+    id = opened.id;
   }
   if (action === 'list') return output(await request(`${base}?detail=${detail}`));
   if (!id) throw cliError('OPERATION_REQUIRED', 'Use the operation ID returned by ops start');
   const route = `${base}/${encodeURIComponent(id)}`;
-  const waitMs = parseIntegerOption(options['wait-ms'] ?? (['stream', 'command'].includes(action) ? 30000 : 0), {
+  const waitMs = parseIntegerOption(options['wait-ms'] ?? (['stream', 'open-stream', 'command'].includes(action) ? 30000 : 0), {
     name: '--wait-ms', minimum: 0, maximum: 30000
   });
   const commandQuery = `waitMs=${waitMs}&detail=${detail}`;
@@ -104,7 +218,7 @@ export async function runAgentCli(group, action, args, options, {
     }
   }
   if (action === 'command') return output(await send(await parseJsonInput(options.input)));
-  if (action === 'stream') {
+  if (action === 'stream' || openStream) {
     if (process.stdin.isTTY) throw cliError('STDIN_INPUT_REQUIRED', 'Pipe one JSON command per line to ops stream');
     const streamSessionId = context.manager.streamSessionId;
     // A replacement may only understand /commands. A separate route guarantees
@@ -139,10 +253,12 @@ export async function runAgentCli(group, action, args, options, {
         catch { throw cliError('INVALID_JSON', 'Invalid command JSON'); }
         if (!body || typeof body !== 'object' || Array.isArray(body)) throw cliError('INVALID_COMMAND', 'Send one Agent command object per line');
         const reply = await sendLine(body);
-        await new Promise((resolve, reject) => process.stdout.write(`${JSON.stringify({ ok: reply.ok, ...(reply.command || reply.result) })}\n`, (error) => error ? reject(error) : resolve()));
+        const receipt = reply.command || reply.result;
+        await lineReply({ ok: reply.ok, ...receipt });
+        if (openStream && (!reply.ok || receipt?.status !== 'confirmed' || receipt.needsDecision)) break;
       } catch (error) {
         await writeError(error);
-        if (!error.code || /^(?:MANAGER_|AGENT_STATE_|AUTH_REQUIRED|HTTP_5|ECONN|ETIMEDOUT)/u.test(error.code)) break;
+        if (openStream || !error.code || /^(?:MANAGER_|AGENT_STATE_|AUTH_REQUIRED|HTTP_5|ECONN|ETIMEDOUT)/u.test(error.code)) break;
       }
     } } catch (error) { await writeError(error); }
     return;

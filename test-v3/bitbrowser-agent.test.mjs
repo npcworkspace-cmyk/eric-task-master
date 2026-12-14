@@ -11,7 +11,7 @@ import { openBitBrowserTask } from '../src/runtime/bitbrowser-agent.mjs';
 import { createTaskService } from '../src/runtime/task-service.mjs';
 import { removeTestTree } from './test-fs.mjs';
 
-function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal = true, loseCreateReply = false, replace = false, alreadyOpen = false, lostCloseReply = false, lateTab = false } = {}) {
+function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal = true, loseCreateReply = false, replace = false, alreadyOpen = false, lostCloseReply = false, lateTab = false, cold = false } = {}) {
   const apiCalls = [];
   const cdpCalls = [];
   const connectCalls = [];
@@ -62,6 +62,7 @@ function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal
               async send(method, data) {
                 assert(connected);
                 cdpCalls.push({ method, data });
+                if (method === 'Target.getTargets' && cold) { cold = false; return { targetInfos: [] }; }
                 if (method === 'Target.getTargets') return { targetInfos: [...targets].filter(([targetId, x]) => !x.state.closed && (targetId === 'manual' || ownerIds.get(targetId) === owner)).map(([targetId, x]) => ({ type: 'page', targetId, url: x.page.url() })) };
                 if (method === 'Target.createTarget') {
                   const targetId = `tab-${++nextTarget}`;
@@ -132,7 +133,9 @@ function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal
 
 test('uses official lifecycle, cleans five task tabs, and never uses CDP to close a window', async () => {
   const f = fixture();
-  const task = await openBitBrowserTask(f.playwright, { profileId: 'bit:key-1', apiKey: 'test-key', ...f.options });
+  const artifactsDir = path.resolve('task-private-artifacts');
+  const task = await openBitBrowserTask(f.playwright, { profileId: 'bit:key-1', apiKey: 'test-key', artifactsDir, ...f.options });
+  assert.equal(f.connectCalls[0].options.artifactsDir, artifactsDir);
   const apiOpen = f.apiCalls.find(({ url }) => url.endsWith('/browser/open'));
   assert.deepEqual(JSON.parse(apiOpen.options.body), { id: 'key-1', queue: true, args: ['--start-minimized',
     '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'] });
@@ -219,11 +222,20 @@ test('a tab arriving during task-tab teardown prevents a vendor window close', a
   assert(!f.apiCalls.some(call => call.url.endsWith('/browser/close')));
 });
 
+test('an empty cold-start inventory waits for the startup page before allocating the first task tab', async () => {
+  const f = fixture({ cold: true });
+  const task = await openBitBrowserTask(f.playwright, { profileId: 'key-1', ...f.options });
+  assert.deepEqual(f.cdpCalls.slice(0, 3).map(c => c.method), ['Target.getTargets', 'Target.getTargets', 'Target.createTarget']);
+  assert.deepEqual(await task.close(), { tabClosed: true, windowClosed: true });
+  assert.equal(f.manual.isClosed(), false);
+});
+
 test('a new unrelated tab prevents window closure without blocking cleanup of task-owned tabs', async () => {
   const f = fixture();
   const task = await openBitBrowserTask(f.playwright, { profileId: 'key-1', ...f.options });
   const foreign = f.addForeignTab('key-1');
   assert.deepEqual(await task.close(), { tabClosed: true, windowClosed: false });
+  await assert.rejects(task.context.close(), { code: 'BITBROWSER_RELEASE_UNCONFIRMED', message: /another tab appeared after startup/ });
   assert(task.page.isClosed());
   assert(!foreign.isClosed());
   assert.equal(f.apiCalls.filter(({ url }) => url.endsWith('/browser/close')).length, 0);

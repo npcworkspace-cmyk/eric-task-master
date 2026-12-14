@@ -116,13 +116,13 @@ export class JsonStore {
     });
   }
 
-  async replace(value) {
+  async replace(value, { compact = false, returnValue = true } = {}) {
     await this.init();
     return this.#enqueue(async () => {
       const next = clone(value);
-      await this.#write(next);
+      await this.#write(next, compact);
       this.#value = next;
-      return clone(next);
+      if (returnValue) return clone(next);
     });
   }
 
@@ -146,9 +146,9 @@ export class JsonStore {
     return result;
   }
 
-  async #write(value) {
+  async #write(value, compact = false) {
     const temporaryPath = `${this.#filePath}.${process.pid}.${randomUUID()}.tmp`;
-    const source = `${JSON.stringify(value, null, 2)}\n`;
+    const source = `${JSON.stringify(value, null, compact ? 0 : 2)}\n`;
     let handle;
     try {
       handle = await open(temporaryPath, 'wx', 0o600);

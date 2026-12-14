@@ -4,7 +4,7 @@ const PAGE_FIELDS = ['pageId', 'pageVersion', 'url', 'title'];
 const NAMED_ROLES = new Set(['button', 'link', 'textbox', 'combobox', 'checkbox', 'radio', 'option', 'heading', 'slider', 'spinbutton']);
 const CHECKED_ROLES = new Set(['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio']);
 const ROLE_BY_TAG = { button: 'button', a: 'link', input: 'textbox', textarea: 'textbox', select: 'combobox', h1: 'heading', h2: 'heading', h3: 'heading', li: 'listitem', dialog: 'dialog' };
-const STATE_FIELDS = ['disabled', 'checked', 'selected', 'expanded', 'pressed', 'required', 'invalid', 'readonly', 'editable', 'modal', 'multiline'];
+const STATE_FIELDS = ['disabled', 'checked', 'selected', 'expanded', 'pressed', 'required', 'invalid', 'readonly', 'editable', 'modal', 'multiline', 'pointer'];
 const GENERIC_TAGS = new Set(['body', 'main', 'section', 'article', 'div', 'span', 'form', 'table', 'tbody', 'tr', 'td', 'ul', 'ol', 'p']);
 const EMPTY_CONTAINER_TAGS = new Set(['body', 'main', 'section', 'article', 'div', 'form', 'table', 'tbody', 'tr', 'td', 'ul', 'ol']);
 
@@ -55,6 +55,60 @@ function insufficient(message, reply) {
   Object.assign(compactReceipt, { needsDecision: true, reason: 'OUTPUT_CONTEXT_INSUFFICIENT', fullReceiptRequired: true });
   return Object.assign(new Error(message), { code: 'CONTEXT_INSUFFICIENT', compactReceipt });
 }
+
+// Only a stored command has a read-only recovery path. Never shorten arbitrary
+// fields (in particular warnings, unresolved effects, checks or outcome data).
+function fitCommandPreview(output, safe, maxChars, length, hasScene) {
+  const reply = output.command?.reply ?? output;
+  const operationId = safe.operationId ?? safe.id;
+  const commandId = output.command?.commandId ?? reply.commandId;
+  if (!operationId || !commandId || !reply.result || output.fullReceipt ||
+      ![operationId, commandId].every(id => typeof id === 'string' && /^[A-Za-z0-9._:-]{1,160}$/u.test(id))) return;
+
+  const previews = [];
+  const { result } = reply;
+  if (['failed', 'stopped', 'unknown'].includes(reply.status) && result.code) {
+    for (const part of [result, result.details]) {
+      const text = part?.message;
+      if (typeof text !== 'string' || text.length <= 256) continue;
+      delete part.message;
+      part.messageTruncated = true;
+      if (text !== previews[0]?.text) previews.push({ part, key: 'message', text });
+    }
+  }
+  if (Array.isArray(result.actions)) for (const action of result.actions) {
+    const text = action?.text;
+    if (!action?.actionId || typeof text !== 'string' || text.length <= 256) continue;
+    // A prefix must never satisfy the normal read/learning contract.
+    delete action.text;
+    delete reply.readProof;
+    action.textTruncated = true;
+    action.textLength = text.length;
+    previews.push({ part: action, key: 'textPreview', text });
+  }
+  if (!previews.length) return;
+  for (const key of ['operationId', 'taskId']) if (safe[key]) output[key] = safe[key];
+  output.fullReceiptRequired = true;
+  output.fullReceipt = { method: 'GET', path: `/v1/operations/${encodeURIComponent(operationId)}?commandId=${encodeURIComponent(commandId)}&detail=full`,
+    command: `ops get ${operationId} --command ${commandId} --detail full` };
+  const available = maxChars - length() - (hasScene ? 512 : 0);
+  const budget = Math.floor(available / previews.length);
+  for (const { part, key, text } of previews) {
+    // Bound each encoded string too: control characters can expand sixfold.
+    let limit = Math.min(key === 'message' ? 256 : 512, budget - key.length - 6, text.length - 1);
+    while (limit > 0) {
+      let preview;
+      try { preview = sliceRedactedText(text, 0, limit); }
+      catch { break; } // No safe prefix; leave only the marker and full receipt.
+      if (preview.length <= limit && !/[\uD800-\uDBFF]$/u.test(preview) && JSON.stringify({ [key]: preview }).length <= budget) {
+        part[key] = preview;
+        break;
+      }
+      limit = Math.floor(limit / 2);
+    }
+  }
+}
+
 function integer(value, fallback, maximum, name, minimum = 1) {
   const result = value === undefined ? fallback : value;
   if (!Number.isSafeInteger(result) || result < minimum || result > maximum) throw Object.assign(new Error(`${name} must be an integer from ${minimum} to ${maximum}`), { code: 'INVALID_COMMAND' });
@@ -69,6 +123,7 @@ function compactItem(item, page) {
   // Peer-page scenes can deliberately have no executable ref. In that case the
   // selector is still necessary; never remove the only available target path.
   else if (item.selector) result.selector = item.selector;
+  if (Number.isSafeInteger(item.searchIndex)) result.searchIndex = item.searchIndex;
   if (role) result.role = role;
   else if (item.tag && (!GENERIC_TAGS.has(item.tag) || !item.ref && !item.selector)) result.tag = item.tag;
   if (item.domId && !item.ref && !item.selector) result.domId = item.domId;
@@ -85,6 +140,13 @@ function compactItem(item, page) {
     }
   }
   if (item.nameExact === false) result.nameExact = false;
+  if (!privateItem && item.region) result.region = item.region;
+  if (!privateItem && role === 'link' && item.sameOriginLink === true) {
+    result.sameOriginLink = true;
+    if (Number.isSafeInteger(item.linkKey) && item.linkKey > 0) result.linkKey = item.linkKey;
+  }
+  if (!privateItem && role === 'heading' && item.tag === 'h1' && Number.isSafeInteger(item.searchIndex)) result.tag = 'h1';
+  if (!privateItem && item.context) result.context = item.context;
   for (const field of ['name', 'value']) if (typeof result[field] === 'string' && result[field].length > 512 && (item.ref || item.selector)
     && !(item[`${field}Range`] && item[`${field}Range`].end < item[`${field}Range`].total)) {
     const full = result[field];
@@ -191,6 +253,22 @@ export function compactOperationsReply(fullReply, options = {}) {
     compactSuccessReceipt(value);
   };
   receipts(result);
+  // Probe is not a full scene or a learning receipt. Shrink at the group
+  // boundary only, never slicing a label or dropping a query. Keep counts,
+  // ambiguity, blockers and coverage even when additional candidates don't fit.
+  const command = result.command?.reply ?? result;
+  const entry = command.result?.observation?.matches ? command.result.observation : null;
+  const probe = entry || command.result;
+  if (Array.isArray(probe?.matches) && probe.search && (entry || !probe.items) &&
+      probe.matches.every(m => Number.isSafeInteger(m.queryIndex) && Array.isArray(m.candidates))) {
+    for (const key of PAGE_FIELDS) if (command[key] !== undefined && probe[key] === command[key]) delete probe[key];
+    for (let keep = 3; keep >= 1 && JSON.stringify(result).length > maxChars - (entry ? 1100 : 0); keep--) {
+      for (const group of probe.matches) if (group.candidates.length > keep) {
+        group.candidates.length = keep;
+        group.truncated = true;
+      }
+    }
+  }
   const update = scene => {
     const { original, output, candidates, consumed, redundant } = scene;
     const extra = candidates.length - consumed;
@@ -200,6 +278,18 @@ export function compactOperationsReply(fullReply, options = {}) {
     output.omitted = { ...(original.omitted || {}), before, after: originalAfter + extra,
       textCharacters: output.items.reduce((sum, item) => sum + (item.textRange ? Math.max(0, item.textRange.total - (item.textRange.end - item.textRange.start)) : 0), 0), ...(redundantCount ? { redundant: redundantCount } : {}) };
     output.continuation = extra ? { offset: original.delta ? 0 : (original.offset || 0) + consumed, detail: 'full' } : original.continuation || null;
+    // Entry probes scan beyond the displayed scene. Its continuation is
+    // independent of the probe window and must not weaken the latter.
+    if (original.search && !original.matches) {
+      output.partialSearch = Boolean(extra || original.partialSearch);
+      if (output.partialSearch) delete output.recommended;
+      else if (original.recommended) output.recommended = original.recommended;
+      if (extra) {
+        const offset = original.items[consumed].searchIndex;
+        output.continuation = { offset };
+        output.omitted.after = original.search.total - offset;
+      }
+    }
     if (output.offset === 0) delete output.offset;
     if (!original.delta && !before && !output.omitted.after && original.total === output.items.length + redundantCount) delete output.total;
     else if (original.total !== undefined) output.total = original.total;
@@ -209,7 +299,10 @@ export function compactOperationsReply(fullReply, options = {}) {
   };
   for (const scene of scenes) update(scene);
   const length = () => JSON.stringify(result).length;
-  if (length() > maxChars) throw insufficient('Reply safety/status envelope exceeds the compact budget; request explicit full detail', safe);
+  if (length() > maxChars) {
+    fitCommandPreview(result, safe, maxChars, length, scenes.length > 0);
+    if (length() > maxChars) throw insufficient('Reply safety/status envelope exceeds the compact budget; request explicit full detail', safe);
+  }
   for (const scene of scenes) {
     for (let i = 0; i < scene.candidates.length && scene.output.items.length < maxItems; i++) {
       const source = scene.original.items[i], candidate = scene.candidates[i];
@@ -219,26 +312,49 @@ export function compactOperationsReply(fullReply, options = {}) {
       }
       const item = { ...candidate, ...(candidate.textRange ? { textRange: { ...candidate.textRange } } : {}) };
       scene.output.items.push(item); scene.consumed += 1; update(scene);
-      if (length() <= maxChars) continue;
+      // Entry probes can start with an already-paged body. A smaller prefix
+      // must resume in the original field, not at its old chunk boundary or
+      // at the independent scene/probe offsets. Leave room for controls.
+      const firstEntry = scene.output === entry && scene.output.items.length === 1;
+      const preview = firstEntry && (source.ref || source.selector) && typeof item.text === 'string' &&
+        item.text.length > 256 && (!source.textRange || source.textRange.end - source.textRange.start === item.text.length);
+      const size = length();
+      if (size <= maxChars && !(preview && item.textContinuation && source.tag === 'body' &&
+          scene.candidates.length > 1 && size > maxChars - 512)) continue;
       if (typeof item.text === 'string' && item.text && (source.ref || source.selector)
-        && !(source.textRange && source.textRange.end < source.textRange.total)) {
+        && (preview || !(source.textRange && source.textRange.end < source.textRange.total))) {
         const originalText = item.text;
         const start = item.textRange?.start || 0;
         const total = item.textRange?.total ?? originalText.length;
-        let low = 0, high = originalText.length, best = -1;
+        let low = 1, high = preview ? 256 : originalText.length, best = -1;
         const setText = count => {
           item.text = sliceRedactedText(originalText, 0, count);
+          if (/[\uD800-\uDBFF]$/u.test(item.text)) item.text = sliceRedactedText(originalText, 0, item.text.length - 1);
           item.textRange = { start, end: start + item.text.length, total };
           item.textContinuation = continuation(source, item, scene.page);
           update(scene);
         };
+        if (preview) {
+          setText(high);
+          if (item.text && length() <= maxChars) continue;
+        }
         while (low <= high) {
           const middle = Math.floor((low + high) / 2); setText(middle);
-          if (length() <= maxChars) { best = middle; low = middle + 1; } else high = middle - 1;
+          if (length() <= maxChars) {
+            if (item.text) best = middle;
+            low = middle + 1;
+          } else high = middle - 1;
         }
         if (best >= 1) { setText(best); continue; }
       }
-      scene.output.items.pop(); scene.consumed -= 1; update(scene); break;
+      scene.output.items.pop(); scene.consumed -= 1; update(scene);
+      // A long read can fit the envelope alone but crowd out its first
+      // actionable control. Retry packing that item once, never the action.
+      if (!scene.output.items.length && scenes.length === 1 && !result.fullReceipt) {
+        fitCommandPreview(result, safe, maxChars, length, true);
+        if (result.fullReceipt) { i -= 1; continue; }
+      }
+      break;
     }
     if (scene.candidates.length > scene.redundant && !scene.output.items.length && scenes.length === 1) throw insufficient('Compact budget cannot preserve one item and its continuation', safe);
   }

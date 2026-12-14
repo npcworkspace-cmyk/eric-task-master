@@ -150,6 +150,21 @@ async function windowPid(config) {
   return pid;
 }
 
+// Read-only fallback for a *previously ready* session whose Worker died.
+// An empty PID map is not proof on its own (wrong account / missing binding).
+export async function bitWindowInactive({ endpoint, apiKey, profileId, fetchImpl = fetch }) {
+  if (typeof profileId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(profileId)) return false;
+  try {
+    const config = { apiUrl: normalizeBitBrowserEndpoint(endpoint), apiKey, profileId, fetchImpl, timeoutMs: 1100 };
+    const detail = await windowApi(config, '/browser/detail', { id: profileId });
+    if (detail?.id !== profileId) return false;
+    const opened = await windowApi(config, '/browser/opened/ids', {});
+    if (!Array.isArray(opened) || !opened.every(id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id)) ||
+        opened.includes(profileId)) return false;
+    return await windowPid(config) === null;
+  } catch { return false; }
+}
+
 async function windowIdentity(config, ws) {
   const version = new URL('/json/version', ws);
   version.protocol = ws.protocol === 'wss:' ? 'https:' : 'http:';
@@ -222,6 +237,7 @@ export async function openBitBrowserTask(playwright, {
   profileId,
   baseUrl = DEFAULT_API_URL,
   apiKey,
+  artifactsDir,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   fetchImpl = fetch,
   WebSocketImpl = globalThis.WebSocket,
@@ -266,7 +282,9 @@ export async function openBitBrowserTask(playwright, {
       throw bitError('BITBROWSER_WINDOW_UNVERIFIED', 'The opened BitBrowser window could not be verified');
     }
     transport = await openLocalTransport(ownedWindow.ws, WebSocketImpl, timeoutMs);
-    browser = await playwright.chromium.connectOverCDP(transport, { timeout: timeoutMs, noDefaults: true });
+    browser = await playwright.chromium.connectOverCDP(transport, {
+      timeout: timeoutMs, noDefaults: true, ...(artifactsDir && { artifactsDir })
+    });
   } catch (error) {
     transport?.close();
     const windowClosed = await closeWindow(connection, ownedWindow);
@@ -284,6 +302,7 @@ export async function openBitBrowserTask(playwright, {
   let borrowed;
   let startupPages;
   let closing;
+  let releaseIssue;
   let unconfirmedCreate = false;
 
   async function listPages() {
@@ -324,7 +343,10 @@ export async function openBitBrowserTask(playwright, {
       await bounded(() => Promise.allSettled([...opening]), Math.min(timeoutMs, 500)).catch(() => {});
       let foreign = false;
       if (startupPages && browser.isConnected()) {
-        try { foreign = collectOwnedPages(await listPages()); } catch { foreign = browser.isConnected(); }
+        try {
+          foreign = collectOwnedPages(await listPages());
+          if (foreign) releaseIssue = 'another tab appeared after startup';
+        } catch { foreign = browser.isConnected(); releaseIssue = 'tab inventory unavailable'; }
       }
       const closed = await Promise.all([...tabs].map(([targetId, page]) => closeOwnedTab(targetId, page)));
       // A user or extension can open another tab while our targets are
@@ -334,6 +356,7 @@ export async function openBitBrowserTask(playwright, {
         try {
           const remaining = await listPages();
           foreign = remaining.some(({ targetId }) => !startupPages.has(targetId) && !tabs.has(targetId));
+          if (foreign) releaseIssue = 'another tab appeared during cleanup';
           if (foreign && remaining.some(({ targetId }) => tabs.has(targetId))) closed.push(false);
         } catch { foreign = browser.isConnected(); }
       }
@@ -396,7 +419,16 @@ export async function openBitBrowserTask(playwright, {
     borrowed = browser.contexts()[0];
     if (!borrowed) throw bitError('BITBROWSER_CONTEXT_UNAVAILABLE', 'No browser context was returned for this BitBrowser Profile');
     cdp = await bounded(() => browser.newBrowserCDPSession(), timeoutMs);
-    startupPages = new Set((await listPages()).map(({ targetId }) => targetId));
+    // Take the startup inventory only once. When a just-launched browser
+    // has no page yet, wait for the initial surface before creating our tab.
+    // Never enlarge that set after startup, even for extension welcome tabs.
+    let initial = await listPages();
+    const until = Date.now() + Math.min(900, timeoutMs);
+    while (!initial.length && Date.now() < until) {
+      await delay(70);
+      initial = await listPages();
+    }
+    startupPages = new Set(initial.map(({ targetId }) => targetId));
     const page = await newPage();
     const context = Object.assign(events, {
       engineVersion: browser.version?.(),
@@ -423,7 +455,8 @@ export async function openBitBrowserTask(playwright, {
       async close() {
         const result = await close();
         if (!result.windowClosed) {
-          throw bitError('BITBROWSER_RELEASE_UNCONFIRMED', 'Could not confirm that the task-owned BitBrowser window closed');
+          throw bitError('BITBROWSER_RELEASE_UNCONFIRMED', 'Could not confirm that the task-owned BitBrowser window closed' +
+            (releaseIssue ? ': ' + releaseIssue : ''));
         }
       },
     });

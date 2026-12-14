@@ -55,6 +55,22 @@ test('long rules retain exact original length, omitted characters and a resumabl
   assert.equal(smaller.omitted.textCharacters, 5000 - smaller.items[0].text.length);
 });
 
+test('rehearsal alone cannot grow the host reference table beyond the DOM budget', async t => {
+  let next = 0;
+  const target = { count:async () => 1, isVisible:async () => true, isEnabled:async () => true,
+    evaluate:async () => 'r' + (++next) };
+  const page = Object.assign(new EventEmitter(), {
+    isClosed:() => false, url:() => 'http://fixture.test/', locator:() => target,
+    evaluate:async () => ({ epoch:'test', revision:1, url:'http://fixture.test/' })
+  });
+  const browser = createFastBrowser({ page, context:{ pages:() => [page] } });
+  t.after(() => browser.dispose());
+  for (let i = 0; i < 1050; i++) await browser.pinTarget({ selector:'#test' });
+  assert.equal(browser.metrics().targetReferences, 1000);
+  await assert.rejects(browser.pinTarget({ ref:'r1' }), { code:'STALE_OBSERVATION' });
+  assert.deepEqual(await browser.pinTarget({ ref:'r1050' }), { ref:'r1050' });
+});
+
 test('tab switching cannot discard another page native-dialog interruption', async () => {
   const makePage = () => Object.assign(new EventEmitter(), { isClosed: () => false, bringToFront: async () => {}, url: () => 'http://fixture.test/social', evaluate: async () => ({ epoch: 'doc', revision: 1, url: 'http://fixture.test/social', title: 'fixture' }) });
   const first = makePage(), second = makePage();
@@ -74,6 +90,7 @@ test('DOM actions use native actionability without a redundant preparatory stabl
   const calls = [];
   let visible = true, enabled = true;
   const target = { count: async () => 1, isVisible: async () => visible, isEnabled: async () => enabled,
+    evaluate: async fn => fn({ matches: () => true, querySelector: () => null }),
     scrollIntoViewIfNeeded: async () => calls.push('scroll'),
     click: async (options) => { assert.notEqual(options.force, true); calls.push('click'); },
     fill: async (value) => calls.push(`fill:${value}`) };

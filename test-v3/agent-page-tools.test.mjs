@@ -48,6 +48,55 @@ test('page tools operate only on bounded, authorized fixture pages', { timeout: 
     await forbidden.close();
   });
 
+  await t.test('public article ignores global site branding only for a uniquely titled main region', async () => {
+    await other.setContent('<header><h1>Brand</h1></header><main><h2>Collection</h2><p>Useful description</p></main>');
+    const args = {mode:'article',selector:'body'};
+    assert.equal((await tools.extract(other,args)).title,'Brand');
+    const main = await tools.extract(other,{...args,publicOnly:true});
+    assert.equal(main.title,'Collection');
+    assert.equal(main.landmark,'main');
+    assert.equal(main.records.length,2);
+    await other.setContent('<title>Visit | Brand</title><h1>Visit</h1><main><h2>Introduction</h2><p>Hours</p></main>');
+    const outside=await tools.extract(other,{...args,publicOnly:true});
+    assert.equal(outside.records[0].text,'Visit');
+    assert.equal(outside.records[0].level,1);
+    await other.setContent('<nav>'+ '<li>More</li>'.repeat(75) +'</nav><h1>Schedule</h1><p>Open all year</p>');
+    const early=await tools.extract(other,{...args,publicOnly:true,maxRows:8});
+    assert.equal(early.records[0].text,'Schedule');
+    await other.setContent('<main><h1 style="text-transform:uppercase">Visitor services</h1><p>Hours</p></main>');
+    assert.equal((await tools.extract(other,{...args,publicOnly:true})).records[0].text,'VISITOR SERVICES');
+    assert.equal((await tools.extract(other,args)).records[0].text,'Visitor services');
+    await other.setContent('<main><h1>Trails</h1><article><h2>North loop</h2><p>Lake</p></article>'+
+      '<article><p>Not the lake</p></article><section><h2>South loop</h2><p>Forest</p></section></main>');
+    const segments=await tools.extract(other,{...args,publicOnly:true,offset:2});
+    assert.deepEqual(segments.records.map(r=>r.section),['North loop',undefined,undefined,'South loop']);
+    assert.equal((await tools.extract(other,args)).records.some(r=>r.section),false);
+    await other.setContent('<main><h1>Guide</h1><nav>'+ '<li>Menu item</li>'.repeat(280) +
+      '</nav><h2>Local preview</h2><pre><code>tool serve --port 1234</code></pre>'+
+      '<pre data-private>secret</pre><p>Paragraph</p></main>');
+    const samples=await tools.extract(other,{...args,publicOnly:true});
+    assert.equal(samples.records.length,4);
+    assert.deepEqual(samples.records[2],{type:'text',example:true,text:'tool serve --port 1234',section:'Local preview'});
+    await other.setContent('<main><ol><li><p>Build a report:</p><pre>tool report</pre></li>'+
+      '<li><pre>tool reset</pre></li><li><p data-private>hidden:</p><pre>tool check</pre></li></ol></main>');
+    const snippets=await tools.extract(other,{...args,publicOnly:true,offset:1});
+    assert.deepEqual(snippets.records.filter(r=>r.example).map(r=>r.section),['Build a report:',undefined,undefined]);
+    await other.setContent('<main><nav><p>Menu only</p></nav></main>');
+    assert.deepEqual((await tools.extract(other,{...args,publicOnly:true})).records,[]);
+  });
+
+  await t.test('public shell: collect only after the second render and never include drawer text', async()=>{
+    await other.setContent('<main><h1>Guide</h1><aside role="dialog"><p>Unrelated</p></aside></main>');
+    await other.evaluate(()=>{
+      const root=document.querySelector('main');
+      setTimeout(()=>root.insertAdjacentHTML('beforeend','<p>Loading contents</p>'),30);
+      setTimeout(()=>root.lastChild.textContent='Current result',125);
+    });
+    await tools.waitForBody(other,other.url());
+    const data=await tools.extract(other,{mode:'article',selector:'body',publicOnly:true});
+    assert.deepEqual(data.records.map(r=>r.text),['Guide','Current result']);
+  });
+
   await t.test('CSS image pixels are explicitly bound to task page, document, viewport and hit', async () => {
     const { x, y, width, height } = await page.locator('#hit').boundingBox();
     const point = { x: x + width / 2, y: y + height / 2, selector: '#hit' };

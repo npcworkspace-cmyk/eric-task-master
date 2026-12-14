@@ -81,6 +81,26 @@ test('JSON store refuses to overwrite data replaced by another process', async (
   assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), external);
 });
 
+test('compact snapshot writes remain detached and fenced without a return copy', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-compact-store-'));
+  t.after(() => removeTestTree(root));
+  const file = path.join(root, 'state.json');
+  const store = new JsonStore(file, {});
+  const input = { nested: { text: '测试' } };
+  const options = { compact: true, returnValue: false };
+  assert.equal(await store.replace(input, options), undefined);
+  assert.equal(await readFile(file, 'utf8'), JSON.stringify(input) + '\n');
+  input.nested.text = 'changed';
+  assert.equal((await store.read()).nested.text, '测试');
+  const output = await store.replace(input);
+  assert.equal(await readFile(file, 'utf8'), JSON.stringify(input, null, 2) + '\n');
+  output.nested.text = 'caller';
+  assert.deepEqual(await store.read(), input);
+  await writeFile(file, '{"backup":true}\n');
+  await assert.rejects(store.replace(input, options), { code:'STATE_STORE_EXTERNALLY_MODIFIED' });
+  assert.equal(await readFile(file, 'utf8'), '{"backup":true}\n');
+});
+
 test('JSON store exposes an explicit external-change check', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-json-store-check-'));
   t.after(() => removeTestTree(root));

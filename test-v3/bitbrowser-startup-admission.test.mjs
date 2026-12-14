@@ -7,6 +7,8 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ProfileStore } from '../src/lib/profile-store.mjs';
 import { createTaskService } from '../src/runtime/task-service.mjs';
+import { createOperationsService } from '../src/runtime/operations-service.mjs';
+import { bitWindowInactive } from '../src/runtime/bitbrowser-agent.mjs';
 import { removeTestTree } from './test-fs.mjs';
 
 async function until(predicate) {
@@ -45,7 +47,7 @@ class Worker extends EventEmitter {
   }
 }
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'etm-bit-startup-admission-'));
   let f;
   t.after(async () => { try { await f?.service.close({ abandonState: f.fenced === true }); } finally { await removeTestTree(root); } });
@@ -61,9 +63,9 @@ async function fixture(t) {
     workerFactory: () => { const worker = new Worker(51000 + workers.length); workers.push(worker); return worker; },
     terminateTree: async pid => { workers.find(worker => worker.pid === pid)?.exit(); return true; },
     profileUsageProbe: async () => 'inactive', heartbeatTimeoutMs: 3000, stopWaitMs: 100, terminationWaitMs: 50,
-    getBitBrowserConnection: () => ({ endpoint: 'http://127.0.0.1:54345' }) });
+    getBitBrowserConnection: () => ({ endpoint: 'http://127.0.0.1:54345' }), ...options });
   service.setOperationDurableHandler(async (_task, _type, value) => value);
-  f = { service, profiles, bit, chrome, modulePath, workers, worker: id => until(() => workers.find(worker => worker.taskId === id)) };
+  f = { root, service, profiles, bit, chrome, modulePath, workers, worker: id => until(() => workers.find(worker => worker.taskId === id)) };
   return f;
 }
 
@@ -110,6 +112,104 @@ test('a failed startup quarantines only its own Profile and admits the next', as
   assert.equal(failed.cleanup.status, 'unconfirmed');
   assert.equal(held.state, 'error');
   assert.equal(held.lease.taskId, first.id);
+});
+
+test('a read-only Bit recheck needs the exact external binding and independent absence signals', async () => {
+  const endpoint = 'http://127.0.0.1:54445';
+  const profileId = 'startup-a';
+  for (const [detail, opened, pids, inactive] of [
+    [{ id: profileId }, ['other'], {}, true],
+    [{ id: 'other' }, [], {}, false],
+    [{ id: profileId }, [profileId], {}, false],
+    [{ id: profileId }, [null], {}, false],
+    [{ id: profileId }, [], { [profileId]: 88 }, false],
+    [{ id: profileId }, [], { other: 88 }, false],
+    [{ id: profileId }, [], { [profileId]: null }, false],
+    [{ id: profileId }, [], null, false]
+  ]) {
+    const calls = [];
+    const fetchImpl = async (url, req) => {
+      calls.push([url.pathname, JSON.parse(req.body)]);
+      const data = { '/browser/detail': detail, '/browser/opened/ids': opened, '/browser/pids': pids }[url.pathname];
+      return { ok: true, json: async () => ({ success: true, data }) };
+    };
+    assert.equal(await bitWindowInactive({ endpoint, profileId, fetchImpl }), inactive);
+    assert.deepEqual(calls, [['/browser/detail', { id: profileId }], ['/browser/opened/ids', {}],
+      ['/browser/pids', { ids: [profileId] }]].slice(0, calls.length));
+  }
+  assert.equal(await bitWindowInactive({ endpoint, profileId, fetchImpl: async () => { throw Error('offline'); } }), false);
+});
+
+test('dead, ready Bit Worker releases only after expiry and exact checks; job stays failed without replay', async t => {
+  let endpoint = 'http://127.0.0.1:54445';
+  const original = endpoint;
+  const f = await fixture(t, { leaseTtlMs: 2000, reaperIntervalMs: 50, getBitBrowserConnection: () => ({ endpoint }) });
+  const ops = await createOperationsService({ stateDir: f.root, taskService: f.service, profileStore: f.profiles });
+  t.after(() => ops.close());
+  let calls = 0;
+  let open = true;
+  t.mock.method(globalThis, 'fetch', async url => {
+    calls++;
+    const data = { '/browser/detail': { id: 'startup-a' }, '/browser/opened/ids': open ? ['startup-a'] : [], '/browser/pids': {} }[url.pathname];
+    return { ok: true, json: async () => ({ success: true, data }) };
+  });
+  const op = await ops.start({ profileId: f.bit[0].id });
+  const worker = await f.worker(op.taskId);
+  await worker.commitReady();
+  worker.wait('initial');
+  await until(async () => (await f.service.get(op.taskId)).state === 'waiting');
+  worker.exit();
+  const profile = () => f.profiles.get(f.bit[0].id);
+  await until(async () => (await profile()).state === 'error');
+  assert.equal(calls, 0);
+  endpoint = 'http://127.0.0.1:54444';
+  await delay(Math.max(0, Date.parse((await profile()).lease.expiresAt) - Date.now()) + 150);
+  assert.equal(calls, 0);
+  endpoint = original;
+  await until(() => calls >= 2);
+  assert.equal((await profile()).state, 'error');
+  await ops.store.update(d => d.actions.push({ operationId: op.id, actionId: 'external', effect: true, status: 'unknown' }));
+  open = false;
+  await delay(150);
+  assert.equal((await profile()).state, 'error');
+  await ops.store.update(d => { d.actions[0].status = 'failed'; d.operations[0].pending = 'in-flight'; });
+  await delay(150);
+  assert.equal((await profile()).state, 'error');
+  await ops.store.update(d => { d.operations[0].pending = null; });
+  await until(async () => !(await profile()).lease);
+  assert.equal((await profile()).state, 'idle');
+  const task = await f.service.get(op.taskId);
+  assert.equal(task.state, 'error');
+  assert.equal(task.error.code, 'TASK_WORKER_EXITED');
+  assert.equal(task.cleanup.status, 'confirmed');
+  assert.equal((await ops.get(op.id)).status, 'failed');
+  assert.equal(f.workers.length, 1);
+});
+
+test('a renewed or replaced Bit lease invalidates an in-flight inactivity check', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'etm-bit-renew-'));
+  t.after(() => removeTestTree(root));
+  let clock = Date.now();
+  const profiles = new ProfileStore({ filePath: path.join(root, 'profiles.json'), profilesRoot: path.join(root, 'profiles'),
+    processAlive: () => false, now: () => clock });
+  await profiles.init();
+  const p = await profiles.create({ name: 'race', bitProfileId: 'test-race' });
+  const taskId = 'task_' + '5'.repeat(32);
+  const { lease } = await profiles.acquireLease(p.id, { ownerId: 'task:' + taskId, kind: 'task', taskId, pid: 54321,
+    nonce: 'nonce-test', ttlMs: 2000 });
+  await profiles.markLeaseError(p.id, lease);
+  clock += 3000;
+  const snapshot = await profiles.get(p.id);
+  await profiles.renewLease(p.id, { ...lease, ttlMs: 2000 });
+  clock += 3000;
+  assert.equal(await profiles.releaseInactiveBitLease(snapshot), false);
+  assert.ok((await profiles.get(p.id)).lease);
+  assert.equal(await profiles.releaseInactiveBitLease(await profiles.get(p.id)), true);
+  const next = await profiles.acquireLease(p.id, { ...lease, nonce: 'next-lease', ttlMs: 2000 });
+  await profiles.markLeaseError(p.id, next.lease);
+  clock += 3000;
+  assert.equal(await profiles.releaseInactiveBitLease(snapshot), false);
+  assert.equal((await profiles.get(p.id)).lease.generation, next.lease.generation);
 });
 
 test('a queued startup stops without a Worker and fencing cannot launch later queued Bit jobs', async t => {
