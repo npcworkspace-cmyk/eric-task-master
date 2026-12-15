@@ -25,4 +25,4 @@ Keep the stable script path:
 - Any new required pre-run step needs explicit product justification.
 - Add a regression test for every bug fix.
 - Run `npm run check` before commit.
-- Use SemVer; 5.0 is `5.0.0`. Source deployment does not imply publishing a Release.
+- Use SemVer. Source deployment does not imply publishing a Release.

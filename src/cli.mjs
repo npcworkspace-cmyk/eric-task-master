@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
-import { appendFile, mkdir, open, readFile, realpath } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { API_VERSION, DEFAULT_HOST, DEFAULT_PORT, PROFILE_ACTION_TIMEOUT_MS, TERMINAL_TASK_STATES, VERSION } from './contracts.mjs';
@@ -59,6 +59,10 @@ Manager:
   taskmaster panel
   taskmaster manager start [--upgrade]
   taskmaster manager foreground|status|stop|recover
+
+Optional diagnostics:
+  taskmaster doctor --json [--state-dir DIR]  Read-only local checks; never starts Manager or Chrome.
+  taskmaster smoke --json                     Source only: isolated local Chrome test, no state or port selectors.
 
 All commands accept --json. Manager starts automatically when needed.
 panel opens the Dashboard; panel --json returns its URL without opening a browser.
@@ -675,6 +679,35 @@ export async function ensureManager(config, { startManager = startBackgroundMana
     await rememberSharedState(config, current);
     return current;
   }
+  const token = await upgradePermit(config, current);
+  await requestJson(config, '/v1/manager/stop', { method: 'POST', body: { onlyIfIdle: true }, token });
+  if (!(await waitForManagerStop(config, 20_000, current.pid))) {
+    throw cliError(
+      'MANAGER_VERSION_MISMATCH',
+      `Manager ${current.version || 'unknown'} did not stop for the CLI ${VERSION} upgrade`,
+      'Stop the old Manager manually, then run the command again.'
+    );
+  }
+  await prepareStateForStart(config, { upgrade: maintainVersion });
+  const started = await startManager(config);
+  await rememberSharedState(config, started);
+  return started;
+}
+
+// Deployment can reject a busy or newer Manager before installing dependencies.
+// No implicit startup; ensureManager repeats the check and stops only when idle.
+export async function checkUpgradeReady(options, expected) {
+  const config = await settings(options);
+  const current = await health(config);
+  if (typeof current.stateId !== 'string' || !current.stateId || typeof current.stateDirectoryId !== 'string' ||
+      !current.stateDirectoryId || current.pid !== expected.pid || current.stateId !== expected.stateId ||
+      current.stateDirectoryId !== expected.stateDirectoryId || current.version !== expected.version) {
+    throw cliError('MANAGER_OWNER_UNVERIFIED', 'Manager changed during deployment preflight');
+  }
+  await upgradePermit(config, current);
+}
+
+async function upgradePermit(config, current) {
   const runningVersion = String(current.version || '').split('.').map(Number);
   const installedVersion = VERSION.split('.').map(Number);
   if (runningVersion.length !== 3 || !runningVersion.every(Number.isSafeInteger)) {
@@ -716,18 +749,7 @@ export async function ensureManager(config, { startManager = startBackgroundMana
       'Close the occupied Profiles, then run taskmaster manager start --upgrade. Existing task and Profile controls remain available.'
     );
   }
-  await requestJson(config, '/v1/manager/stop', { method: 'POST', body: { onlyIfIdle: true }, token });
-  if (!(await waitForManagerStop(config, 20_000, current.pid))) {
-    throw cliError(
-      'MANAGER_VERSION_MISMATCH',
-      `Manager ${current.version || 'unknown'} did not stop for the CLI ${VERSION} upgrade`,
-      'Stop the old Manager manually, then run the command again.'
-    );
-  }
-  await prepareStateForStart(config, { upgrade: maintainVersion });
-  const started = await startManager(config);
-  await rememberSharedState(config, started);
-  return started;
+  return token;
 }
 
 async function apiContext(options) {
@@ -1211,6 +1233,24 @@ async function main() {
   if (command === 'help' || options.help) {
     assertAllowedOptions(options);
     return emit(HELP);
+  }
+  if (command === 'doctor' || command === 'smoke') {
+    assertAllowedOptions(options);
+    if (args.length) throw cliError('INVALID_ARGUMENT', `${command} takes no positional arguments`);
+    if (command === 'smoke') {
+      if (Object.keys(options).some(key => key !== 'json')) {
+        throw cliError('INVALID_ARGUMENT', 'smoke always uses a temporary project; use taskmaster smoke --json without selectors');
+      }
+      const smoke = new URL('../scripts/source-smoke.mjs', import.meta.url);
+      if (!await stat(smoke).then(file => file.isFile(), () => false)) {
+        throw cliError('SMOKE_UNAVAILABLE', 'Source smoke script is unavailable', 'Use taskmaster smoke --json from a complete source checkout.');
+      }
+      return import(smoke.href);
+    }
+    const { doctor } = await import('./lib/doctor.mjs');
+    const report = await doctor(options, { settings, health });
+    if (!report.ok) process.exitCode = 1;
+    return emit(report, json);
   }
   if (command === 'serve') {
     assertAllowedOptions(options, ['shared', 'state-alias', 'state-request']);

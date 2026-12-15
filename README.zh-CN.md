@@ -14,7 +14,9 @@
 
 适用于能运行本机命令并读取 JSON 的桌面 Agent，如 Codex、Claude Code、WorkBuddy、Hermes 和 Pi。需要仓库读取权限、Git、Node.js 22+（内置 WebSocket）、npm 和稳定版 Google Chrome。使用比特桥接还需启用比特本机 API。需要替换旧版时，请明确说「升级」；仅安装 Skill 不会切换运行中的后台。
 
-## 5.0 新特性
+## 5.1 新特性
+
+**同一台电脑，只装一次。** 新 Agent 可以单独补 Skill，不必停任务或重启后台。明确要求升级时，任务大师从 GitHub `main` 获取新源码，先在独立 Chrome 里验证实时操作和批采，空闲时再切换。每一步有耗时，迁移有进度，旧数据保留。
 
 **你继续打字，Agent 在后台操作。** 本机 Chrome 的实时任务和批采默认不显示桌面窗口，网页输入和弹窗留在浏览器里。需要亲手登录或接管时，先告诉 Agent「这次显示窗口」。Windows 手动打开 Profile 时默认最小化到任务栏，点开才接管。比特由官方客户端开窗，任务使用后台标签，不能承诺第三方窗口永远不抢焦点。[窗口与接管说明](docs/AGENT-RUNTIME.md#window-focus)
 
@@ -37,16 +39,15 @@
 
 **先检查 Manager，缺少时才安装。** 有兼容的运行环境时，保留原有数据，只给新 Agent 安装或更新 Skill。若找不到已运行的 Manager 对应的启动器，或数据位置有冲突，先报告，不重装、不迁移、不重建 Profile。详细步骤见[源码部署指南](docs/SOURCE-DEPLOY.md)。
 
-1. **准备源码。** 从 `main` 拉取独立、干净的工作目录，记录提交号。每次升级都用新目录，不能在当前运行目录里执行 `git pull` 或 `npm ci`。
-2. **安装依赖并验收。** 在新源码根目录执行下方命令，脚本用独立的 Chrome Profile 打开本机测试页，批采两条记录，并检查测试窗口和后台是否释放。将示例路径换成当前 Agent 的 **skills 根目录**。不支持安装 Skill 的宿主可以省略 `--skill-dir` 和路径，直接阅读[同一提交的 Skill](skills/eric-task-master/SKILL.md)。
-3. **记住启动器。** 后续使用部署结果里的绝对路径：Windows 是 `bin/taskmaster.cmd`，macOS 和 Linux 是 `bin/taskmaster`。下文用 `taskmaster` 代指它，不要求修改系统 PATH。
+在可信的源码根目录里运行。首次安装从 `main` 克隆到独立的长期目录；已有 5.1 时直接使用当前启动器所在的源码。把示例路径换成当前 Agent 的 **skills 父目录**。
 
 ```sh
-npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-node scripts/source-deploy.mjs --skill-dir "/absolute/path/to/skills"
+node scripts/bootstrap.mjs --skill-dir "/absolute/path/to/skills"
 ```
 
-**升级**：仅在所有者明确要求升级、现有任务和 Profile 均空闲时，按指南在新目录运行部署命令并加 `--upgrade`。只替换 Skill 或拉取新代码不会切换运行中的 Manager。[旧版安装包说明](docs/INSTALLERS.md)仅供维护已有安装时参考。
+- **同机加 Agent**：追加 `--skill-only`，只装 Skill，不启动或替换后台。
+- **明确升级最新版**：追加 `--latest --upgrade`。获准同步其他已安装的官方 Skill 时再加 `--sync-existing-skills`。自定义内容不会被覆盖。
+- **排错和验收**：用返回的绝对启动器执行 `taskmaster doctor --json` 只读检查，或 `taskmaster smoke --json` 做独立本地自检。普通任务不需要先执行它们。
 
 **首次使用**：已有默认 Profile 就继续用。否则可用 `taskmaster panel` 创建或选择默认 Profile。需要登录时，由用户在该 Profile 的原生 Chrome 窗口中完成登录并关闭窗口。看到 `Recovered profile_<id>` 时先核对身份，参见[状态恢复说明](docs/STATE-BACKUP-RECOVERY.md)。
 

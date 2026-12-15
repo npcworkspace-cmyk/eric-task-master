@@ -14,7 +14,9 @@ English · [简体中文](README.zh-CN.md) · [Deploy from source](docs/SOURCE-D
 
 Use a desktop Agent that can run local commands and read JSON, such as Codex, Claude Code, WorkBuddy, Hermes or Pi. It needs read access to the repository, Git, Node.js 22+ with built-in WebSocket, npm and stable Google Chrome. For BitBrowser, enable its local API. Request an upgrade explicitly if you want to replace an older runtime. Installing a Skill alone won’t switch the running service.
 
-## What's new in 5.0
+## What's new in 5.1
+
+**One installation for your desktop Agents.** Add another Agent's Skill while tasks keep running. Request the latest source explicitly and Task Master checks GitHub `main`, tests live control and collection in isolated Chrome, and switches only when idle. See stage timings and migration progress while keeping the original data.
 
 **Keep typing while the Agent works.** Local Chrome runs live tasks and batches without showing a desktop window. Web input and popups stay inside Chrome. Say “show the window for this task” before starting if you need to sign in or take over. On Windows, manually opened Profiles start minimized in the taskbar. BitBrowser owns its window; tasks use background tabs, but the vendor may still activate its UI. [Window and handoff details](docs/AGENT-RUNTIME.md#window-focus)
 
@@ -37,16 +39,15 @@ For long sessions, `ops open-stream` keeps one CLI process open across actions. 
 
 **First, check for the Manager, install only if missing.** If the existing runtime is compatible, preserve its data and install/update only the Agent Skill. If the running Manager's launcher or state location is uncertain, report the conflict. Don't reinstall, migrate data or recreate Profiles. Follow the [source deployment guide](docs/SOURCE-DEPLOY.md).
 
-1. **Get the source.** Use a separate clean checkout of `main` and record its commit. Repeat this in a new directory for each upgrade. Never run `git pull` or `npm ci` in a checkout serving active work.
-2. **Install dependencies and verify.** Run the commands below at the checkout root. The script uses an isolated Chrome Profile to open a local test page, collect two records and verify that the test Profile is released and its Manager exits. Replace the example path with the current Agent's **skills directory** (the parent of `eric-task-master`). If the host doesn't support Skills, omit `--skill-dir` and its argument and read the [Skill from this checkout](skills/eric-task-master/SKILL.md).
-3. **Keep the launcher path.** Use the absolute path returned by deployment: `bin/taskmaster.cmd` on Windows or `bin/taskmaster` on macOS and Linux. In the examples below, `taskmaster` stands for this launcher. No global PATH change is required.
+Run this in a trusted source tree. For a fresh install clone `main` into a separate permanent directory. On 5.1 use the running launcher's own checkout. Substitute the Agent's absolute **skills parent**.
 
 ```sh
-npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-node scripts/source-deploy.mjs --skill-dir "/absolute/path/to/skills"
+node scripts/bootstrap.mjs --skill-dir "/absolute/path/to/skills"
 ```
 
-**Upgrades:** Only when the owner explicitly requests an upgrade and the existing tasks and Profiles are idle, follow the guide and add `--upgrade` to the deployment command in the new checkout. Pulling source or copying a Skill alone doesn't switch the live Manager. See [legacy package notes](docs/INSTALLERS.md) for existing packaged installations.
+- **Add another Agent:** append `--skill-only` to require the current service without starting or replacing it.
+- **Explicit latest upgrade:** append `--latest --upgrade`. Add `--sync-existing-skills` only with permission to update other recognized official copies. Custom edits are preserved.
+- **Diagnosis and verification:** use the returned absolute launcher for read-only `taskmaster doctor --json` or isolated `taskmaster smoke --json`. Neither is needed before ordinary tasks.
 
 **First use:** Keep your default Profile if you have one. Otherwise, use `taskmaster panel` to create or select one. If sign-in is needed, sign in yourself in that Profile's native Chrome window and close it afterward. Check the identity of any `Recovered profile_<id>` before selection. See [state recovery](docs/STATE-BACKUP-RECOVERY.md).
 

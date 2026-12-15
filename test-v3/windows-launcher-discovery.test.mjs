@@ -8,6 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { removeTestTree } from './test-fs.mjs';
+import { VERSION } from '../src/contracts.mjs';
 
 const execute = promisify(execFile);
 const locator = fileURLToPath(new URL('../skills/eric-task-master/scripts/find-launcher.ps1', import.meta.url));
@@ -103,6 +104,8 @@ test('a selected shared launcher survives stopped Manager and absent host regist
   ]);
   assert.equal(result.launcher, selected);
   assert.equal(result.source, 'shared-location');
+  assert.equal(damaged.reason, 'shared_location_invalid');
+  assert.equal(missing.reason, 'selected_launcher_missing');
   for (const rejected of [damaged, missing]) {
     assert.equal(rejected.status, 'unresolved');
     assert.equal(rejected.canFreshInstall, false);
@@ -162,6 +165,7 @@ test('an unlocatable running Manager never falls back to an older launcher', win
     assert.equal(result.status, 'unresolved');
     assert.equal(result.canFreshInstall, false);
     assert.equal(result.managerState, 'present');
+    assert.equal(result.reason, 'manager_launcher_unverified');
   }
 });
 
@@ -174,8 +178,11 @@ test('missing launchers with installation evidence or uncertain discovery never 
     scenario(root, { installations: { recorded: false, locations: [], unknown: true } }),
     scenario(root, { defaultRoot: incomplete }),
     scenario(root, { manager: 'present' }),
-    scenario(root, { manager: 'unknown' })
+    scenario(root, { manager: 'unknown' }),
+    scenario(root, { manager: 'unknown', commands: [await launcher(path.join(root, 'old'))] })
   ]);
+  assert.deepEqual(results.map(entry => entry.reason), ['launcher_missing', 'installation_probe_failed',
+    'launcher_missing', 'manager_launcher_unverified', 'manager_probe_failed', 'manager_probe_failed']);
   for (const result of results) {
     assert.equal(result.status, 'unresolved');
     assert.equal(result.canFreshInstall, false);
@@ -244,7 +251,8 @@ test('live Manager discovery verifies its embedded runtime and package version w
   await writeFile(path.join(application, 'app', 'package.json'), JSON.stringify({ name: 'eric-task-master', version: '3.1.7' }));
   const result = await powershell(`
 function Invoke-RestMethod { [pscustomobject]@{ ok = $true; service = 'eric-task-master'; apiVersion = 3; pid = 123; version = '3.1.7'; stateId = 'state_fixture' } }
-function Get-CimInstance { [pscustomobject]@{ ExecutablePath = ${literal(executable)} } }
+function Get-CimInstance { [pscustomobject]@{ ProcessId = 123; ExecutablePath = ${literal(executable)} } }
+function Get-NetTCPConnection { [pscustomobject]@{ OwningProcess = 123 } }
 $verified = Get-TaskMasterManager
 $script:fixtureVersion = 'older-version'
 function Invoke-RestMethod { [pscustomobject]@{ ok = $true; service = 'eric-task-master'; apiVersion = 3; pid = 123; version = $script:fixtureVersion; stateId = 'state_fixture' } }
@@ -288,6 +296,7 @@ function Invoke-RestMethod {
 function Get-CimInstance {
   [pscustomobject]@{ ProcessId = $case.pid; ExecutablePath = $case.exe; CommandLine = $case.command }
 }
+function Get-NetTCPConnection { [pscustomobject]@{ OwningProcess = 123 } }
 $cases = ConvertFrom-Json ${literal(JSON.stringify(cases.map((c) => ({ pid: 123, version: '5.0.0', exe: process.execPath, ...c }))))}
 $results = @(foreach ($case in $cases) {
   Find-TaskMasterLauncher -ReadSharedLocation { [pscustomobject]@{ recorded = $false } } -ReadManager { Get-TaskMasterManager } -ReadCommands { @(${literal(stale)}) }
@@ -303,6 +312,41 @@ ConvertTo-Json -InputObject $results -Compress
     assert.equal(entry.canFreshInstall, false);
   }
   await assert.rejects(access(path.join(path.dirname(current.file), 'unexpected-invocation')), { code: 'ENOENT' });
+});
+
+test('only a proven newer incompatible Manager suggests updating the Skill', windowsOnly, async (t) => {
+  const root = await fixture(t);
+  const current = await sourceCheckout(path.join(root, 'newer source'));
+  const version = '99.0.0';
+  await writeFile(path.join(root, 'newer source', 'package.json'), JSON.stringify({ name: 'eric-task-master', version }));
+  const results = await powershell(`
+function Invoke-RestMethod {
+  [pscustomobject]@{ ok = $true; service = 'eric-task-master'; apiVersion = $case.api; pid = 123; stateId = 'state_fixture'
+    version = $case.version; scope = $case.scope }
+}
+function Get-CimInstance {
+  [pscustomobject]@{ ProcessId = 123; ExecutablePath = ${literal(process.execPath)}
+    CommandLine = ${literal(`"${process.execPath}" "${current.cli}" serve`)} }
+}
+function Get-NetTCPConnection { [pscustomobject]@{ OwningProcess = $case.owner } }
+$cases = ConvertFrom-Json ${literal(JSON.stringify([
+    {}, { api: 3 }, { api: 2 }, { version: VERSION }, { owner: 999 }, { api: 3, owner: 999 }, { scope: 'project' }
+  ].map(c => ({ api: 4, version, owner: 123, scope: 'shared', ...c }))))}
+$results = @(foreach ($case in $cases) {
+  Find-TaskMasterLauncher -ReadSharedLocation { [pscustomobject]@{ recorded = $false } } -ReadManager { Get-TaskMasterManager }
+})
+ConvertTo-Json -InputObject $results -Compress
+`);
+  assert.deepEqual(results[0], { status: 'unresolved', reason: 'skill_outdated', managerState: 'present',
+    managerVersion: version, launcher: null, canFreshInstall: false, nextAction: 'update_matching_skill' });
+  assert.equal(results[1].status, 'found', 'newer version alone is not evidence of incompatibility');
+  for (const result of results.slice(2)) {
+    assert.equal(result.status, 'unresolved');
+    assert.notEqual(result.reason, 'skill_outdated');
+    assert.equal(result.managerVersion, undefined);
+    assert.equal(result.launcher, null);
+    assert.equal(result.canFreshInstall, false);
+  }
 });
 
 test('shared location validates a stopped source checkout and rejects incomplete or unrelated checkouts', windowsOnly, async (t) => {

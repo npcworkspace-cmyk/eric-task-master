@@ -65,7 +65,7 @@ test('v3 Dashboard is a two-page task and Profile control surface', async () => 
   assert.match(css, /--npc-signal:/u);
 });
 
-test('portable Skill keeps one CLI guide and routes path discovery to its packaged locator', async () => {
+test('portable Skill keeps normal tasks in a compact entrypoint and links its three optional guides', async () => {
   const skillRoot = new URL('../skills/eric-task-master/', import.meta.url);
   const entries = (await readdir(skillRoot, { withFileTypes: true }))
     .filter((entry) => entry.isFile())
@@ -75,6 +75,12 @@ test('portable Skill keeps one CLI guide and routes path discovery to its packag
 
   const skill = await readFile(new URL('SKILL.md', skillRoot), 'utf8');
   assert.match(skill, /^---\nname: eric-task-master\n/);
+  const links = [...skill.matchAll(/\[[^\]]+\]\((references\/[^)\s]+)\)/gu)].map(([, href]) => href).sort();
+  assert.deepEqual(links, ['references/deploy.md', 'references/live.md', 'references/scripts.md']);
+  const [deploy, live, scripts] = await Promise.all(links.map(file => readFile(new URL(file, skillRoot), 'utf8')));
+  assert.match(skill, /taskmaster ops open URL/u);
+  assert.match(skill, /ops handoff/u);
+  assert.match(skill, /ops stop OP_ID/u);
   assert.match(skill, /taskmaster run \.\/job\.mjs/u);
   assert.match(skill, /taskmaster follow TASK_ID/u);
   assert.match(skill, /taskmaster stop TASK_ID/u);
@@ -85,11 +91,21 @@ test('portable Skill keeps one CLI guide and routes path discovery to its packag
   assert.match(skill, /install\/update only this Skill/u);
   assert.match(skill, /Never stop the shared Manager to install or update an Agent Skill/u);
   assert.match(skill, /--state-dir ABSOLUTE_DIRECTORY/u);
-  assert.match(skill, /<SKILL_ROOT>\/scripts\/find-launcher\.ps1/u);
+  assert.doesNotMatch(skill, /npm ci|scripts\/bootstrap\.mjs|find-launcher\.ps1/u);
+  assert.match(deploy, /node scripts\/bootstrap\.mjs --skill-dir "ABSOLUTE_AGENT_SKILLS_PARENT"/u);
+  assert.match(deploy, /taskmaster doctor --json/u);
+  assert.match(deploy, /taskmaster smoke --json/u);
+  assert.match(deploy, /<SKILL_ROOT>\/scripts\/find-launcher\.ps1/u);
   assert.ok((await readFile(new URL('scripts/find-launcher.ps1', skillRoot), 'utf8')).length > 0);
-  assert.match(skill, /macOS `\/usr\/local\/bin\/taskmaster`; Linux `\/usr\/bin\/taskmaster`/u);
-  assert.doesNotMatch(skill, /task type|surface-probe|full-human|journey|ephemeral/iu);
-  assert.ok(skill.split(/\r?\n/u).length <= 70, 'Skill should stay one-page and cheap to read');
+  assert.match(deploy, /macOS `\/usr\/local\/bin\/taskmaster`; Linux `\/usr\/bin\/taskmaster`/u);
+  assert.match(live, /ops bind-bit ID/u);
+  assert.match(live, /sites review/u);
+  assert.match(live, /collectionBlocked/u);
+  assert.match(scripts, /export async function run\(/u);
+  assert.match(scripts, /manualResumeRequired/u);
+  const guides = [skill, deploy, live, scripts].join('\n');
+  assert.doesNotMatch(guides, /task type|surface-probe|full-human|journey|ephemeral|https?:\/\/example\.com\b/iu);
+  assert.ok(skill.length <= 5200 && skill.split(/\r?\n/u).length <= 70, 'Skill entrypoint should stay cheap to read');
 });
 
 test('deployment guides reuse the Manager and leave Playwright version selection to the bundle', async () => {

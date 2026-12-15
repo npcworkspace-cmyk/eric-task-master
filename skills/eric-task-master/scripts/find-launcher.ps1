@@ -33,13 +33,17 @@ function Get-TaskMasterManager {
   param([int]$Port = 19946)
   if ($Port -lt 1 -or $Port -gt 65535) { return [pscustomobject]@{ state = 'unknown' } }
   try {
-    $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/v1/health" -TimeoutSec 5 -ErrorAction Stop
-    $recognized = $health.ok -eq $true -and $health.service -eq 'eric-task-master' -and $health.apiVersion -eq 3 -and
-      $health.pid -is [int] -and $health.pid -gt 0 -and $health.stateId -like 'state_*'
+    $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/v1/health" -MaximumRedirection 0 -TimeoutSec 5 -ErrorAction Stop
+    $recognized = $health.ok -is [bool] -and $health.ok -and $health.service -is [string] -and
+      $health.service -ceq 'eric-task-master' -and $health.apiVersion -is [int] -and $health.apiVersion -ge 3 -and
+      $health.pid -is [int] -and $health.pid -gt 0 -and $health.stateId -is [string] -and $health.stateId -clike 'state_?*'
     if (-not $recognized) { return [pscustomobject]@{ state = 'unknown' } }
     $launcher = $null
     try {
       $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($health.pid)" -OperationTimeoutSec 5 -ErrorAction Stop
+      if ($process.ProcessId -ne $health.pid -or $health.version -isnot [string] -or $health.scope -eq 'project') {
+        throw 'Unverified shared Manager'
+      }
       $executable = [string]$process.ExecutablePath
       $runtime = [System.IO.Path]::GetDirectoryName($executable)
       if ([System.IO.Path]::GetFileName($executable) -ieq 'node.exe' -and
@@ -51,8 +55,7 @@ function Get-TaskMasterManager {
             (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction Stop)) {
           $launcher = [System.IO.Path]::GetFullPath($candidate)
         }
-      } elseif ([System.IO.Path]::GetFileName($executable) -ieq 'node.exe' -and $executable -match '^[a-z]:[\\/]' -and
-          $process.ProcessId -eq $health.pid -and $health.version -is [string]) {
+      } elseif ([System.IO.Path]::GetFileName($executable) -ieq 'node.exe' -and $executable -match '^[a-z]:[\\/]') {
         # Only the direct Node invocation used by the source Manager proves its root.
         # Never use paths from health or a matching substring in another program's arguments.
         $command = [regex]::Match([string]$process.CommandLine, '^(?:"(?<exe>[^"]+)"|(?<exe>[^"\s]+))\s+(?:"(?<cli>[^"]+)"|(?<cli>[^"\s]+))\s+(?:"serve"|serve)(?:\s|$)')
@@ -66,8 +69,20 @@ function Get-TaskMasterManager {
           }
         }
       }
+      # A listener can claim another process's PID. Check the actual socket
+      # before accepting a launcher or reporting a newer incompatible Manager.
+      if ($launcher) {
+        $owners = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $Port -State Listen -ErrorAction Stop)
+        if ($owners.Count -ne 1 -or $owners[0].OwningProcess -ne $health.pid) { throw 'Listener PID mismatch' }
+        if ($health.apiVersion -eq 3) {
+          return [pscustomobject]@{ state = 'present'; launcher = $launcher; pid = $health.pid; version = $health.version }
+        }
+        if ($health.version -cmatch '^\d+\.\d+\.\d+$' -and [version]$health.version -gt [version]'5.1.0') {
+          return [pscustomobject]@{ state = 'present'; launcher = $null; reason = 'skill_outdated'; version = $health.version }
+        }
+      }
     } catch { }
-    [pscustomobject]@{ state = 'present'; launcher = $launcher; pid = $health.pid; version = $health.version }
+    [pscustomobject]@{ state = 'present'; launcher = $null }
   } catch {
     $refused = $false
     $cause = $_.Exception
@@ -137,13 +152,19 @@ function Find-TaskMasterLauncher {
   $candidates = @()
   try { $sharedLocation = & $ReadSharedLocation } catch { $sharedLocation = [pscustomobject]@{ recorded = $true; unknown = $true } }
   if ($sharedLocation.unknown -eq $true) {
-    return [pscustomobject]@{ status = 'unresolved'; launcher = $null; nextAction = 'report_locator_error'; canFreshInstall = $false }
+    return [pscustomobject]@{ status = 'unresolved'; reason = 'shared_location_invalid'; launcher = $null; nextAction = 'report_locator_error'; canFreshInstall = $false }
   }
   $recorded = $sharedLocation.recorded -eq $true
   $probePort = if ($sharedLocation.port) { [int]$sharedLocation.port } else { 19946 }
   try { $manager = & $ReadManager $probePort } catch { $manager = [pscustomobject]@{ state = 'unknown' } }
   # A live Manager identifies the runtime actually in use, even without registration.
   if ($manager.state -eq 'present') {
+    if ($manager.reason -eq 'skill_outdated') {
+      return [pscustomobject]@{
+        status = 'unresolved'; reason = 'skill_outdated'; launcher = $null; managerState = 'present'
+        managerVersion = $manager.version; nextAction = 'update_matching_skill'; canFreshInstall = $false
+      }
+    }
     try {
       if ($manager.launcher -and [System.IO.Path]::IsPathRooted($manager.launcher) -and
           (& $PathExists $manager.launcher 'Leaf')) {
@@ -154,9 +175,13 @@ function Find-TaskMasterLauncher {
       }
     } catch { }
     return [pscustomobject]@{
-      status = 'unresolved'; launcher = $null; managerState = 'present'
+      status = 'unresolved'; reason = 'manager_launcher_unverified'; launcher = $null; managerState = 'present'
       nextAction = 'report_locator_error'; canFreshInstall = $false
     }
+  }
+  if ($manager.state -ne 'absent') {
+    return [pscustomobject]@{ status = 'unresolved'; reason = 'manager_probe_failed'; launcher = $null; managerState = 'unknown'
+      nextAction = 'report_locator_error'; canFreshInstall = $false }
   }
   if ($sharedLocation.launcher) {
     try {
@@ -165,7 +190,7 @@ function Find-TaskMasterLauncher {
           nextAction = 'verify_existing_launcher'; canFreshInstall = $false }
       }
     } catch { }
-    return [pscustomobject]@{ status = 'unresolved'; launcher = $null; nextAction = 'report_locator_error'; canFreshInstall = $false }
+    return [pscustomobject]@{ status = 'unresolved'; reason = 'selected_launcher_missing'; launcher = $null; nextAction = 'report_locator_error'; canFreshInstall = $false }
   }
   try {
     $installations = & $ReadInstallations
@@ -211,9 +236,10 @@ function Find-TaskMasterLauncher {
     try { if (& $PathExists $root.path 'Container') { $recorded = $true } }
     catch { $unknown = $true }
   }
-  if ($recorded -or $unknown -or $manager.state -ne 'absent') {
+  if ($recorded -or $unknown) {
     return [pscustomobject]@{
       status = 'unresolved'; launcher = $null; managerState = $manager.state
+      reason = $(if ($unknown) { 'installation_probe_failed' } else { 'launcher_missing' })
       nextAction = 'report_locator_error'; canFreshInstall = $false
     }
   }

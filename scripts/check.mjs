@@ -82,7 +82,6 @@ async function staticChecks() {
     'docs/MCP-HOSTS.md',
     'docs/TASK-PACK-SECURITY.md',
     'skills/eric-task-master/runtime.json',
-    'skills/eric-task-master/references',
     'examples/tasks'
   ];
   for (const relative of forbidden) {
@@ -95,10 +94,12 @@ async function staticChecks() {
   const skillRoot = path.join(ROOT, 'skills', 'eric-task-master');
   const skillEntries = (await filesUnder('skills/eric-task-master'))
     .map((file) => path.relative(skillRoot, file).split(path.sep).join('/')).sort();
-  invariant(JSON.stringify(skillEntries) === JSON.stringify(['LICENSE', 'SKILL.md', 'scripts/find-launcher.ps1']),
-    'portable Skill must contain its guide, license, and read-only Windows locator only');
-  invariant(skill.split(/\r?\n/u).length <= 70, 'portable Skill is no longer one-page');
-  invariant(!/@modelcontextprotocol|surface-probe|full-human|journey|task type|task pack/iu.test(skill),
+  const references = ['references/deploy.md', 'references/live.md', 'references/scripts.md'];
+  invariant(JSON.stringify(skillEntries) === JSON.stringify(['LICENSE', 'SKILL.md', ...references, 'scripts/find-launcher.ps1']),
+    'portable Skill must contain its guide, three references, license and read-only Windows locator only');
+  invariant(skill.length <= 5200 && skill.split(/\r?\n/u).length <= 70, 'portable Skill entrypoint is no longer compact');
+  const guides = await Promise.all(references.map(file => readFile(path.join(skillRoot, file), 'utf8')));
+  invariant(!/@modelcontextprotocol|surface-probe|full-human|journey|task type|task pack/iu.test([skill, ...guides].join('\n')),
     'portable Skill exposes a removed v2 concept');
   invariant(cli.includes("if (command === 'run')") && cli.includes("if (command === 'panel')"),
     'CLI fast path is missing');

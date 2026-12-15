@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.1.0 - 2026-12-15
+
+- One [source bootstrap](docs/SOURCE-DEPLOY.md) for fresh installs, reuse, Skill-only updates and explicit idle upgrades from main. Report the commit, launcher, selected action and stage timings. No change to the Manager API or data format.
+- Reuse the same verified running tree without npm, browser tests or a restart. Use `doctor --json` for a read-only diagnosis or `smoke --json` for an isolated Chrome live and collection check.
+- Sync recognized Agent Skills on request, keeping backups and refusing custom or linked content. Load deployment, live and script details only when needed.
+- Show migration progress and avoid copying disposable Chrome cache directories from verified idle Profiles. Keep original data and task outputs.
+
 ## 5.0.0 - 2026-12-15
 
 **Source-first deployment.** Give a desktop Agent the repository and a goal. Follow [the deployment guide](docs/SOURCE-DEPLOY.md) with Git, Node.js 22+, npm and local stable Chrome. No installer, Release assets, global npm install, MCP registration or compilation required. Verify the candidate with an isolated local site before switching; install the same checkout's Skill for the selected Agent. Existing data and the Manager API keep their own formats. This entry describes source, not a new binary release.

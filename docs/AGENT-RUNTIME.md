@@ -98,7 +98,7 @@ The user addresses the desktop Agent. The Agent interprets the task, selects all
 Example, “用任务大师看看目录有哪些商品，然后把这两页的标题采集下来”. Use the authorized URLs in place of the examples. Retain the returned `id` for every subsequent command.
 
 ```text
-taskmaster ops open https://example.com/ --goal "查看目录" --json
+taskmaster ops open CATALOG_URL --goal "查看目录" --json
 taskmaster ops collect OP_ID --input @pages.json --json
 taskmaster ops command OP_ID --input @observe.json --json
 taskmaster ops stop OP_ID --json
@@ -107,8 +107,10 @@ taskmaster ops stop OP_ID --json
 Use UTF-8 JSON files, or pipe one JSON object via `--input -`. For the example, `observe.json` is `{"kind":"observe"}` and `pages.json` has the shape below.
 
 ```json
-{"key":"catalog","pages":[{"url":"https://example.com/one","selector":"h1"},{"url":"https://example.com/two","selector":"h1"}]}
+{"key":"catalog","pages":[{"url":"PRODUCT_URL_1","selector":"VERIFIED_TITLE_SELECTOR"},{"url":"PRODUCT_URL_2","selector":"VERIFIED_TITLE_SELECTOR"}]}
 ```
+
+Replace the placeholders with authorized URLs and a selector verified on the live page. For an installation test use `taskmaster smoke --json` instead.
 
 - `ops collect` is a foreground, read-only sequence of 1–40 explicit pages in the current live task, with no new Profile or script. Use it only when navigation away from the current page is safe. Treat a redirect, empty read, changed task, intervening command, pause or manual takeover as a stop. Inspect `status`, not just `ok`. Each record contains a 512-character preview; for truncated records use `ops get OP_ID --command COMMAND_ID --detail full --json`.
 - If the CLI exits, inspect `ops handoff OP_ID --json` and the last receipt. Identical plans with the same key reuse completed commands. Changing a URL, selector, order or key creates a distinct sequence. On `partial` retain the records and inspect zero-based `nextIndex`. A failed or empty collection read sets `collectionBlocked`. A new key or observation does not unlock it. Correct the cause live and verify a single nonempty live read on that tab before sending only the remaining pages. The Agent must verify the intended field. Repeated scheduled copies of a failed read job are cancelled, not unrelated jobs. For free-form scripts, `task.recovery` can recommend live inspection after a locator failure. This is advisory; trusted scripts retain their own retry logic. Do not relaunch a script just to probe an interaction failure or unknown write.

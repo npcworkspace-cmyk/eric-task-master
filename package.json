@@ -1,6 +1,6 @@
 {
   "name": "eric-task-master",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "Source-first browser automation for desktop agents: live control, verified Site Skills, batch collection and BitBrowser.",
   "license": "MIT",
   "type": "module",
@@ -13,7 +13,7 @@
   },
   "scripts": {
     "start": "node src/cli.mjs manager foreground",
-    "deploy:source": "node scripts/source-deploy.mjs",
+    "deploy:source": "node scripts/bootstrap.mjs",
     "check:source": "node scripts/source-smoke.mjs",
     "acceptance": "node scripts/acceptance.mjs",
     "acceptance:dashboard": "node scripts/dashboard-acceptance.mjs",

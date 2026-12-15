@@ -1,65 +1,54 @@
-# Deploy Eric Task Master from main · 纯源码部署
+# Deploy from main · 纯源码部署
 
-> 请从 https://github.com/npcworkspace-cmyk/eric-task-master 的 main 分支，用纯源码部署 Eric 任务大师，给当前 Agent 安装同一提交的 Skill。保留现有任务和 Profile，验收后告诉我提交号和启动器路径。不要打包或下载 Release。
+> 请从 https://github.com/npcworkspace-cmyk/eric-task-master 的 main 分支读取 docs/SOURCE-DEPLOY.md，按我的需求部署 Eric 任务大师。只用源码，保留现有任务和 Profile，最后报告提交号、启动器和验收结果。
 
-已有旧版要替换时，明确加一句「**空闲时升级到最新 main**」。只有一个仓库、一个日常运行的后台。升级时用新目录验证，切换后旧目录留作备份，不在原地覆盖。不要把源码放在临时目录，运行时仍需读取它。
+**已有同版本，只给当前 Agent 装 Skill**：从正在运行的源码目录执行第二行。**明确要升级到最新 main**：在当前可信的 5.1+ 源码目录执行第三行。首次安装或旧安装没有 bootstrap 时，先按下方说明获取最新源码。三行只选一行，不要依次执行。
 
-## 1. Identify the installation
+```sh
+node scripts/bootstrap.mjs --skill-dir "ABSOLUTE_AGENT_SKILLS_PARENT"
+node scripts/bootstrap.mjs --skill-only --skill-dir "ABSOLUTE_AGENT_SKILLS_PARENT"
+node scripts/bootstrap.mjs --latest --upgrade --skill-dir "ABSOLUTE_AGENT_SKILLS_PARENT"
+```
 
-On a fresh machine with no trusted checkout, first run **only the Git commands in section 2**, verify the commit, then return here. Do not install dependencies until you know which installation to use.
+Use the user's Git access, Node.js 22+ with WebSocket, npm and installed stable Google Chrome. No installer, build, Release lookup, global npm install, agent registration or elevated shell. Replace the placeholder with the **absolute skills parent**, e.g. the expanded path of `~/.codex/skills`. Omit the pair for hosts that read the [Skill directly](../skills/eric-task-master/SKILL.md). Do not install a second Manager for another Agent.
 
-Use the current desktop user's shell, Git with read access to this repository, npm, Node.js 22+ with native WebSocket and installed stable Google Chrome. Do not request tokens in chat. Use a normal interactive desktop, not an elevated installer. Verify the Agent's own skills parent (for Codex, normally `~/.codex/skills`, expanded to an absolute path).
+## Find or obtain the checkout
 
-- Find the selected launcher first. On Windows run the read-only locator below from a trusted checkout. On macOS/Linux check the launcher in `~/.eric-task-master/default-state.json` before PATH. A missing file on a clean machine is normal. Do not guess if discovery fails, two stores conflict or an active Manager has no verified launcher.
-- With the selected absolute launcher run `--help` and `manager status --json`. If ready, note the scope, version and PID, then check `profiles list --json` for the existing IDs, default and leases. Do not log secrets. Do not stop tasks or close user windows to deploy.
-- If the selected source launcher belongs to the requested clean main commit (verify its Git root and HEAD), reuse it. To add just a Skill, copy that checkout's `skills/eric-task-master` into the chosen Agent's skills parent only if absent. Check existing edits before any replacement. If the revision is older or unknown, including a legacy package, offer the matching old Skill or an explicit idle upgrade. Never claim a matching commit from just a version number.
+- On an existing machine use the selected launcher, not an arbitrary command on PATH. For Windows, run the read-only locator below from a trusted current Skill. Else check `~/.eric-task-master/default-state.json`. Verify the running source with its absolute launcher and `doctor --json`. If an old Skill cannot recognize source, use the current main guide and locator. Unresolved ownership, multiple data stores and broken paths require investigation, not a reset.
+- On **5.1+** the source directory is the parent of the launcher's `bin` directory. Use that same verified clean tree for reuse or Skill-only work. If onboarding an Agent without upgrading a pre-5.1 installation, use only the matching old Skill with permission. Don't run a new deployment on a different tree as a workaround.
 
 ```powershell
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\skills\eric-task-master\scripts\find-launcher.ps1
 ```
 
-## 2. Prepare the candidate
-
-Choose an unused, persistent, user-owned directory outside the data store, e.g. `TaskMaster/src-<short-commit>` under the user's home. Replace all placeholders below. No second repository, package build or global npm installation is required.
+If no trusted source checkout exists, or the old version predates bootstrap, clone once into a new persistent user-owned directory outside all data stores. Verify the origin and main tip. Keep the checkout; it is the runtime. Never pull into a serving directory, edit its dependencies, or share a scratch checkout.
 
 ```sh
-git ls-remote https://github.com/npcworkspace-cmyk/eric-task-master.git refs/heads/main
 git clone --depth 1 --single-branch --branch main https://github.com/npcworkspace-cmyk/eric-task-master.git "NEW_DIRECTORY"
 cd "NEW_DIRECTORY"
 git rev-parse HEAD
-git status --porcelain
+git ls-remote origin refs/heads/main
 ```
 
-Check the commit matches the authorized main tip and the tree is clean. If main advanced, verify the new tip first. Do not pull into a live checkout or reinstall its dependencies. Read this guide from that same commit. On Windows use `npm.cmd` if the shell blocks `npm.ps1`.
+Read this guide at that commit. If replacing an older version, use `--upgrade` only with Owner authorization. After fetching and checking main yourself, you can omit `--latest` to deploy that exact revision. A source install never depends on GitHub Releases. No artifact named “Latest” is needed.
 
-```sh
-npm ci --omit=dev --ignore-scripts --no-audit --no-fund
-```
+## What the flags do
 
-## 3. Deploy once
+| Request | Behavior |
+| --- | --- |
+| Install or reuse | Checks Git revision, state, Manager ownership, runtime fingerprint, capabilities and dependency versions. Only a fresh tree without dependencies uses locked npm installation with lifecycle scripts disabled. A matching running Manager needs neither npm nor Chrome startup. |
+| `--skill-only` | Requires the exact running deployment. Adds a Skill without starting, switching or stopping the Manager, even when it is busy. No `--upgrade` or `--verify`. |
+| `--upgrade` | Explicit idle switch to the checkout. Record existing Profile IDs/default and leases before an upgrade. Never close user windows, stop tasks or reset data to clear a blocker. |
+| `--latest --upgrade` | Look up the official main tip. Clone a changed revision into a separate persistent folder under the user's `TaskMaster` directory. Verify its SHA before running it. A network failure is not evidence of freshness. |
+| `--sync-existing-skills` | Optional, with permission. Scan known Codex, Gemini, Claude, Agents, WorkBuddy and Hermes skills parents. Update existing exact official 3.1.11, 4.2.1 or 5.0.0 copies; do not create absent hosts. Explicit `--skill-dir` can add one. Keep backups; linked or locally changed copies are skipped (an explicitly selected conflict blocks the operation). No Agent configuration changes. |
+| `--verify` | Force the same real Chrome loopback smoke used on a fresh start or switch even when reuse is possible. No third-party site, account or BitBrowser is tested. |
 
-Choose **one** command. Omit the `--skill-dir` pair if the host only reads the [Skill in place](../skills/eric-task-master/SKILL.md). Use the parent, not the final `eric-task-master` subfolder.
+For an isolated project only, use the same absolute `--state-dir` on deployment and ordinary CLI commands. No cross-Agent sync in this mode. Windows consolidation copies one verified legacy view, keeping the original and checking hashes. Only known idle local Profiles can omit the three disposable caches under `Default`: `Cache`, `Code Cache` and `GPUCache`. Task output and site storage are retained. Allow disk space and time. Migration progress goes to stderr as JSON lines; never interrupt the copy.
 
-```sh
-# New install, or verify this same installation:
-node scripts/source-deploy.mjs --skill-dir "ABSOLUTE_AGENT_SKILLS_PARENT"
-```
+## Read one receipt
 
-```sh
-# Only for an explicit owner upgrade, when existing work is idle:
-node scripts/source-deploy.mjs --upgrade --skill-dir "ABSOLUTE_AGENT_SKILLS_PARENT"
-```
+Require exit zero, `ok:true`, expected `commit`, absolute `launcher`, `manager.scope` (`shared` by default, `project` for isolated work), PID and `runtimeHash`. Read `action`, `skills[]`, any `previousSkill`, `timings` (milliseconds) and `elapsedMs`. The CLI launcher is `bin/taskmaster.cmd` on Windows, `bin/taskmaster` elsewhere; PATH and registry are not modified. For a switch, compare the original Profile IDs and default via `profiles list --json`. Don't create a Profile without authorization.
 
-The script checks the candidate against a temporary loopback site in an isolated real Chrome Profile. It reads one page, collects two records and checks that the test Profile and Manager are released. A failed preflight does not switch the shared runtime. For just this test use `npm run check:source`.
-
-An upgrade rechecks the Manager and refuses an occupied runtime. Windows may copy the complete selected legacy store into the user's shared directory, verify it and retain the old data. Allow enough disk space and time; do not interrupt the copy. Extra files or links in the selected Skill require inspection. An existing replaced Skill is backed up at `previousSkill`.
-
-## 4. Prove the result
-
-Require exit code zero, `ok:true`, the expected `commit`, `manager.scope:"shared"` and successful `smoke`. Save the **absolute** returned launcher: `bin/taskmaster.cmd` on Windows, `bin/taskmaster` elsewhere. The script does not edit PATH, registry, MCP settings or other Agents. Keep the active checkout. Use this launcher even if an old package still appears first on PATH.
-
-Run the launcher's `--help`, `manager status --json` and `profiles list --json`. Verify version, PID, runtime hash, prior Profile IDs and default. Report the commit, launcher, Skill and test results. If a first-time user has no Profile, ask before creating one. The smoke Profile is disposable, not a signed-in account. This test does not exercise external sites or BitBrowser.
-
-For a deliberately isolated project only, pass the same `--state-dir "ABSOLUTE_SEPARATE_DIRECTORY"` to deployment and all CLI commands. Expect scope `project`. Never point it at shared data.
-
-On failure, inspect the reported error and current launcher/Manager before retrying. Keep both directories and any previous Skill. An error after idle shutdown or while installing a Skill does **not** guarantee the old Manager is running. Do not overwrite data, force a downgrade, create replacement Profiles or repeatedly restart. See [state recovery](STATE-BACKUP-RECOVERY.md).
+- `smoke.skipped` means **reuse**, not a fresh test. Otherwise check `smoke.ok`, `live:"confirmed"`, `collected:2`, `profileReleased` and `managerStopped` for the temporary project only.
+- For diagnosis run `taskmaster doctor --json` (read-only). For a standalone browser test run `taskmaster smoke --json` **without selectors**. Neither belongs in the ordinary task path. Don't repeat a successful test by default.
+- On failure, keep both checkouts and backups. Verify the actual launcher and Manager before retrying. The prior Manager may already have stopped if activation failed. Do not force termination or downgrade, replace Profiles or merge data. See [state recovery](STATE-BACKUP-RECOVERY.md).
