@@ -14,7 +14,11 @@
 
 适用于能运行本机命令并读取 JSON 的桌面 Agent，如 Codex、Claude Code、WorkBuddy、Hermes 和 Pi。需要仓库读取权限、Git、Node.js 22+（内置 WebSocket）、npm 和稳定版 Google Chrome。使用比特桥接还需启用比特本机 API。需要替换旧版时，请明确说「升级」；仅安装 Skill 不会切换运行中的后台。
 
-## 5.1 新特性
+## 6.0 新特性
+
+**页面打开时，先看清能做什么。** [Site Operation Map（站点操作地图）](docs/SITE-OPERATION-MAP.md) 把已访问页面、表单依赖、遮挡和已验证结果连起来。Agent 可以把同一页上能确定的几步一次交给任务大师，遇到同名选项再做决定。页面变了就重新核对；未验证的点击不算成功。
+
+例如「用公开票价计算器预览报价，不提交订单」：`ops begin` 边打开边探测，`ops execute` 按当前标签执行并返回逐步证据，`ops map` 查看进度。只在明确启用私有学习后积累跨任务提示。地图不会自动遍历全站、替你授权或代替真实回执。
 
 **同一台电脑，只装一次。** 新 Agent 可以单独补 Skill，不必停任务或重启后台。明确要求升级时，任务大师从 GitHub `main` 获取新源码，先在独立 Chrome 里验证实时操作和批采，空闲时再切换。每一步有耗时，迁移有进度，旧数据保留。
 
@@ -39,7 +43,7 @@
 
 **先检查 Manager，缺少时才安装。** 有兼容的运行环境时，保留原有数据，只给新 Agent 安装或更新 Skill。若找不到已运行的 Manager 对应的启动器，或数据位置有冲突，先报告，不重装、不迁移、不重建 Profile。详细步骤见[源码部署指南](docs/SOURCE-DEPLOY.md)。
 
-在可信的源码根目录里运行。首次安装从 `main` 克隆到独立的长期目录；已有 5.1 时直接使用当前启动器所在的源码。把示例路径换成当前 Agent 的 **skills 父目录**。
+在可信的源码根目录里运行。首次安装从 `main` 克隆到独立的长期目录；已有 5.1 或更高版本时直接使用当前启动器所在的源码。把示例路径换成当前 Agent 的 **skills 父目录**。
 
 ```sh
 node scripts/bootstrap.mjs --skill-dir "/absolute/path/to/skills"

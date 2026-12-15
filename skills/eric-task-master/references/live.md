@@ -1,5 +1,20 @@
 # Live operations
 
+## Site Operation Map (6.0)
+
+Public same-page task: start once with `ops begin URL --goal "short public goal" --json`. Keep id and after. Inspect result.observation.items, matches and control metadata; use `--detail full` at begin if needed. For truncated evidence use `ops get OP_ID --command COMMAND_ID --detail full --json` without changing the head. `ops map OP_ID --json` shows progress, blockers and observed relationships; row numbers are not refs. Do not crawl the site first.
+
+Send this shape to `ops execute OP_ID --input - --json` (or inline JSON). Change labels, values and checks to match the current UI; omit steps you don't need:
+
+```json
+{"after":"open-page","plan":{"publicLocal":true,"steps":[{"type":"fill","target":"Town","value":"Bath"},{"type":"select","target":"Travel","value":"rail"},{"type":"click","target":"Preview","expect":"Fare details"},{"type":"read","target":"Fare details"}]}}
+```
+
+- 1–12 steps. Exact visible names; optional context is an exact nearby heading. Fill text/search only. Select uses the native option **value**. For a linked listbox use `{"type":"autocomplete","target":"City","value":"Lon","option":"London"}` (exact option and final field value). Click requires newly visible, exact, known text in expect; never invent it. Read returns text, optionally with exact expect. For an unknown result, stop at a known new heading, inspect the last receipt and read the actual result separately.
+- When autocomplete value equals option, the Manager searches a short prefix and still requires an exact option click and changed field value. If an exact prefix matters supply it explicitly. INVALID_MAP_PLAN is a pre-dispatch rejection: correct the indicated field once, retaining the same after. Never repeat any executed step.
+- Only assert publicLocal for inspected reversible public controls. No consent, account, submission or business action. JS may still send data. For known targets you can pass the plan directly to begin. Optionally include autoLearn:true at begin for private structural learning. Never substitute a hint for current evidence.
+- Require verified:true and compare steps with the user's goal. For choice-required, resolve by context and send only `{"after":"RETURNED_ID","ref":"OFFERED_REF"}` to `ops choose OP_ID --input - --json` within two minutes. If unsure ask. Otherwise stop at a blocker, inspect and never replay uncertain actions. Finish with `ops stop OP_ID --json` and check cleanup. Use ordinary ops open from the outset for multi-page, unsupported or sensitive tasks.
+
 ## Keep control of the session
 
 Use `ops open-stream URL --json` for a long interactive visit over a pipe. Opening options take inline JSON or an @file, not `--input -`. Read the initial receipt, retain the operation ID and send one JSON command per line, waiting after each. An error or unconfirmed receipt can stop consumption, not the operation. Inspect by original command ID before reconnecting with `ops stream OP_ID --json`. EOF does not release the Profile.

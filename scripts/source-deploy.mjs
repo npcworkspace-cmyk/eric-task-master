@@ -197,7 +197,7 @@ async function main() {
     if (!reusable || values.verify) {
       await timed('smoke', async () => {
         const help = await run(process.execPath, [cli, '--help']);
-        requireThat(['ops explore ', 'ops open-stream ', 'ops collect ', 'ops bind-bit ', 'rollback|review', 'doctor ', 'smoke ']
+        requireThat(['ops begin ', 'ops map ', 'ops explore ', 'ops open-stream ', 'ops collect ', 'ops bind-bit ', 'rollback|review', 'doctor ', 'smoke ']
           .every(name => help.includes(name)), 'The candidate CLI lacks required operations');
         report.smoke = JSON.parse(await run(process.execPath, [path.join(root, 'scripts/source-smoke.mjs')], 95000));
         requireThat(report.smoke.ok && report.smoke.managerStopped && report.smoke.profileReleased &&
@@ -220,7 +220,7 @@ async function main() {
     });
     requireThat(owns(running) && running.state === 'ready' &&
       running.scope === (state ? 'project' : 'shared') && (!before || running.stateId === before.stateId) &&
-      ['agent.explore-next','agent.collection-queue','agent.site-skills','agent.bitbrowser','operations.stream']
+      ['agent.site-operation-map','agent.explore-next','agent.collection-queue','agent.site-skills','agent.bitbrowser','operations.stream']
         .every(c => running.capabilities.includes(c)), 'Manager verification failed; inspect manager status before retrying');
     report.manager = { pid: running.pid, scope: running.scope, reused: reusable, runtimeHash: hash };
     await timed('skillsInstall', () => plan.install());

@@ -8,6 +8,13 @@ export function operationsSchema({ now = Date.now(), section } = {}) {
     browserModel: 'Use managed Chrome by default or one exact bit:ID. BitBrowser uses task-owned background tabs. Stop closes only a confirmed task-owned window without unrelated new tabs, through the vendor API.',
     defaults: { authorization: 'profile-scoped until stopped/revoked; optional explicit expiry/limits', commandWaitMs: 30000, generatedCommandAndActionIds: true, automaticObservationAfterBatch: true, replyDetail: 'compact', closePolicy: 'Keep the operation/browser alive until explicitly stopped; errors return a scene rather than closing it.' },
     output: {
+      operationMap: {
+        start:'ops begin URL --goal TEXT: public, same-document task. Inspect scene + after. Optional input: {autoLearn:true,plan}.',
+        execute:'ops execute OP_ID --input with after and plan. Use exact public labels. Do not execute writes or bypass a stop.',
+        example:{after:'open-page',plan:{publicLocal:true,steps:[{type:'fill',target:'City',value:'Bath'},{type:'click',target:'Preview',expect:'Results'},{type:'read',target:'Results'}]}},
+        inspect:'ops map OP_ID: observed states, edges, controls, routes and progress, not executable references. Review proof before ops stop.',
+        resume:'Only choice-required: ops choose OP_ID with {after,ref} from choices. Resolve by context or ask. No automatic retries.'
+      },
       explore: 'ops explore URL --goal TEXT: one public information hop on local Chrome, no path input. Inspect next, trace, route, heading, articleId, readId and passages. review-evidence requires independent review; inspect-* is a stop, never a retry. Stop the session explicitly.',
       discovery: 'Optional find {role:"link",directory:true}: only compare linkKey within a response. sameOriginLink is advisory. For inspected single-ref browse clicks guardLink:true rechecks the native link. Article extract publicOnly:true returns restricted:true with no records on restricted pages. Never assume these filters prevent JS actions or redirects.',
       context: 'For repeated labels, probe or plan accepts context (up to 80 characters of public text), not a selector. Inspect contextHints, ambiguity and partial coverage.',

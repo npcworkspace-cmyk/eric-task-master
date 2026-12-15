@@ -13,6 +13,7 @@ import { armBeforeUnloadWitness, createAgentDialogs, validateBeforeUnloadAction 
 import { selectPortalOption } from './agent-portal-select.mjs';
 import { scrollAgentContainer } from './agent-scroll-container.mjs';
 import { probeSearch } from './agent-probe.mjs';
+import { isolatedStructure } from './map-observer.mjs';
 import { verifiedSlowButton } from './slow-frame-button.mjs';
 
 const TEXT_REDACTION_RULES = sensitiveTextRules();
@@ -99,13 +100,36 @@ export function delay(ms, signal) {
 
 // Runs only in the page. Captures safe current values; sensitive controls are
 // masked before slicing. No credentials or full HTML are collected.
-function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [], descriptorRules, maxItems, offset, fields, search, captureDestinations, textMode = 'own', textOffset = 0, maxTextChars = 2000, valueOffset = 0, maxValueChars = 512, nameOffset = 0, maxNameChars = 512 }) {
-  // Named form controls can shadow methods and even turn parentElement into a cycle.
-  const parent = Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement').get;
-  const matchesSelector = (node, selector) => Element.prototype.matches.call(node, selector);
-  const closest = (node, selector) => Element.prototype.closest.call(node, selector);
-  const attr = (node, key) => Element.prototype.getAttribute.call(node, key);
-  const tagName = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName').get;
+function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [], descriptorRules, maxItems, offset, fields, search, captureDestinations, peer, textMode = 'own', textOffset = 0, maxTextChars = 2000, valueOffset = 0, maxValueChars = 512, nameOffset = 0, maxNameChars = 512 }) {
+  // Legacy libraries replace window.Element. Named forms can replace
+  // body/title, and named inputs can hide any method on a form.
+  const element = Object.getPrototypeOf(HTMLElement.prototype);
+  const nodeProto = Object.getPrototypeOf(element);
+  const doc = Object.getPrototypeOf(HTMLDocument.prototype);
+  const getter = (proto, name) => Object.getOwnPropertyDescriptor(proto, name).get;
+  const docField = name => getter(doc, name).call(document);
+  const parent = getter(nodeProto, 'parentElement');
+  const matchesSelector = (node, selector) => element.matches.call(node, selector);
+  const closest = (node, selector) => element.closest.call(node, selector);
+  const attr = (node, key) => {
+    const value = element.getAttribute.call(node, key);
+    if (value !== null && typeof value !== 'string') throw new TypeError('Invalid DOM attribute');
+    return value;
+  };
+  const tagName = getter(element, 'tagName');
+  const stringField = value => typeof value === 'string' ? value : '';
+  const inputType = el => getter(HTMLInputElement.prototype, 'type').call(el);
+  const valueOf = el => {
+    const proto = el instanceof HTMLInputElement ? HTMLInputElement.prototype :
+      el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype :
+      el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : null;
+    return proto ? stringField(getter(proto, 'value').call(el)) : '';
+  };
+  const contains = (node, child) => nodeProto.contains.call(node, child);
+  const outerHost = node => {
+    const root = nodeProto.getRootNode.call(node);
+    return root instanceof ShadowRoot ? root.host : null;
+  };
   const owned = (node) => Boolean(window[cursorKey]?.ownedHosts.has(node));
   const relevant = (records) => records.some((record) => {
     if (owned(record.target)) return false;
@@ -119,10 +143,10 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
     // A virtual grid can keep the same connected node while assigning another
     // business record to it. The selector engine checks this binding on polls.
     const rowFor = (node) => {
-      for (let row = node; row; row = parent.call(row) || Node.prototype.getRootNode.call(row).host) {
+      for (let row = node; row; row = parent.call(row) || outerHost(row)) {
         if (!matchesSelector(row, 'tr,[role~="row"],[data-row-key],[data-row-id],[data-record-id]')) continue;
         const explicit = ['data-row-key', 'data-row-id', 'data-record-id', 'data-record', 'data-key'].map(name => attr(row, name));
-        const label = Element.prototype.querySelector.call(row, ':scope > th[scope="row"], :scope > [role~="rowheader"]');
+        const label = element.querySelector.call(row, ':scope > th[scope="row"], :scope > [role~="rowheader"]');
         const key = explicit.some(value => value) ? explicit : [attr(row, 'aria-rowindex'), label?.textContent?.trim() || null];
         return { row, key: JSON.stringify(key) };
       }
@@ -132,13 +156,13 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
     // plus its DOM-only destination snapshot on every native selector poll.
     state.publicPage = () => {
       state.pageGate='restricted';
-      if (/verify (?:you are|that you)|captcha|security check|access denied|just a moment|人机验证|安全验证/iu.test(document.title)) return false;
-      const markers = Document.prototype.querySelectorAll.call(document,
+      if (/verify (?:you are|that you)|captcha|security check|access denied|just a moment|人机验证|安全验证/iu.test(docField('title'))) return false;
+      const markers = doc.querySelectorAll.call(document,
         'dialog[open],[aria-modal=true],[role=alertdialog],[role=dialog],input[type=password],input[autocomplete="one-time-code"],[data-account-id],[data-sitekey],iframe[src*="captcha" i],iframe[src*="challenges.cloudflare" i]');
       if (markers.length > 64) return false;
       const dialogs='dialog[open],[aria-modal=true],[role=alertdialog],[role=dialog]';
       const visible=Array.from(markers).filter(node=>!closest(node,'[hidden],[aria-hidden=true]') &&
-        Element.prototype.checkVisibility.call(node, { checkOpacity:true,checkVisibilityCSS:true }));
+        element.checkVisibility.call(node, { checkOpacity:true,checkVisibilityCSS:true }));
       if(!visible.length)return true;
       if(!visible.every(n=>matchesSelector(n,dialogs)))return false;
       state.pageGate='dialog';
@@ -146,16 +170,16 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
       // Never admit an open native/modal/alert dialog or a focused drawer.
       return visible.every(n=>{
         if(!matchesSelector(n,'[role=dialog]') || matchesSelector(n,'dialog[open],[aria-modal=true],:modal') ||
-            n.contains(document.activeElement))return false;
-        const b=Element.prototype.getBoundingClientRect.call(n);
+            contains(n,docField('activeElement')))return false;
+        const b=element.getBoundingClientRect.call(n);
         return !b.width || !b.height || b.right<=0 || b.bottom<=0 || b.left>=innerWidth || b.top>=innerHeight;
       });
     };
     state.linkVersion = el => {
-      const target = attr(el,'target') ?? Document.prototype.querySelector.call(document,'base[target]')?.getAttribute('target');
+      const target = attr(el,'target') ?? doc.querySelector.call(document,'base[target]')?.getAttribute('target');
       if (!(el instanceof HTMLAnchorElement) || el.onclick || matchesSelector(el,'[download],[ping],[onclick],[aria-labelledby]') ||
           closest(el,'form,dialog,[role=dialog],[aria-modal=true],[role=alertdialog],[contenteditable],[inert],[hidden],[data-private],[data-sensitive],[data-account-id],[aria-hidden=true],[aria-disabled=true]') ||
-          Element.prototype.querySelector.call(el,'button,a,input,textarea,select,iframe,[contenteditable],[data-private],[data-sensitive]') ||
+          element.querySelector.call(el,'button,a,input,textarea,select,iframe,[contenteditable],[data-private],[data-sensitive]') ||
           target && target.toLowerCase() !== '_self') return;
       const name = (attr(el,'aria-label') || el.textContent || '').replace(/\s+/gu,' ').trim();
       const raw = attr(el,'href');
@@ -165,11 +189,25 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
     };
     state.referenceNode = (ref) => {
       const guarded = ref.startsWith('link:');
+      const mapped = ref.startsWith('map:');
       if (guarded) ref = ref.slice(5);
+      if (mapped) ref = ref.slice(4);
       const entry = state.references.get(ref);
-      if (!entry?.node?.isConnected || entry.node.ownerDocument !== state.document || state.ids.get(entry.node) !== ref) return null;
+      if (!entry || !getter(nodeProto, 'isConnected').call(entry.node) ||
+          getter(nodeProto, 'ownerDocument').call(entry.node) !== state.document || state.ids.get(entry.node) !== ref) return null;
       if (guarded && (!entry.link || entry.link !== state.linkVersion(entry.node) || !state.publicPage() ||
-          !Element.prototype.checkVisibility.call(entry.node,{checkOpacity:true,checkVisibilityCSS:true}))) return null;
+          !element.checkVisibility.call(entry.node,{checkOpacity:true,checkVisibilityCSS:true}))) return null;
+      if (mapped) {
+        // A connected node can change its type, form, label or ownership.
+        // Require the exact observed revision on every native selector poll.
+        if (relevant(state.observer.takeRecords())) state.revision++;
+        const el = entry.node;
+        if (entry.mapRevision !== state.revision || !state.publicPage() ||
+            closest(el, 'a,[contenteditable],[hidden],[inert],[aria-hidden=true],[aria-disabled=true],[data-private],[data-sensitive],[data-account-id]') ||
+            matchesSelector(el, ':disabled,input[type=password],input[type=email],[readonly],[aria-readonly=true],[formaction],[formtarget]') ||
+            element.querySelector.call(el, 'a,button,input,textarea,select,iframe,[contenteditable],[data-private],[data-sensitive],[data-account-id]') ||
+            !element.checkVisibility.call(el, { checkOpacity:true, checkVisibilityCSS:true })) return null;
+      }
       const current = rowFor(entry.node);
       return current.row === entry.row && current.key === entry.key ? entry.node : null;
     };
@@ -195,12 +233,13 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
   }
   const pending = state.observer.takeRecords();
   if (relevant(pending)) state.revision += 1;
-  if (maxItems === 0 && !scope) return { url: location.href, title: document.title, epoch: state.epoch, revision: state.revision, items: [], total: 0, offset };
+  if (maxItems === 0 && !scope) return { url: location.href, title: docField('title'), epoch: state.epoch, revision: state.revision, items: [], total: 0, offset };
   const referenced = expectedRef && state.referenceNode(expectedRef);
   if (expectedRef && !referenced) return { staleRef: true };
-  if (!document.documentElement || (!document.body && document.readyState === 'loading' &&
-      document.contentType === 'text/html')) return { unavailable: 'DOCUMENT_NOT_READY' };
-  const roots = expectedRef ? [referenced] : scope ? Document.prototype.querySelectorAll.call(document, scope) : [document.body || document.documentElement];
+  const body = docField('body'), documentElement = docField('documentElement');
+  if (!documentElement || (!body && docField('readyState') === 'loading' &&
+      docField('contentType') === 'text/html')) return { unavailable: 'DOCUMENT_NOT_READY' };
+  const roots = expectedRef ? [referenced] : scope ? doc.querySelectorAll.call(document, scope) : [body || documentElement];
   const root = roots[0];
   if (expectedRef && state.ids.get(root) !== expectedRef) return { staleRef: true };
   // A confirmed navigation can still land on a denial page. Never infer a
@@ -208,24 +247,24 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
   // Keep this advisory independent of the current query and observation slice.
   const accessBarrier = (() => {
     try {
-      if (window !== window.top || !document.body || document.title.trim() !== 'Access Denied' ||
+      if (window !== window.top || !body || docField('title').trim() !== 'Access Denied' ||
           !/^https?:$/u.test(location.protocol)) return;
       const navigation = performance.getEntriesByType('navigation')[0];
       if (navigation?.responseStatus !== 403 || navigation.name !== location.href) return;
-      const headings = Document.prototype.querySelectorAll.call(document, 'h1');
-      if (headings.length !== 1 || Document.prototype.querySelector.call(document,
+      const headings = doc.querySelectorAll.call(document, 'h1');
+      if (headings.length !== 1 || doc.querySelector.call(document,
         'article,[role="article"],pre,code,blockquote,form,input,button,textarea,select,iframe,[contenteditable]')) return;
       const visible = node => !closest(node, '[hidden],[inert],[aria-hidden="true"],[data-private],[data-sensitive],script,style,template') &&
-        Element.prototype.checkVisibility.call(node, { checkOpacity: true, checkVisibilityCSS: true });
+        element.checkVisibility.call(node, { checkOpacity: true, checkVisibilityCSS: true });
       if (!visible(headings[0]) || headings[0].innerText.trim() !== 'Access Denied') return;
-      const walker = Document.prototype.createTreeWalker.call(document, document.body, NodeFilter.SHOW_TEXT);
+      const walker = doc.createTreeWalker.call(document, body, NodeFilter.SHOW_TEXT);
       let sawHeading = false;
       for (let i = 0; i < 64; i++) {
         const text = walker.nextNode();
         if (!text) return;
         const owner = parent.call(text);
         if (!text.data.trim() || !visible(owner)) continue;
-        if (headings[0].contains(text)) { sawHeading = true; continue; }
+        if (contains(headings[0], text)) { sawHeading = true; continue; }
         if (!sawHeading || text.data.length > 2048) return;
         const denied = /^You don't have permission to access "(https?:\/\/[^"\s]+)" on this server\./u.exec(text.data.trim().replace(/\s+/gu, ' '));
         if (denied && new URL(denied[1]).host === location.host) return { kind: 'access-denied', next: 'stop' };
@@ -284,10 +323,10 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
     (search?.context || search?.plan ? ',legend' : '');
   const hidden = 'script,style,[hidden],[aria-hidden="true"]';
   const ordinals = new WeakMap();
-  const previous = Object.getOwnPropertyDescriptor(Element.prototype, 'previousElementSibling').get;
+  const previous = getter(element, 'previousElementSibling');
   const pathFor = (el) => {
     const parts = [];
-    while (el && el !== document.documentElement) {
+    while (el && el !== documentElement) {
       const tag = tagName.call(el).toLowerCase();
       if (!ordinals.has(el)) {
         let rank = 1;
@@ -328,15 +367,15 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
     if (matchesSelector(el, ':disabled') || closest(el, '[aria-disabled="true"]')) return 'disabled';
     const style = getComputedStyle(el);
     if (style.visibility !== 'visible' || Number(style.opacity) === 0 ||
-        el.checkVisibility?.({ checkOpacity: true }) === false) return 'hidden';
+        element.checkVisibility?.call(el, { checkOpacity: true }) === false) return 'hidden';
     if (style.pointerEvents === 'none') return 'no-pointer';
-    const box = [...Element.prototype.getClientRects.call(el)].find(r => r.width > 0 && r.height > 0);
+    const box = [...element.getClientRects.call(el)].find(r => r.width > 0 && r.height > 0);
     if (!box) return 'hidden';
     let { left, top, right, bottom } = box;
-    for (let node = parent.call(el); node && node !== document.body && style.position !== 'fixed'; node = parent.call(node)) {
+    for (let node = parent.call(el); node && node !== body && style.position !== 'fixed'; node = parent.call(node)) {
       if (!clips.has(node)) {
         const { overflowX: x, overflowY: y } = getComputedStyle(node);
-        clips.set(node, x === 'visible' && y === 'visible' ? null : { x, y, box: node.getBoundingClientRect() });
+        clips.set(node, x === 'visible' && y === 'visible' ? null : { x, y, box: element.getBoundingClientRect.call(node) });
       }
       const clip = clips.get(node);
       if (!clip) continue;
@@ -353,8 +392,8 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
     left = Math.max(left, 0); right = Math.min(right, innerWidth);
     top = Math.max(top, 0); bottom = Math.min(bottom, innerHeight);
     if (left >= right || top >= bottom) return 'offscreen';
-    const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
-    if (!el.contains(hit) || matchesSelector(hit, 'iframe,object,embed')) return 'covered';
+    const hit = doc.elementFromPoint.call(document, (left + right) / 2, (top + bottom) / 2);
+    if (!hit || !contains(el, hit) || matchesSelector(hit, 'iframe,object,embed')) return 'covered';
   };
   const items = [];
   const editableContent = 'textarea,[contenteditable]:not([contenteditable="false"])';
@@ -364,8 +403,8 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
   const blocked = privateContent + ',' + hidden + ',input[type="password"],input[type="email"],input[autocomplete="one-time-code"]';
   const textOf = (node, omit = '') => {
     const reject = omit ? blocked + ',' + omit : blocked;
-    const walk = Document.prototype.createTreeWalker.call(document, node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, child =>
-      child.nodeType === Node.TEXT_NODE ? NodeFilter.FILTER_ACCEPT :
+    const walk = doc.createTreeWalker.call(document, node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, child =>
+      child.nodeType === nodeProto.TEXT_NODE ? NodeFilter.FILTER_ACCEPT :
         matchesSelector(child, reject) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP);
     let text = '';
     for (let child = walk.nextNode(); child; child = walk.nextNode()) text += child.data;
@@ -406,27 +445,27 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
   const sectionHeading = el => {
     const section = sectionOf(el);
     const record = recordOf(el);
-    return section && (!record || record === section || Element.prototype.contains.call(record, section))
+    return section && (!record || record === section || contains(record, section))
       ? sections.get(section) : undefined;
   };
   const contextOf = el => {
     const record = recordOf(el) || closest(el, 'section,fieldset,dialog,[role="dialog"]');
     const header = sectionHeading(el) || (record && !matchesSelector(record, 'article,section') &&
-      Element.prototype.querySelector.call(record, headingSelector));
+      element.querySelector.call(record, headingSelector));
     if (header && !closest(header, privateArea) && header !== el &&
-        !Element.prototype.contains.call(header, el)) return preview(textOf(header, 'input,textarea,select,[contenteditable]'), 52);
+        !contains(header, el)) return preview(textOf(header, 'input,textarea,select,[contenteditable]'), 52);
     return '';
   };
   if (roots.length !== 1) {
     // Return references only in the selected page. Do not infer uniqueness or
     // silently broaden the actual read to one of these suggested boundaries.
-    const choices = roots.length ? roots : Document.prototype.querySelectorAll.call(document,
+    const choices = roots.length ? roots : doc.querySelectorAll.call(document,
       'main,[role="main"],article,table,pre,section,h1,[role="dialog"]');
     const suggestions = [];
     for (let i = 0; i < Math.min(choices.length, 40) && suggestions.length < 5; i++) {
       const node = choices[i];
       try {
-        if (owned(node) || closest(node, privateArea) || !Element.prototype.getClientRects.call(node).length ||
+        if (owned(node) || closest(node, privateArea) || !element.getClientRects.call(node).length ||
             pointerHint(node) === 'hidden') continue;
         const summary = preview(textOf(node, 'input,textarea,select,[contenteditable]'));
         suggestions.push({ ref: state.bindReference(node), region: regionOf(node), ...(summary && { summary }) });
@@ -449,12 +488,12 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
     const group = menu && parent.call(menu);
     if (!group || !matchesSelector(group,'li,[role=menuitem]')) return;
     if (!menus.has(menu)) {
-      const triggers = Element.prototype.querySelectorAll.call(group,':scope > button,:scope > a,:scope > [aria-haspopup=menu]');
+      const triggers = element.querySelectorAll.call(group,':scope > button,:scope > a,:scope > [aria-haspopup=menu]');
       const trigger = triggers.length === 1 && triggers[0];
       const label = trigger && textOf(trigger).replace(/\s+/gu,' ').trim();
       const visible = trigger && !closest(trigger,privateLink) && !pointerHint(trigger) &&
         !matchesSelector(trigger,'[onclick],[onmouseover],[onmouseenter],[download],[form]') &&
-        !Element.prototype.querySelector.call(trigger,privateArea) && !sensitiveName(attr(trigger,'id'));
+        !element.querySelector.call(trigger,privateArea) && !sensitiveName(attr(trigger,'id'));
       menus.set(menu,visible && label && label.length<=80 && redact(label)===label &&
         trigger.innerText?.replace(/\s+/gu,' ').trim()===label &&
         !/@|redacted|captcha|log.?out|sign.?out|password|验证|注销/iu.test(label) ? {trigger,label} : null);
@@ -468,11 +507,11 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
   const limit = search ? 2048 : maxItems;
   let total = 0;
   if (!owned(root) && !closest(root, hidden)) {
-    const walk = Document.prototype.createTreeWalker.call(document, root, NodeFilter.SHOW_ELEMENT, node =>
+    const walk = doc.createTreeWalker.call(document, root, NodeFilter.SHOW_ELEMENT, node =>
       owned(node) || matchesSelector(node, hidden) ? NodeFilter.FILTER_REJECT :
         matchesSelector(node, observedSelector) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP);
     for (let el = root; el; el = walk.nextNode()) {
-      if (!Element.prototype.getClientRects.call(el).length && !(directory && revealFor(el))) continue;
+      if (!element.getClientRects.call(el).length && !(directory && revealFor(el))) continue;
       if (entryItems && (el === root || matchesSelector(el, sceneSelector))) {
         if (sceneTotal++ < maxItems) entryItems.add(el);
       }
@@ -492,18 +531,18 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
   const controls = [];
   let panelTitle;
   if (probe) {
-    const layers = Document.prototype.querySelectorAll.call(document, 'dialog[open],[aria-modal="true"],[role="dialog"],[role="alertdialog"]');
+    const layers = doc.querySelectorAll.call(document, 'dialog[open],[aria-modal="true"],[role="dialog"],[role="alertdialog"]');
     for (let i = 0; i < Math.min(64, layers.length) && dialogs.length < 2; i++) {
       const layer = layers[i];
       if (closest(layer, hidden) || owned(layer) ||
-          !Element.prototype.checkVisibility.call(layer, { checkOpacity: true, checkVisibilityCSS: true })) continue;
-      const box = Element.prototype.getBoundingClientRect.call(layer);
+          !element.checkVisibility.call(layer, { checkOpacity: true, checkVisibilityCSS: true })) continue;
+      const box = element.getBoundingClientRect.call(layer);
       if (box.width && box.height && box.bottom > 0 && box.right > 0 && box.top < innerHeight && box.left < innerWidth) dialogs.push(layer);
     }
     if (dialogs.length) blockers.add('dialog');
   }
   const panel = dialogs.length === 1 && dialogs[0];
-  const insidePanel = el => panel && el && Element.prototype.contains.call(panel, el);
+  const insidePanel = el => panel && el && contains(panel, el);
   // Only literal, bounded exit choices, never affirmative or guessed icon actions.
   const exitChoice = /^(?:close(?: (?:this )?(?:dialog|window|modal|popup|banner|cookie control))?|dismiss|reject(?: all)?(?: (?:optional |non-essential )?cookies)?|decline(?: all)?(?: cookies)?|(?:only )?(?:strictly )?(?:necessary|essential)(?: cookies)?(?: only)?|关闭(?:弹窗|对话框)?|拒绝(?:全部|所有)?|仅必要|關閉|拒絕(?:全部)?|僅必要)$/iu;
   const plain = value => value.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim();
@@ -518,7 +557,7 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
     if (!el) return '';
     if (!publicNames.has(el)) {
       let name = '';
-      if (!closest(el, privateArea) && !Element.prototype.querySelector.call(el, privateArea) &&
+      if (!closest(el, privateArea) && !element.querySelector.call(el, privateArea) &&
           !sensitiveName(attr(el, 'id')) && !sensitiveName(attr(el, 'name')) && !pointerHint(el)) {
         const text = textOf(el).replace(/\s+/gu, ' ').trim();
         if (text && text.length <= 80 && !/[<>@…\p{Cc}\p{Cf}]|\[redacted\]/iu.test(text.normalize('NFKC')) &&
@@ -533,7 +572,7 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
   const anchorsOf = (el, role) => {
     const group = owner(el);
     const header = headers.get(group);
-    const context = header && !Element.prototype.contains.call(header, el) && !Element.prototype.contains.call(el, header)
+    const context = header && !contains(header, el) && !contains(el, header)
       ? anchorName(header) : '';
     let sibling;
     if (role === 'tab') {
@@ -566,10 +605,10 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
   const linkKeys = publicPage && new Map();
   const linkKey = el => {
     const raw = attr(el, 'href')?.trim();
-    const target = attr(el, 'target') ?? Document.prototype.querySelector.call(document, 'base[target]')?.getAttribute('target');
+    const target = attr(el, 'target') ?? doc.querySelector.call(document, 'base[target]')?.getAttribute('target');
     if (!state.linkVersion(el) || !raw || /[?#@\\\p{Cc}]/u.test(raw) || target && target.toLowerCase() !== '_self') return false;
     try {
-      const url = new URL(raw, document.baseURI);
+      const url = new URL(raw, getter(nodeProto, 'baseURI').call(document));
       const path = decodeURIComponent(url.pathname).normalize('NFKC');
       if (!/^https?:$/u.test(url.protocol) || url.origin !== location.origin ||
           url.username || url.password || url.href !== url.origin + url.pathname || url.href === location.href ||
@@ -643,17 +682,95 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
   let unreadable = 0;
   let matchedRecord;
   let recordConflict = false;
+  // Only index returned rows. Never discover a new target (or issue a ref)
+  // through an IDREF. Group keys are local aliases, not raw form names.
+  const formKeys = new Map(), rows = new Map();
+  const controlRoles = new Set(['button', 'tab', 'tabpanel', 'link', 'textbox', 'searchbox', 'combobox', 'listbox',
+    'option', 'checkbox', 'radio', 'switch', 'slider', 'spinbutton', 'menu', 'menuitem', 'treeitem', 'dialog']);
+  const controlOf = (el, role) => {
+    const input = el instanceof HTMLInputElement, button = el instanceof HTMLButtonElement;
+    const select = el instanceof HTMLSelectElement, textarea = el instanceof HTMLTextAreaElement;
+    const native = input || button || select || textarea;
+    if (!native && !controlRoles.has(role)) return;
+    const proto = input ? HTMLInputElement.prototype : button ? HTMLButtonElement.prototype :
+      select ? HTMLSelectElement.prototype : HTMLTextAreaElement.prototype;
+    const form = native ? getter(proto, 'form').call(el) : null;
+    const owner = form || closest(el, 'form,fieldset,[role=form],[role=search]');
+    if (owner && closest(owner, '[data-private],[data-sensitive],[data-account-id]')) return;
+    let kind = matchesSelector(el, 'a[href]') ? 'link' : role;
+    if (input || button) {
+      kind = getter(proto, 'type').call(el);
+      if (!/^(?:button|submit|reset|text|search|checkbox|radio|number|range|date|datetime-local|month|time|week|url|tel|color|file|image)$/u.test(kind)) return;
+      if (button && kind === 'submit' && !form && !attr(el, 'type') && !attr(el, 'form')) kind = 'button';
+    } else if (select || textarea) kind = select ? 'select' : 'textarea';
+    const control = { kind };
+    if (owner) {
+      if (!formKeys.has(owner)) formKeys.set(owner, 'g' + (formKeys.size + 1));
+      control.group = formKeys.get(owner);
+    }
+    if (select && element.hasAttribute.call(el, 'multiple')) control.multiple = true;
+    if (matchesSelector(el, ':required,[aria-required="true"]')) control.required = true;
+    if (matchesSelector(el, ':disabled') || closest(el, '[aria-disabled="true"],[inert]')) control.disabled = true;
+    if (matchesSelector(el, '[readonly],[aria-readonly="true"]')) control.readonly = true;
+    const expanded = attr(el, 'aria-expanded');
+    if (expanded === 'true' || expanded === 'false') control.expanded = expanded === 'true';
+    if (matchesSelector(el, '[list],[aria-autocomplete=list],[aria-autocomplete=inline],[aria-autocomplete=both],[autocomplete]:not([autocomplete=off i])')) control.autocomplete = true;
+    return control;
+  };
+  const annotate = (el, item, index) => {
+    try {
+      const control = controlOf(el, item.role);
+      if (!control) return;
+      item.control = control;
+      const prior = index.get(el);
+      if (prior) item.control = prior.control;
+      else index.set(el, item);
+      const entry = state.references.get(item.ref);
+      if (entry) entry.mapRevision = state.revision;
+    } catch { /* unavailable hints must not turn into action bindings */ }
+  };
+  const relate = index => {
+    const options = new Map();
+    const connect = (from, to) => {
+      if (!from || !to || from === to || from.control.controls?.includes(to.ref) ||
+          from.control.controls?.length >= 4 || to.control.dependsOn?.length >= 4) return;
+      (from.control.controls ??= []).push(to.ref);
+      (to.control.dependsOn ??= []).push(from.ref);
+    };
+    for (const [el, item] of index) {
+      if (item.role !== 'option') continue;
+      const list = closest(el, '[role=listbox],[role=combobox]');
+      if (!list) continue;
+      connect(index.get(list), item);
+      if (!options.has(list)) options.set(list, []);
+      if (options.get(list).length < 4) options.get(list).push(item);
+    }
+    for (const [el, item] of index) {
+      for (const name of ['aria-controls', 'aria-owns', 'list']) {
+        const value = attr(el, name);
+        if (!value || value.length > 512) continue;
+        for (const id of value.trim().split(/\s+/u, 4)) {
+          const target = doc.getElementById.call(document, id);
+          if (!target) continue;
+          connect(item, index.get(target));
+          // A listbox need not have a name matching the probe. Project the
+          // declared edge to its returned options without binding the panel.
+          for (const child of options.get(target) || []) connect(item, child);
+        }
+      }
+    }
+  };
   const readItem = (el, index) => {
     const domId = attr(el, 'id');
     if (directory && (!publicPage || closest(el,privateLink) ||
-        Element.prototype.querySelector.call(el,'[data-private],[data-sensitive],[data-account-id]'))) return;
-    const sensitive = Boolean(closest(el, '[data-private],[data-sensitive]')) || matchesSelector(el, 'input[type="password"],input[type="email"],input[autocomplete="one-time-code"]') || /password|passwd|pwd|api.?key|token|secret|otp|verification.?code/i.test(`${attr(el, 'name') || ''} ${domId || ''} ${el.name || ''} ${el.id || ''}`);
+        element.querySelector.call(el,'[data-private],[data-sensitive],[data-account-id]'))) return;
+    const sensitive = Boolean(closest(el, '[data-private],[data-sensitive]')) || matchesSelector(el, 'input[type="password"],input[type="email"],input[autocomplete="one-time-code"]') || /password|passwd|pwd|api.?key|token|secret|otp|verification.?code/i.test(`${attr(el, 'name') || ''} ${domId || ''} ${stringField(el.name)} ${stringField(el.id)}`);
     const result = { tag: tagName.call(el).toLowerCase(), domId: sensitive ? null : domId || null };
     const implicitRoles = { button: 'button', textarea: 'textbox', select: 'combobox', dialog: 'dialog', h1: 'heading', h2: 'heading', h3: 'heading', li: 'listitem' };
     const inputRoles = { checkbox: 'checkbox', radio: 'radio', button: 'button', submit: 'button', reset: 'button', range: 'slider', number: 'spinbutton',
       search: result.tag==='input' && el.list ? 'combobox' : 'searchbox' };
     const roleAttr = attr(el, 'role');
-    const role = (probe && roleAttr && !/^[a-z][a-z-]{0,35}$/u.test(roleAttr) ? null : roleAttr) || implicitRoles[result.tag] || (result.tag === 'a' && Element.prototype.hasAttribute.call(el, 'href') ? 'link' : null) || (result.tag === 'input' ? inputRoles[el.type] || 'textbox' : null);
+    const role = (probe && roleAttr && !/^[a-z][a-z-]{0,35}$/u.test(roleAttr) ? null : roleAttr) || implicitRoles[result.tag] || (result.tag === 'a' && element.hasAttribute.call(el, 'href') ? 'link' : null) || (result.tag === 'input' ? inputRoles[inputType(el)] || 'textbox' : null);
     if (scoped && matchesSelector(el, headingSelector)) {
       const group = owner(el);
       if (group) {
@@ -664,7 +781,7 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
     if (search && matchesSelector(el, 'h1,h2,h3,h4,h5,h6,[role="heading"]')) {
       const section = sectionOf(el);
       const record = recordOf(el);
-      if (section && (!record || record === section || Element.prototype.contains.call(record, section))) {
+      if (section && (!record || record === section || contains(record, section))) {
         sections.delete(section);
         if (!sensitive && !closest(el, privateArea) && !closest(el, 'a,button') && pointerHint(el) !== 'hidden') sections.set(section, el);
       }
@@ -674,12 +791,12 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
     const allText = () => cleanText ??= textOf(el);
     const ariaLabel = attr(el, 'aria-label');
     const label = ariaLabel || (attr(el, 'aria-labelledby') || '').split(/\s+/u).filter(Boolean).map((labelId) => {
-      const labelled = Document.prototype.getElementById.call(document, labelId);
+      const labelled = doc.getElementById.call(document, labelId);
       return labelText(labelled);
     }).join(' ').trim() || (matchesSelector(el, 'button,input,meter,output,progress,select,textarea') && el.labels instanceof NodeList ?
       Array.from(el.labels, labelText).join(' ').trim() : '');
     const hasName = Boolean(label) || ['button', 'link', 'option', 'heading'].includes(role);
-    const fullName = label || (hasName && !sensitive ? allText().trim() || (result.tag === 'input' && (!search || ['button', 'submit', 'reset'].includes(el.type)) ? String(el.value || '') : '') : '');
+    const fullName = label || (hasName && !sensitive ? allText().trim() || (result.tag === 'input' && (!search || ['button', 'submit', 'reset'].includes(inputType(el))) ? valueOf(el) : '') : '');
     const excludeContent = search && Boolean(closest(el, editableContent));
     const safeName = sensitive ? '[REDACTED]' : hasName ? redact(excludeContent ? label : fullName) : '';
     const includeText = !fields || fields.includes('text');
@@ -750,7 +867,7 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
       field('name', safeName, previewStart(safeName, nameOffset, maxNameChars), maxNameChars);
     }
     if (!search && (!fields || fields.includes('state') || fields.includes('value')) && (matchesSelector(el, 'input,textarea,[contenteditable]:not([contenteditable="false"])') || result.tag === 'select')) {
-      field('value', sensitive || hasName && sensitiveName(fullName) ? '[REDACTED]' : redact(el.isContentEditable ? allText() : String(el.value ?? '')), valueOffset, maxValueChars);
+      field('value', sensitive || hasName && sensitiveName(fullName) ? '[REDACTED]' : redact(el.isContentEditable === true ? allText() : valueOf(el)), valueOffset, maxValueChars);
     }
     if (!fields || fields.includes('state')) {
       result.role = role;
@@ -771,13 +888,15 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
         }
       }
       const checked = attr(el, 'aria-checked');
-      result.checked = el.indeterminate || checked === 'mixed' ? 'mixed' : checked !== null ? checked === 'true' : Boolean(el.checked);
+      result.checked = el.indeterminate === true || checked === 'mixed' ? 'mixed' : checked !== null ? checked === 'true' : el.checked === true;
       for (const attribute of ['expanded', 'pressed', 'selected', 'required', 'invalid', 'readonly', 'modal']) {
         const value = attr(el, `aria-${attribute}`);
         if (value !== null) result[attribute] = value === 'true' ? true : value === 'false' ? false : value;
       }
-      if (el.required) result.required = true;
-      if (el.readOnly) result.readonly = true;
+      if (el.required === true) result.required = true;
+      if (el.readOnly === true) result.readonly = true;
+      if (!peer && !sensitive && !excludeContent && !safeName.includes('[REDACTED]') &&
+          (!hasName || !sensitiveName(fullName))) annotate(el, result, rows);
     }
     items.push(result);
     if (search) matched++;
@@ -792,19 +911,27 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
       if (!search || entryItems?.has(el)) items.push({ warning: 'UNREADABLE_ELEMENT' });
     }
   }
+  relate(rows);
   if (probe) {
+    const candidatesByNode = new Map();
     const partialSearch = start > 0 || coverage.to < total || unreadable > 0;
     const visible = selector => {
-      const nodes = Document.prototype.querySelectorAll.call(document, selector);
+      const nodes = doc.querySelectorAll.call(document, selector);
       for (let i = 0; i < Math.min(64, nodes.length); i++) {
         const node = nodes[i];
-        if (!closest(node, privateArea) && Element.prototype.checkVisibility.call(node, { checkOpacity: true, checkVisibilityCSS: true })) return true;
+        if (!closest(node, privateArea) && element.checkVisibility.call(node, { checkOpacity: true, checkVisibilityCSS: true })) return true;
       }
       return false;
     };
-    const loading = document.readyState === 'loading' || visible('[aria-busy="true"],progress:not([value]),[role="progressbar"]:not([aria-valuenow])');
+    const loading = docField('readyState') === 'loading' || visible('[aria-busy="true"],progress:not([value]),[role="progressbar"]:not([aria-valuenow])');
     const matches = probe.map(({ queryIndex, count, ready, recordConflict, candidates }) => {
-      const hits = candidates.map(({ el, candidate }) => ({ ref: state.bindReference(el), ...candidate }));
+      const hits = candidates.map(({ el, candidate }) => {
+        const hit = { ref: state.bindReference(el), ...candidate };
+        const privateMarker = '[data-private],[data-sensitive],[data-account-id]';
+        if (closest(el, privateMarker) || element.querySelector.call(el, privateMarker + ',input,textarea,select,[contenteditable]')) hit.private = true;
+        else if (!sensitiveName(candidate.label)) annotate(el, hit, candidatesByNode);
+        return hit;
+      });
       // Plain role=dialog can be a non-modal widget. Preserve its ordinary
       // controls, but never turn an explicit consent query into advice.
       const allowed = !dialogs.length || insidePanel(candidates[0]?.el) &&
@@ -813,21 +940,35 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
       return { queryIndex, count, candidates: hits,
         ...(ready > 1 || recordConflict ? { ambiguous: true } : ready === 1 && allowed && !partialSearch && !loading ? { recommended: hits[0].ref } : {}) };
     });
+    relate(candidatesByNode);
     return { epoch: state.epoch, revision: state.revision, url: location.href, search: coverage,
-      ...(search.entry && {items, total:sceneTotal, offset, title:document.title}),
+      ...(search.entry && {items, total:sceneTotal, offset, title:docField('title')}),
       ...(accessBarrier && { accessBarrier }),
       matches, regions: [...regions], loading, partialSearch, ...(search.includeBlockers && { blockers: [...blockers] }),
       ...(controls.length && { blockerPanel: { ...(panelTitle && { title: panelTitle }), controls } }),
       ...(unreadable && { warning: 'PARTIAL_DOM', unreadable }),
       ...(coverage.to < total && (search.entry ? {probeContinuation:{offset:coverage.to}} : {continuation:{offset:coverage.to}})) };
   }
-  return { url: location.href, title: document.title, epoch: state.epoch, revision: state.revision, items, total, offset,
+  return { url: location.href, title: docField('title'), epoch: state.epoch, revision: state.revision, items, total, offset,
     ...(captureDestinations && linkKeys && !unreadable && !coverage.next && coverage.to===total &&
       { destinations:Array.from(linkKeys.keys(),url=>url.length<=4096 ? url : null) }),
     ...(directory && !publicPage && {directoryBlocked:true,directoryGate:state.pageGate}),
     ...(accessBarrier && { accessBarrier }),
     ...(unreadable ? { warning: 'PARTIAL_DOM', unreadable } : {}),
     ...(coverage ? { search: coverage, matchedInWindow: matched, ...(recordConflict && { ambiguous: true }) } : {}) };
+}
+
+function returnedRelations(items) {
+  const retained = new Set(items.map(item => item.ref));
+  return items.map(item => {
+    if (!item.control?.controls && !item.control?.dependsOn) return item;
+    const control = { ...item.control };
+    for (const key of ['controls', 'dependsOn']) if (control[key]) {
+      control[key] = control[key].filter(ref => retained.has(ref));
+      if (!control[key].length) delete control[key];
+    }
+    return { ...item, control };
+  });
 }
 
 export function compactObservation(snapshot, { maxChars = 12000, maxItems = 60, offset = 0 } = {}) {
@@ -868,6 +1009,7 @@ export function compactObservation(snapshot, { maxChars = 12000, maxItems = 60, 
   if (safe.items.length && !items.length) throw fastError('CONTEXT_INSUFFICIENT', 'Requested observation budget cannot preserve one item and its omission metadata');
   envelope.omitted.textCharacters = items.reduce((sum, item) => sum + (item.textRange ? item.textRange.total - (item.textRange.end - item.textRange.start) : 0), 0);
   envelope.continuation = envelope.omitted.after ? { offset: offset + items.length } : null;
+  envelope.items = returnedRelations(items);
   return envelope;
 }
 
@@ -879,7 +1021,7 @@ export function observationDelta(previous, current) {
   const next = new Map(current.items.map((item) => [item.ref, JSON.stringify(item)]));
   return {
     ...current,
-    items: current.items.filter((item) => old.get(item.ref) !== JSON.stringify(item)),
+    items: returnedRelations(current.items.filter((item) => old.get(item.ref) !== JSON.stringify(item))),
     removed: previous.items.filter((item) => !next.has(item.ref)).map((item) => item.ref),
     unchanged: current.items.filter((item) => old.get(item.ref) === JSON.stringify(item)).length,
     delta: true
@@ -1345,14 +1487,32 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
     if (signal?.aborted) throw signal.reason || fastError('TASK_STOPPED', 'Stopped');
     if (disposed || page.isClosed?.()) throw fastError('BROWSER_DISCONNECTED', 'Browser page unavailable');
   };
+  const snapshotOf = async (selected, options) => {
+    const before = epoch;
+    try { return await selected.evaluate(pageSnapshot, options); }
+    catch (error) {
+      const message = error.message || '';
+      if (/\bUNSAFE_TEXT_OFFSET\b/u.test(message)) throw fastError('UNSAFE_TEXT_OFFSET', 'Requested source offset creates a secret boundary; restart this field from offset 0');
+      if (/\bCONTEXT_INSUFFICIENT\b/u.test(message)) throw fastError('CONTEXT_INSUFFICIENT', 'No redaction-stable boundary fits; request a larger full field read');
+      const cause = /execution context was destroyed|cannot find context|navigat/iu.test(message) ? 'DOCUMENT_CHANGING' :
+        /SyntaxError|not a valid selector/u.test(message) && options.scope ? 'INVALID_SELECTOR' :
+        error.name === 'TypeError' || /TypeError/u.test(message) ? 'DOM_TYPE_ERROR' :
+        error.name === 'RangeError' || /RangeError/u.test(message) ? 'DOM_RANGE_ERROR' : 'DOM_READ_FAILED';
+      const details = { cause };
+      if (cause === 'DOM_TYPE_ERROR' || cause === 'DOM_RANGE_ERROR') {
+        // Metadata may be requested before authorization. Never broaden a
+        // ref-only read to a selector or a peer-tab read to the selected tab.
+        details.fallback = await isolatedStructure(selected, options.scope, () =>
+          options.maxItems > 0 && !options.expectedRef && !options.peer && selected === page && epoch === before &&
+          !disposed && !signal?.aborted && !unsafePages.has(selected) && !selected.isClosed?.());
+      }
+      throw fastError('OBSERVATION_UNAVAILABLE', 'Structure unavailable; use a scoped screenshot', details);
+    }
+  };
   const meta = async () => {
     active();
-    try {
-      const value = await page.evaluate(pageSnapshot, { key, cursorKey: cursor.key, scope: null, maxItems: 0, offset: 0 });
-      return { pageId: id(page), pageVersion: `${epoch}:${value.epoch}:${value.revision}`, url: value.url, title: value.title };
-    } catch (error) {
-      throw fastError('OBSERVATION_UNAVAILABLE', 'Page structure is unavailable; wait for navigation or inspect the current page', { cause: error.code || 'PAGE_EVALUATION_FAILED', message: redactSensitiveText(error.message || '').slice(0, 1000) });
-    }
+    const value = await snapshotOf(page, { key, cursorKey: cursor.key, scope: null, maxItems: 0, offset: 0 });
+    return { pageId: id(page), pageVersion: `${epoch}:${value.epoch}:${value.revision}`, url: value.url, title: value.title };
   };
   function frameScope(target) {
     if (!target?.frameUrl && !target?.frameId) return page;
@@ -1377,7 +1537,40 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
     }
     return true;
   };
-  const locator = async (target, { timeoutMs = 0, guarded = false } = {}) => {
+  const guardMap = (action, browse) => {
+    const guard = action.guardMap;
+    if (guard === undefined) return false;
+    const ref = action.target?.ref;
+    const row = refs.get(ref);
+    const hit = row?.mapCandidate;
+    if (browse !== true || action.effect !== false || action.guardLink !== undefined ||
+        !guard || typeof guard !== 'object' || Array.isArray(guard) ||
+        Object.keys(guard).some(key => !['kind', 'role', 'label', 'disambiguated'].includes(key)) ||
+        !/^r[0-9]+$/u.test(ref) || Object.keys(action.target).length !== 1 ||
+        action.strategy || action.interaction || action.preflightId || action.dialog || action.transport ||
+        action.evidence || action.modifiers || action.kind && action.kind !== action.type) {
+      throw fastError('INVALID_TARGET', 'Map gestures require a single inspected browse reference');
+    }
+    if (!hit || hit.ambiguous && guard.disambiguated !== true ||
+        guard.kind !== hit.control.kind || guard.role !== hit.role || guard.label !== hit.label ||
+        hit.control.disabled || hit.control.readonly) {
+      throw fastError('STALE_OBSERVATION', 'Map candidate is unavailable or no longer matches the probe');
+    }
+    const field = item => ['search','text'].includes(item?.control?.kind) && ['searchbox','textbox','combobox'].includes(item.role);
+    if (action.type === 'fill' && field(hit) && typeof action.value === 'string') return true;
+    if (action.type === 'select' && hit.control.kind === 'select' && hit.role === 'combobox' && !hit.control.multiple &&
+        typeof action.value?.value === 'string' && Object.keys(action.value).length === 1) return true;
+    if (simpleBrowseClick(action, browse)) {
+      if (['button','tab'].includes(hit.control.kind) && ['button','tab'].includes(hit.role)) return true;
+      const sourceRef = action.expected?.target?.ref;
+      const source = refs.get(sourceRef);
+      if (hit.role === 'option' && hit.control.kind === 'option' && action.expected?.value === hit.label &&
+          hit.control.dependsOn?.includes(sourceRef) && source?.pageId === row.pageId && source.pageVersion === row.pageVersion &&
+          field(source.mapCandidate) && source.mapCandidate.control.controls?.includes(ref)) return true;
+    }
+    throw fastError('INVALID_TARGET', 'Map gesture does not match the observed local control');
+  };
+  const locator = async (target, { timeoutMs = 0, guarded = false, mapped = false } = {}) => {
     active();
     if (!target || typeof target !== 'object') throw fastError('INVALID_TARGET', 'A structured target is required');
     if (target.deepRef) {
@@ -1391,7 +1584,8 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
       const ref = refs.get(target.ref);
       const current = await meta();
       if (!ref || !sameDocument(ref.pageVersion, current.pageVersion) || ref.pageId !== current.pageId) throw fastError('STALE_OBSERVATION', 'Target document changed; observe the page again');
-      value = page.locator(`${FAST_REFERENCE_ENGINE}=${JSON.stringify({ key, ref: guarded ? 'link:' + target.ref : target.ref })}`);
+      if (mapped && ref.pageVersion !== current.pageVersion) throw fastError('STALE_OBSERVATION', 'The mapped scene changed; probe the target again');
+      value = page.locator(`${FAST_REFERENCE_ENGINE}=${JSON.stringify({ key, ref: guarded ? 'link:' + target.ref : mapped ? 'map:' + target.ref : target.ref })}`);
     } else if (target.selector && typeof target.selector === 'string' && target.selector.length <= 2000) value = scope.locator(target.selector);
     else if (target.role && typeof target.name === 'string') value = scope.getByRole(target.role, { name: target.name, exact: true });
     else if (typeof target.text === 'string') value = scope.getByText(target.text, { exact: true });
@@ -1552,25 +1746,16 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
       const {shortcutDestination,shortcutEvidence,...publicSearch}=search || {};
       const captureDestinations=shortcutEvidence===true && search.directory===true && search.role==='link' &&
         !search.query && !search.exact && !search.terms && !scope && !offset;
-      let snapshot;
-      try { snapshot = await page.evaluate(pageSnapshot, { key, cursorKey: cursor.key, scope, expectedRef: options.ref, redactionRules: TEXT_REDACTION_RULES, descriptorRules: DESCRIPTOR_REDACTION_RULES, maxItems, offset, fields: options.fields, search:search && publicSearch, captureDestinations, textMode, textOffset, maxTextChars, valueOffset, maxValueChars, nameOffset, maxNameChars }); }
-      catch (error) {
-        if (/\bUNSAFE_TEXT_OFFSET\b/u.test(error.message || '')) throw fastError('UNSAFE_TEXT_OFFSET', 'Requested source offset creates a secret boundary; restart this field from offset 0');
-        if (/\bCONTEXT_INSUFFICIENT\b/u.test(error.message || '')) throw fastError('CONTEXT_INSUFFICIENT', 'No redaction-stable boundary fits; request a larger full field read');
-        const cause = /execution context was destroyed|cannot find context|navigat/iu.test(error.message || '') ? 'DOCUMENT_CHANGING' :
-          /SyntaxError|not a valid selector/u.test(error.message || '') && options.scope ? 'INVALID_SELECTOR' :
-          /TypeError/u.test(error.message || '') ? 'DOM_TYPE_ERROR' :
-          /RangeError/u.test(error.message || '') ? 'DOM_RANGE_ERROR' : 'DOM_READ_FAILED';
-        throw fastError('OBSERVATION_UNAVAILABLE', 'Structure unavailable; use a scoped screenshot', { cause });
-      }
+      const snapshot = await snapshotOf(page, { key, cursorKey: cursor.key, scope, expectedRef: options.ref, redactionRules: TEXT_REDACTION_RULES, descriptorRules: DESCRIPTOR_REDACTION_RULES, maxItems, offset, fields: options.fields, search:search && publicSearch, captureDestinations, textMode, textOffset, maxTextChars, valueOffset, maxValueChars, nameOffset, maxNameChars });
       const destinations=snapshot.destinations;
       delete snapshot.destinations;
       if (snapshot.unavailable) throw fastError('OBSERVATION_UNAVAILABLE', 'Document root is not ready; retry observation', { cause: 'DOCUMENT_NOT_READY' });
       if (snapshot.staleRef) throw fastError('STALE_OBSERVATION', 'Target element changed while expanding its reference');
       const version = `${epoch}:${snapshot.epoch}:${snapshot.revision}`;
+      const mapCandidates = new Map();
       const remember = rows => {
         for (const item of rows) if (item.ref) {
-          rememberRef(item.ref, { ...item, pageId: id(page), pageVersion: version });
+          rememberRef(item.ref, { ...item, pageId: id(page), pageVersion: version, mapCandidate: mapCandidates.get(item.ref) });
           if (item.revealRef && !refs.has(item.revealRef)) rememberRef(item.revealRef,{ pageId:id(page),pageVersion:version });
         }
       };
@@ -1584,6 +1769,15 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
       if (options.textPageId && options.textPageId !== id(page) || options.textPageVersion && options.textPageVersion !== version) throw fastError('STALE_OBSERVATION', 'Text continuation changed; restart the scoped read before combining context');
       if (search?.terms) {
         const { epoch: _, revision: __, ...advisory } = snapshot;
+        if (!advisory.warning && !advisory.partialSearch && !advisory.loading && !unsafePages.has(page)) {
+          for (const group of advisory.matches) for (const hit of group.candidates) {
+            const ambiguous = group.ambiguous && group.count === group.candidates.length;
+            if ((hit.ref === group.recommended || ambiguous) && hit.match === 'exact' && hit.control &&
+                !hit.private && !hit.pointer && hit.label && !hit.label.includes('…')) {
+              mapCandidates.set(hit.ref, { ...hit, ambiguous });
+            }
+          }
+        }
         remember(advisory.matches.flatMap(group => group.candidates));
         if (advisory.blockerPanel) remember(advisory.blockerPanel.controls);
         if (unsafePages.get(page)) {
@@ -1653,7 +1847,7 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
       return Promise.all(pageIds.map(async (pageId) => {
         const value = context.pages().find((item) => id(item) === pageId && !item.isClosed());
         if (!value) throw fastError('TARGET_NOT_FOUND', 'Selected observation tab no longer exists', { pageId });
-        const snapshot = await value.evaluate(pageSnapshot, { key, cursorKey: cursor.key, scope: options.scope || null, redactionRules: TEXT_REDACTION_RULES, descriptorRules: DESCRIPTOR_REDACTION_RULES, maxItems: boundedInteger(options.maxItems, 30, 200, 'maxItems'), offset: boundedInteger(options.offset, 0, Number.MAX_SAFE_INTEGER, 'offset', 0), textMode,
+        const snapshot = await snapshotOf(value, { key, cursorKey: cursor.key, peer: true, scope: options.scope || null, redactionRules: TEXT_REDACTION_RULES, descriptorRules: DESCRIPTOR_REDACTION_RULES, maxItems: boundedInteger(options.maxItems, 30, 200, 'maxItems'), offset: boundedInteger(options.offset, 0, Number.MAX_SAFE_INTEGER, 'offset', 0), textMode,
           textOffset: boundedInteger(options.textOffset, 0, 10000000, 'textOffset', 0), maxTextChars: boundedInteger(options.maxTextChars, 1000, 8000, 'maxTextChars'),
           valueOffset: boundedInteger(options.valueOffset, 0, 10000000, 'valueOffset', 0), maxValueChars: boundedInteger(options.maxValueChars, 512, 8000, 'maxValueChars'),
           nameOffset: boundedInteger(options.nameOffset, 0, 10000000, 'nameOffset', 0), maxNameChars: boundedInteger(options.maxNameChars, 512, 8000, 'maxNameChars') });
@@ -1733,6 +1927,7 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
     async validateAction(action, timeoutMs = 5000, { browse } = {}) {
       validateAgentActionShape(action);
       const guarded = guardLink(action,browse);
+      const mapped = guardMap(action,browse);
       if (action.dialog?.type === 'beforeunload') {
         const spec = validateBeforeUnloadAction(action);
         if (page.url() !== spec.fromUrl || page.frames().length !== 1) throw fastError('DIALOG_SOURCE_OUT_OF_SCOPE', 'Leave confirmation requires the current authorized single-frame source document');
@@ -1754,7 +1949,7 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
         }
         return;
       }
-      const value = await locator(action.target, { timeoutMs, guarded });
+      const value = await locator(action.target, { timeoutMs, guarded, mapped });
       if (action.type !== 'upload' && !await value.isVisible() || !await value.isEnabled()) throw fastError('TARGET_NOT_ACTIONABLE', 'Target is not visible and enabled');
       if (action.type === 'click' && !action.target.frameId && !action.target.frameUrl && !action.target.deepRef) {
         await checkCover(value, timeoutMs, simpleBrowseClick(action, browse));
@@ -1775,6 +1970,7 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
       active();
       validateAgentActionShape(action);
       const guarded = guardLink(action,expectedScene?.browse);
+      const mapped = guardMap(action,expectedScene?.browse);
       const previous = pointerPositions.get(page);
       if (action.type !== 'fill') pointerPositions.delete(page);
       const binding = { page, epoch, commandSignal: expectedScene?.signal, deadlineAt: expectedScene?.deadlineAt };
@@ -1922,7 +2118,7 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
           });
         } else throw fastError('INVALID_TARGET', 'This action is not supported for a captured point');
       } else {
-        const value = await locator(action.target,{guarded});
+        const value = await locator(action.target,{guarded,mapped});
         if (action.type !== 'upload' && !await value.isVisible() || !await value.isEnabled()) throw fastError('TARGET_NOT_ACTIONABLE', 'Target is not visible and enabled');
         // Native locator actions already scroll and perform their own actionability
         // waits. A preparatory scroll duplicates stable-frame waits, even for fill.
@@ -1932,12 +2128,12 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
             const embedded=el.matches('button,a,[role=button],[role=link]') && !!el.querySelector('iframe,object,embed');
             if (!guarded || embedded || document.visibilityState!=='hidden') return {embedded};
             // A background tab may receive stable animation frames a second apart.
-            // Extend one native hover only if its centre actually hits this link.
+            // Extend one native hover only if its centre actually hits the target.
             const b=el.getBoundingClientRect();
             const x=(Math.max(b.left,0)+Math.min(b.right,innerWidth))/2;
             const y=(Math.max(b.top,0)+Math.min(b.bottom,innerHeight))/2;
             return {embedded,backgroundHit:el.contains(document.elementFromPoint(x,y))};
-          },guarded,{timeout:timeoutMs});
+          },guarded || mapped,{timeout:timeoutMs});
           if (surface.embedded) {
             throw fastError('TARGET_NOT_ACTIONABLE', 'Control contains an embedded document; inspect its scope first',
               {pointer:'covered', dispatched:false, next:'inspect-blocker'});
@@ -1960,9 +2156,10 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
           const slowButton = local && expectedScene?.localVerifiedButton === true && expectedScene.browse === true &&
             context.pages().length > 1 && proof.selector && (expectedScene.tabText || typeof proof.text === 'string' && proof.text.trim());
           const pointer = slowButton ? { key, previous, positions: pointerPositions, tabText: expectedScene.tabText } : null;
-          if (local) result = await native(() => clickOnce(page, value, options, checkCurrent, proof, locator, pointer));
+          if (local && !mapped) result = await native(() => clickOnce(page, value, options, checkCurrent, proof, locator, pointer));
           else await native(async () => {
-            if (!guarded) return value.click(options);
+            if (!guarded && !mapped) return value.click(options);
+            const targetKind = mapped ? 'Map control' : 'Link';
             // Hover can trigger a menu or a mask, never a second click. Use
             // the native timeout so a failed hover cannot continue in the background.
             const until = performance.now() + timeoutMs;
@@ -1975,25 +2172,25 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
               if (error.name !== 'TimeoutError') throw error;
               checkCurrent();
               const covered = /intercepts pointer events/u.test(error.message || '');
-              throw fastError('TARGET_NOT_ACTIONABLE', 'Link hover timed out before the click', {
-                phase:'link-hover', dispatched:false, ...(surface.backgroundHit && {backgroundHit:true}),
+              throw fastError('TARGET_NOT_ACTIONABLE', targetKind + ' hover timed out before the click', {
+                phase:mapped ? 'map-hover' : 'link-hover', dispatched:false, ...(surface.backgroundHit && {backgroundHit:true}),
                 ...(covered && {pointer:'covered'}),
                 next:covered ? 'inspect-blocker' : 'inspect-current-page'
               });
             }
             checkCurrent();
-            await locator(action.target,{guarded});
+            await locator(action.target,{guarded,mapped});
             checkCurrent();
             options.timeout = Math.min(timeoutMs, until - performance.now());
-            if (options.timeout <= 0) throw fastError('TARGET_NOT_ACTIONABLE', 'Link click budget elapsed before dispatch',
+            if (options.timeout <= 0) throw fastError('TARGET_NOT_ACTIONABLE', targetKind + ' click budget elapsed before dispatch',
               { dispatched:false, next:'inspect-current-page' });
             try { await value.click(options); }
             catch (error) {
               if (error.name !== 'TimeoutError') throw error;
               // Playwright may still be waiting on navigation after the real
               // click. A timeout proves neither delivery nor non-delivery.
-              throw fastError('ACTION_FAILED', 'Link click timed out; inspect the current page without replay', {
-                phase:'link-click', deliveryUncertain:true, doNotReplay:true, next:'inspect-current-page'
+              throw fastError('ACTION_FAILED', targetKind + ' click timed out; inspect the current page without replay', {
+                phase:mapped ? 'map-click' : 'link-click', deliveryUncertain:true, doNotReplay:true, next:'inspect-current-page'
               });
             }
           });

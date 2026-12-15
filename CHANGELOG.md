@@ -1,5 +1,11 @@
 # Changelog
 
+## 6.0.0 - 2026-12-15
+
+- [Site Operation Map](docs/SITE-OPERATION-MAP.md) links live page states, form relationships, blockers and evidence across committed receipts. Bounded session memory, optional private Site Skill learning, no extra browser service.
+- Use `ops begin` for a predictive probe, `ops execute` for checked same-page steps and `ops choose` only for a fresh offered choice. `ops map` inspects the graph. Managed sessions refuse raw action batches. Ordinary open, stream, exploration, scripts and collection remain available.
+- Harden observation against page-defined DOM properties. The source smoke test now verifies a live map as well as collection and cleanup. Recognize official 5.1.0 Skills during explicit upgrades.
+
 ## 5.1.0 - 2026-12-15
 
 - One [source bootstrap](docs/SOURCE-DEPLOY.md) for fresh installs, reuse, Skill-only updates and explicit idle upgrades from main. Report the commit, launcher, selected action and stage timings. No change to the Manager API or data format.

@@ -43,6 +43,9 @@ Profiles:
 Agent:
   taskmaster ops schema
   taskmaster ops open URL [--profile NAME_OR_ID] [--goal TEXT] [--input JSON_OR_@FILE_OR_-]
+  taskmaster ops begin URL --goal TEXT [--profile NAME_OR_ID] [--input JSON_OR_@FILE_OR_-]
+  taskmaster ops map OP_ID
+  taskmaster ops execute|choose OP_ID --input JSON_OR_@FILE_OR_-
   taskmaster ops open-stream URL [--profile NAME_OR_ID] [--goal TEXT] [--input JSON_OR_@FILE] < commands.ndjson
   taskmaster ops start [--profile NAME_OR_ID] [--input JSON_OR_@FILE_OR_-]
   taskmaster ops handoff [OPERATION_ID]

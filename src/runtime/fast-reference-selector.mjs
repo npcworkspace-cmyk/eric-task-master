@@ -8,11 +8,13 @@ export function fastReferenceEngine() {
     let binding;
     try { binding = JSON.parse(selector); } catch { return []; }
     if (!binding || typeof binding.key !== 'string' || typeof binding.ref !== 'string') return [];
-    const doc = root.nodeType === 9 ? root : root.ownerDocument;
-    const state = doc?.defaultView?.[binding.key];
+    // A form's named inputs can shadow ownerDocument and contains.
+    const owner = Object.getOwnPropertyDescriptor(Node.prototype, 'ownerDocument').get;
+    const doc = root === document ? root : owner.call(root);
+    const state = doc === document && window[binding.key];
     const node = state?.referenceNode?.(binding.ref);
-    if (!node || node.ownerDocument !== doc ||
-        !(root === doc || root === node || root.contains(node))) throw new Error('ETM_STALE_REFERENCE: Original target or record changed');
+    if (!node || owner.call(node) !== doc ||
+        !(root === doc || root === node || Node.prototype.contains.call(root, node))) throw new Error('ETM_STALE_REFERENCE: Original target or record changed');
     return [node];
   };
   return { query: (root, selector) => queryAll(root, selector)[0] || null, queryAll };

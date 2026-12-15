@@ -1,5 +1,7 @@
 # Agent runtime: real-time operations and Site Skills
 
+Start with the [Site Operation Map](SITE-OPERATION-MAP.md) for reversible public controls on one page. Live sessions also contribute observed states without switching to managed execution. The existing command, exploration, collection and script contracts below remain available.
+
 ## Window focus
 
 Local automation uses stable Chrome with the selected persistent Profile and sandbox, but no visible desktop window by default. It can still read, type, take screenshots and handle approved popups. On Windows, `profiles open` starts ordinary Chrome minimized without requesting activation. Select its taskbar icon yourself. For the Dashboard URL without opening a browser, use `panel --json`.

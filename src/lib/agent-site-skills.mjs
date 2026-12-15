@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { JsonStore } from './json-store.mjs';
 import { createSiteWarnings } from './agent-site-warnings.mjs';
 import { createStructuralLessons } from './agent-structural-lessons.mjs';
+import { createMapLessons } from './site-operation-lessons.mjs';
 import { createSiteLearning } from './agent-site-learning.mjs';
 import { questionSketch, transferHint } from './agent-transfer.mjs';
 
@@ -366,6 +367,7 @@ export function createAgentSiteSkills(filePath, { now = Date.now } = {}) {
   return {
     warnings: createSiteWarnings(store,now),
     techniques: createStructuralLessons(store,now,{siteSkillScene,siteName}),
+    mapLessons: createMapLessons(store, now),
     // Only Manager-supplied, exact private reads on eligible sites. This
     // separate bounded pool cannot publish, revise or promote manual rules.
     async evolve(evidence, { url, approach } = {}) {

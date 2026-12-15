@@ -14,7 +14,11 @@ English · [简体中文](README.zh-CN.md) · [Deploy from source](docs/SOURCE-D
 
 Use a desktop Agent that can run local commands and read JSON, such as Codex, Claude Code, WorkBuddy, Hermes or Pi. It needs read access to the repository, Git, Node.js 22+ with built-in WebSocket, npm and stable Google Chrome. For BitBrowser, enable its local API. Request an upgrade explicitly if you want to replace an older runtime. Installing a Skill alone won’t switch the running service.
 
-## What's new in 5.1
+## What's new in 6.0
+
+**See what a page can do as it opens.** The [Site Operation Map](docs/SITE-OPERATION-MAP.md) connects visited states, field dependencies, blockers and verified outcomes. Hand several clear steps to the Manager together; resolve competing choices only when needed. Page changes require fresh checks. A click alone is not proof.
+
+For a public fare preview, use `ops begin` to open and probe, `ops execute` to run a checked plan against the current labels and `ops map` to inspect progress. Cross-task hints require private learning opt-in. The map does not crawl a site, grant permission or replace receipts.
 
 **One installation for your desktop Agents.** Add another Agent's Skill while tasks keep running. Request the latest source explicitly and Task Master checks GitHub `main`, tests live control and collection in isolated Chrome, and switches only when idle. See stage timings and migration progress while keeping the original data.
 
@@ -39,7 +43,7 @@ For long sessions, `ops open-stream` keeps one CLI process open across actions. 
 
 **First, check for the Manager, install only if missing.** If the existing runtime is compatible, preserve its data and install/update only the Agent Skill. If the running Manager's launcher or state location is uncertain, report the conflict. Don't reinstall, migrate data or recreate Profiles. Follow the [source deployment guide](docs/SOURCE-DEPLOY.md).
 
-Run this in a trusted source tree. For a fresh install clone `main` into a separate permanent directory. On 5.1 use the running launcher's own checkout. Substitute the Agent's absolute **skills parent**.
+Run this in a trusted source tree. For a fresh install clone `main` into a separate permanent directory. On 5.1 or later use the running launcher's own checkout. Substitute the Agent's absolute **skills parent**.
 
 ```sh
 node scripts/bootstrap.mjs --skill-dir "/absolute/path/to/skills"

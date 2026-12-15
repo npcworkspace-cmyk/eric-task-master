@@ -66,6 +66,11 @@ try {
   assert.ok(live.result.observation.items.some(item => item.name === 'Source ready' || item.text === 'Source ready'));
   report.chrome = live.engineVersion;
   report.live = live.status;
+  assert.equal(live.map?.commandId,'open-page');
+  const graph = await call(['ops','map',operationId]);
+  assert.equal(graph.current.state,live.map.state);
+  assert.equal(graph.states.length,1);
+  report.operationMap = true;
   const pages = ['/one', '/two'].map(path => ({ url: origin + path, selector: 'h1' }));
   const result = await call(['ops', 'collect', operationId], { key: 'smoke', pages });
   assert.equal(result.status, 'completed', result.reason);

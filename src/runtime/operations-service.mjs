@@ -12,6 +12,7 @@ import { compactOperationsReply } from '../lib/operations-reply.mjs';
 import { hashSiteSkillName, siteSkillReadTemplate, siteSkillRoute } from '../lib/agent-site-skills.mjs';
 import { createApproachTracker, contiguousApproaches } from '../lib/agent-approach.mjs';
 import { inferReadPath } from '../lib/agent-review-path.mjs';
+import { cleanInformationURL } from '../lib/agent-public-url.mjs';
 
 const READ_KINDS = new Set(['observe', 'wait', 'screenshot', 'tabs', 'select-tab', 'reconcile', ...AGENT_PAGE_COMMANDS]);
 const POSSIBLE_WRITE = new Set(['click', 'fill', 'type', 'key', 'select', 'set-checked', 'drag', 'upload', 'upload-chooser', 'drop-files', 'paste-image', 'paste-content']);
@@ -50,6 +51,7 @@ const commandReceiptInfo = (item) => ({ commandId: item.commandId, status: item.
   ...(Object.hasOwn(item, 'reply') ? { reply: item.reply } : {}), ...(Object.hasOwn(item, 'replyRef') ? { replyRef: item.replyRef } : {}) });
 function operationInfo(operation) {
   return { id: operation.id, taskId: operation.taskId, status: operation.status, mode: operation.mode,
+    ...(operation.mapManaged && {mapManaged:true}),
     ...(operation.profileDispatch ? { profileDispatch: operation.profileDispatch } : {}),
     browserSelection: operation.browserSelection ? { kind: operation.browserSelection.kind, profileId: operation.browserSelection.profileId, provider: operation.browserSelection.provider } : undefined,
     ...(operation.profileName ? { profileName: operation.profileName } : {}),
@@ -132,7 +134,8 @@ function receiptReadError(error, id, record, context = {}) {
 function goalLabel(goal) {
   return String(goal || '').replace(/[\p{Cc}]+/gu, ' ').trim().slice(0,160).replace(/[\uD800-\uDBFF]$/u,'');
 }
-export async function createOperationsService({ stateDir, taskService, profileStore, now = Date.now, tickMs = 500, hostDispatch = dispatchHost, storeOptions = {}, onBrowseReceipt, shortcutTarget, runtimeMetrics = createRuntimeMetrics() }) {
+export async function createOperationsService({ stateDir, taskService, profileStore, now = Date.now, tickMs = 500, hostDispatch = dispatchHost, storeOptions = {}, onBrowseReceipt, shortcutTarget, operationMap, runtimeMetrics = createRuntimeMetrics() }) {
+  const mapCommits = new Map();
   const store = await new OperationsStore({ stateDir: path.join(stateDir, 'operations'), now, ...storeOptions,
     journalOptions:{ ...storeOptions.journalOptions, runtimeMetrics } }).init();
   await store.recover();
@@ -255,6 +258,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
         const latest = last.get(op.id);
         const blocked = data.storageFailure || op.authorization.revokedAt || Date.parse(op.authorization.expiresAt) <= now();
         return { id: op.id, taskId: op.taskId, profileId: op.browserSelection.profileId, provider: op.browserSelection.provider,
+          ...(op.mapManaged && {mapManaged:true}),
           ...(op.profileDispatch ? { profileDispatch: op.profileDispatch } : {}),
           profileName: op.profileName, goal: (op.goal || '').slice(0, 160), status: op.status, updatedAt: op.updatedAt,
           lastCommandId: latest?.commandId ?? null, lastStatus: latest?.status ?? null, pending: op.pending,
@@ -327,6 +331,12 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       throw opsError('INVALID_EFFECT_POLICY', 'The effect policy is standard or prepared');
     }
     const siteSkillScope = body.siteSkillScope ?? 'private';
+    if (body.mapManaged !== undefined && (body.mapManaged !== true || !operationMap || authorization.scope !== 'profile' ||
+        authorization.origins.length !== 1 || !cleanInformationURL(authorization.origins[0]+'/',authorization.origins[0]) ||
+        siteSkillScope !== 'private' || body.identity || body.singleSendTransport || body.effectPolicy === 'prepared' ||
+        body.hostAdapter || body.schedule || body.localExploration || body.businessContext || body.businessKind && body.businessKind !== 'general')) {
+      throw opsError('INVALID_MAP_SCOPE', 'Managed maps require one public origin and a general Profile');
+    }
     if (body.autoLearn !== undefined && (typeof body.autoLearn !== 'boolean' ||
         body.autoLearn && (siteSkillScope !== 'private' || authorization.scope !== 'profile' || body.identity ||
           body.businessKind && body.businessKind !== 'general'))) {
@@ -349,6 +359,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     if (body.singleSendTransport !== undefined && typeof body.singleSendTransport !== 'boolean') throw opsError('INVALID_TRANSPORT_POLICY', 'singleSendTransport must be an explicit boolean');
     const operation = { id: operationId(), taskId: null, goal: String(body.goal || '').slice(0, 2000), businessKind: body.businessKind || 'general',
       ...(body.autoLearn && { autoLearn:true }),
+      ...(body.mapManaged && { mapManaged:true }),
       ...(body.localExploration===true && { localExploration:true }),
       browserSelection: { kind: 'profile', profileId: profile.id, provider: profile.bitProfileId ? 'bitbrowser' : 'chrome' },
       ...(profileDispatch ? { profileDispatch } : {}),
@@ -407,6 +418,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       });
       snapshot = await read();
     }
+    if (snapshot.command.status !== 'pending') await mapCommits.get(id);
     try { snapshot.command = await store.hydrateCommand(snapshot.command); }
     catch (error) { throw receiptReadError(error, id, snapshot.command, snapshot); }
     const result = { ...snapshot.command.reply, commandId, operationId: id, taskId: snapshot.taskId,
@@ -425,7 +437,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       return error.operationReceipt || receiptReadError(error, id, record, { statusSource: record.status === 'pending' ? 'last-known-reservation' : 'committed-command-metadata' }).operationReceipt;
     }
   }
-  async function command(id, body = {}) {
+  async function command(id, body = {}, internal = false) {
     if (closed) throw opsError('OPERATIONS_CLOSED', 'Operations service is closing', 503);
     const guard = body?.sessionGuard;
     if (guard !== undefined) {
@@ -459,6 +471,18 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     try {
     const result = await update((data) => {
       const operation = find(data, id);
+      if (operation.mapManaged && !internal) {
+        const entry = body.payload?.actions?.[0];
+        const opening = guard?.after === null && body.commandId === 'open-page' && body.kind === 'batch' &&
+          body.payload.actions.length === 1 && entry.type === 'navigate' && entry.effect === false &&
+          Object.keys(entry).every(k => ['type','effect','value','actionId'].includes(k)) &&
+          Object.keys(body.payload).every(k => ['actions','openProbe'].includes(k) ||
+            ['preconditions','stopConditions','verify'].includes(k) && body.payload[k].length === 0) &&
+          cleanInformationURL(entry.value, operation.authorization.origins[0]);
+        if (!opening && !['observe','probe','find','tabs','screenshot','extract'].includes(body.kind)) {
+          throw opsError('MAP_PLAN_REQUIRED', 'Managed session: use ops execute or choose; inspect with ops map', 409);
+        }
+      }
       if (body.kind === 'batch') for (const action of body.payload.actions) {
         if (operation.profileDispatch && (actionHasEffect(action) || action.interaction || action.preflightId)) {
           throw opsError('PROFILE_POOL_REQUIRES_BROWSE', 'Pool sessions are for local browsing; use an explicit Profile for external effects', 403);
@@ -659,7 +683,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     }
   }
   async function durable(taskId, type, payload) {
-    let browseContext, owner;
+    let browseContext, mapEvent, owner;
     const started = performance.now();
     const apply = (data) => {
       const operation = data.operations.find((item) => item.taskId === taskId);
@@ -915,6 +939,14 @@ export async function createOperationsService({ stateDir, taskService, profileSt
             !operation.manualLock && !operation.verificationLock && (!operation.collectionBlocked.pageId || operation.collectionBlocked.pageId === payload.pageId)) {
           delete operation.collectionBlocked;
         }
+        if (operationMap && !late && record.delivered && !record.collection && operation.status === 'running' &&
+            operation.authorization.scope === 'profile' && !operation.manualLock && !operation.verificationLock &&
+            !data.storageFailure && !operation.storageFailure && record.envelope.authorizationVersion === operation.authorization.version) {
+          mapEvent = {operationId:operation.id,profileId:operation.browserSelection.profileId,
+            mapManaged:operation.mapManaged === true,
+            scope:operation.siteSkillScope,command:record.envelope,reply:record.reply,receipt:browseContext?.receipt,
+            autoLearn:operation.autoLearn === true && !operation.identity && operation.siteSkillScope === 'private',goal:operation.goal};
+        }
         operation.currentStep = payload.commandId;
         if (payload.needsDecision) addEvent(data, operation, { type: payload.reason || 'decision', dedupeKey: `decision:${record.commandId}`, summary: payload.reason || 'Main Agent decision required', payload: payload.result });
         return record;
@@ -935,6 +967,21 @@ export async function createOperationsService({ stateDir, taskService, profileSt
         return apply(data);
       });
       else result = safeOperationsValue(result);
+    } else if (type === 'command-result' && operationMap) {
+      // Publish only committed full receipts (before compact presentation). A
+      // rapid poll must not overtake its map update, even on a spill to disk.
+      const commit = update(data => {
+        const value = apply(data);
+        if (mapEvent) mapCommits.set(owner, commit);
+        return value;
+      }, payload.commandId).then(async value => {
+        if (mapEvent) {
+          try { await operationMap.record(mapEvent); } catch { /* fail closed on missing head */ }
+        }
+        return value;
+      });
+      try { result = await commit; }
+      finally { if (mapCommits.get(owner) === commit) mapCommits.delete(owner); }
     } else result = await update(apply, type === 'command-result' || type === 'action' ? payload.commandId : undefined);
     // Publish only from a committed transaction, never from a command request
     // or receipt lookup. Advice cannot invalidate or retry the original result.
@@ -1069,6 +1116,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     notify(id);
     let cleanup;
     if (['stop', 'revoke'].includes(body.action)) {
+      operationMap?.forget(id);
       // A simultaneous start may have persisted the operation but not yet
       // attached the new Worker. Only that Worker can confirm cleanup.
       if (!taskId && externalBrowser) cleanup = { status: 'unconfirmed', code: 'TASK_CLEANUP_UNCONFIRMED' };
@@ -1083,7 +1131,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       }
     } else {
       await taskService.operationControl?.(taskId, { action: body.action, ...(body.action === 'resume' ? { mode: resumedMode } : {}) });
-      if (body.action === 'resume') await command(id, { commandId: operationId('resume'), kind: 'control', payload: { action: 'resume', mode: resumedMode } });
+      if (body.action === 'resume') await command(id, { commandId: operationId('resume'), kind: 'control', payload: { action: 'resume', mode: resumedMode } }, true);
       if (body.action === 'resume') {
         const operation = await store.project((data) => { const operation = find(data, id); return { taskId: operation.taskId, cursorEnabled: operation.cursorEnabled }; });
         // A recreated Worker receives this preference in its startup config.
@@ -1501,7 +1549,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     return {...gap,prefix:path};
   }
 
-  return { start, get, handoff, command, waitCommand, commandReply, replyDetail: operationsReplyDetail, events, action, durable, tick, store, siteSkillContext, reviewSitePath, repairPrefix, confirmedArrival,
+  return { start, get, handoff, command, mapCommand:(id,body)=>command(id,body,true), waitCommand, commandReply, replyDetail: operationsReplyDetail, events, action, durable, tick, store, siteSkillContext, reviewSitePath, repairPrefix, confirmedArrival,
     performanceSnapshot: async () => ({ capacity:await store.capacity(), ...runtimeMetrics.snapshot(),
       waiting:listeners.size, dispatching:dispatching.size, comparisonCache:store.comparisonCacheStats() }),
     list: async ({ detail = 'full' } = {}) => { operationsReplyDetail(detail); return store.project((data) => data.operations.map((operation) => detail === 'compact' ? {

@@ -66,7 +66,7 @@ async function staticChecks() {
 
   invariant(packageJson.version === VERSION, 'package.json and runtime versions differ');
   invariant(lock.version === VERSION && lock.packages?.['']?.version === VERSION, 'package-lock version differs');
-  invariant(/^5\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(VERSION), 'v5 must use a stable semantic version');
+  invariant(/^6\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(VERSION), 'v6 must use a stable semantic version');
   invariant(packageJson.bin?.taskmaster === './src/cli.mjs', 'CLI binary contract changed');
   invariant(JSON.stringify(Object.keys(packageJson.dependencies || {})) === JSON.stringify(['playwright']),
     'Playwright must be the only production dependency');

@@ -72,6 +72,50 @@ export async function runAgentCli(group, action, args, options, {
     return output(await request(`/v1/agent/handoff${id ? '?id=' + encodeURIComponent(id) : ''}`));
   }
   const explore = action === 'explore';
+  if (!isSites && ['begin','map','execute','choose'].includes(action)) {
+    const begin = action === 'begin';
+    assertAllowedOptions(options,begin ? ['goal','input','profile','detail'] : action === 'map' ? [] : ['input']);
+    if (!context.manager.capabilities.includes('agent.site-operation-map'))
+      throw cliError('MAP_RUNTIME_REQUIRED','Use a matching Manager; do not retry with raw actions');
+    if (args.length !== 1 || !begin && !/^op_[a-z0-9_-]+$/iu.test(id))
+      throw cliError('INVALID_MAP_REQUEST','Provide a single URL for begin, or the operation ID');
+    if (action === 'map') return output(await request(base+'/'+id+'/map'));
+    const {only,mapQueries,publicText} = await import('./map-plan.mjs');
+    const input = await parseJsonInput(options.input);
+    if (!only(input,begin ? ['plan','autoLearn'] : ['after',action === 'choose' ? 'ref' : 'plan']))
+      throw cliError('INVALID_MAP_REQUEST','Use plan and optional autoLearn at begin; after + plan or after + ref later');
+    let opened;
+    if (begin) {
+      const {cleanInformationURL} = await import('./agent-public-url.mjs');
+      const goal = options.goal?.trim();
+      if (!goal || goal.length > 500 || redactSensitiveText(goal)!==goal ||
+          !URL.canParse(id) || !cleanInformationURL(new URL(id).href))
+        throw cliError('INVALID_MAP_START','Supply a short public goal and an HTTP(S) URL without query or fragment');
+      const words = [...new Intl.Segmenter(undefined,{granularity:'word'}).segment(goal)]
+        .filter(w=>w.isWordLike).map(w=>w.segment).filter(w=>w.length>1 && publicText(w) &&
+          !/^(the|and|for|with|find|read|show|what|this|then|please|查看|打开|一个|请问)$/iu.test(w));
+      const queries = input.plan === undefined ? [...new Set([...words,'Search','Filter'])].slice(0,6) : mapQueries(input.plan);
+      const start = () => request(base+'?detail=compact','POST',{
+        goal,mode:'operations',showCursor:false,mapManaged:true,autoLearn:input.autoLearn,
+        ...(options.profile && {profileId:options.profile}),
+        authorization:{origins:[new URL(id).origin],allowedActions:['navigate','read','fill','select','click','locate','wait']}
+      });
+      opened = await openLivePage({url:id,body:{openProbe:{queries}},start,request,detail,waitMs:30000});
+      if (!input.plan || opened.status !== 'confirmed' || opened.needsDecision)
+        return output({ok:true,result:{...opened,after:opened.commandId,next:opened.status==='confirmed' && !opened.needsDecision ? 'inspect-map' : 'inspect-do-not-replay'}});
+      id = opened.id;
+    }
+    try {
+      return output(await request(base+'/'+id+'/map','POST',begin ?
+        {action:'execute',after:opened.commandId,plan:input.plan} : {...input,action}));
+    } catch (error) {
+      error.details = {...error.details,operationId:id};
+      error.nextAction = error.code === 'INVALID_MAP_PLAN'
+        ? 'Plan rejected before any steps ran. Correct the indicated field using public labels from this same receipt; keep the original after.'
+        : 'Inspect ops handoff '+id+' and the last receipt; do not replay. Stop when done.';
+      throw error;
+    }
+  }
   if (explore || action==='explore-next') {
     assertAllowedOptions(options,explore ? ['profile','goal','input']:['input']);
     if (!context.manager.capabilities.includes('agent.explore-next'))

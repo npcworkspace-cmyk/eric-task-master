@@ -13,6 +13,8 @@ Local Chrome stays off the desktop by default. Only for an explicit visible hand
 
 ## Live by default
 
+**Public same-page controls first:** `taskmaster ops begin URL --goal "goal" --json` probes while opening. Inspect controls, matches and blockers. Use **one** `ops execute OP_ID --input - --json` with the returned after and a plan of exact labels. Read the map recipe in the live guide below first. No raw actions in this session. Check verified steps, not ok. Only resume offered choices; never guess or retry. No login, consent, submission or writes here.
+
 - “打开这页” / “看看这页的数据”: `taskmaster ops open URL --goal "short nonsecret goal" --json` returns the first scene. Without a URL use `ops start --json`. For a simple public question on local Chrome, `ops explore URL --goal "question" --json` can find passages; check them against the source.
 - “接着上次”: first use `ops handoff [OP_ID] --json`. Resolve ambiguity, pauses and ownership before acting. For BitBrowser use only `ops` with the exact authorized, closed Profile (`--profile bit:ID`); never change proxy, fingerprint or account settings.
 - Retain the operation ID. Choose from the current scene: `ops command OP_ID --input - --json` takes one JSON object; `ops stream OP_ID --json` takes one per line. See `ops schema --json` as needed. Wait for each receipt and reobserve after changes. Never assume consent or bypass a barrier. Inspect uncertainty via `ops get OP_ID --command COMMAND_ID --detail full --json`; verify the destination, never replay an uncertain effect.

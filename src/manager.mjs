@@ -20,6 +20,8 @@ import { createRuntimeMetrics } from './runtime/runtime-metrics.mjs';
 import { collectionQueueFile, createAgentCollectionQueue } from './runtime/agent-collection-queue.mjs';
 import { createVerificationNotifier } from './lib/desktop-notifications.mjs';
 import { createAgentSiteSkills, matchingSiteSkillHints, siteSkillScene } from './lib/agent-site-skills.mjs';
+import { createSiteOperationMap } from './lib/site-operation-map.mjs';
+import { createMapService } from './runtime/map-service.mjs';
 import { createApproachTracker } from './lib/agent-approach.mjs';
 import { inferReadPath } from './lib/agent-review-path.mjs';
 import { normalizeBitBrowserEndpoint, resolveBitBrowserConnection, testBitBrowserConnection } from './runtime/bitbrowser-agent.mjs';
@@ -214,6 +216,7 @@ export async function createManager({
     function startAgentService() {
       agentInitialization ??= Promise.allSettled([siteSkills.warnings.load(),siteSkills.techniques.load()]).then(() => createOperationsService({
         stateDir: effectiveDataDir, taskService, profileStore, runtimeMetrics, shortcutTarget:siteSkills.shortcutTarget,
+        operationMap:{record:graph.record,forget:maps.forget},
         onBrowseReceipt(context,command) {
           siteSkills.warnings.record(context,command);
           if (command.autoLearn && context.goal) siteSkills.techniques.record(context,command);
@@ -231,6 +234,8 @@ export async function createManager({
       return collectionInitialization;
     }
     const siteSkills = createAgentSiteSkills(path.join(effectiveDataDir, 'agent-site-skills.json'));
+    const graph = createSiteOperationMap({siteSkills});
+    const maps = createMapService(graph);
     const publicLearningProfiles = new Set((process.env.ERIC_TASK_MASTER_PUBLIC_TEST_PROFILES || '').split(',').map((value) => value.trim()).filter(Boolean));
     function agentOperationBody(body) {
       if (body?.schedule != null || body?.hostAdapter != null) {
@@ -349,7 +354,7 @@ export async function createManager({
             apiVersion: API_VERSION,
             capabilities: ['task.request-key', 'manager.idle-stop', 'manager.state-recovery',
               'manager.state-location', 'manager.owner-proof', 'verification.notifications',
-              'operations.durable', 'operations.stream', 'agent.live-workflow', 'agent.bitbrowser', 'agent.site-skills', 'agent.collection-queue', 'agent.profile-pool', 'agent.open-probe', 'agent.performance', 'agent.auto-learn', 'agent.explore-next'],
+              'operations.durable', 'operations.stream', 'agent.live-workflow', 'agent.bitbrowser', 'agent.site-skills', 'agent.collection-queue', 'agent.profile-pool', 'agent.open-probe', 'agent.performance', 'agent.auto-learn', 'agent.explore-next','agent.site-operation-map'],
             state: stopping ? 'stopping' : 'ready',
             ...stateLocation,
             stateChanged,
@@ -459,7 +464,7 @@ export async function createManager({
           sendJson(response, 200, { ok: true, ...result });
           return;
         }
-        const operationMatch = /^\/v1\/operations\/([^/]+)(?:\/(commands|stream-commands|events|actions))?$/u.exec(pathname);
+        const operationMatch = /^\/v1\/operations\/([^/]+)(?:\/(commands|stream-commands|events|actions|map))?$/u.exec(pathname);
         if (pathname === '/v1/operations' || pathname.startsWith('/v1/operations/') || pathname.startsWith('/v1/agent/')) {
           if (!secureEqual(parseBearer(request), currentConfig.managerToken)) throw new HttpError(401, 'AUTH_REQUIRED', 'Agent CLI authorization is required');
           if (operationMatch?.[2] === 'stream-commands' && request.method === 'POST' && url.searchParams.get('streamSessionId') !== streamSessionId) {
@@ -517,6 +522,20 @@ export async function createManager({
           const id = decodeURIComponent(operationMatch[1]);
           const section = operationMatch[2];
           const detail = operationsService.replyDetail(url.searchParams.get('detail'));
+          if (section === 'map' && request.method === 'GET') {
+            const result = graph.inspect(id);
+            if (!result) throw new HttpError(404,'MAP_UNAVAILABLE','No current session map; inspect the original receipt');
+            sendJson(response,200,{ok:true,result:{id,...result}});
+            return;
+          }
+          if (section === 'map' && request.method === 'POST') {
+            const disconnect = new AbortController();
+            response.once('close',()=>disconnect.abort());
+            const body = await readJson(request,{maxBytes:32*1024});
+            const result = await maps.execute(operationsService,id,body,disconnect.signal);
+            sendJson(response,200,{ok:true,result});
+            return;
+          }
           if (!section && request.method === 'GET') {
             const operation=await operationsService.get(id, { detail, commandId: url.searchParams.get('commandId') });
             if (operation.exploration?.current && operation.exploration.directory && operation.exploration.authorized &&
@@ -561,7 +580,16 @@ export async function createManager({
                   }
                 } catch { /* Optional hints never invalidate a committed browser receipt. */ }
               }
-              if (waitMs && command.status === 'pending' && reply.status !== 'pending') runtimeMetrics.record('response', performance.now()-started);
+              if (waitMs && command.status === 'pending' && reply.status !== 'pending') {
+                const map = graph.current(id);
+                if (map?.commandId === reply.commandId) {
+                  const room = detail === 'compact' ? 3993 - JSON.stringify(reply).length : Infinity;
+                  const short = {commandId:map.commandId,state:map.state,next:map.next};
+                  if (JSON.stringify(map).length <= room) reply.map = map;
+                  else if (JSON.stringify(short).length <= room) reply.map = short;
+                }
+                runtimeMetrics.record('response', performance.now()-started);
+              }
               sendJson(response, waitMs ? 200 : 202, { ok: true, command: reply });
             } catch (error) {
               if (!error.operationReceipt) throw error;
