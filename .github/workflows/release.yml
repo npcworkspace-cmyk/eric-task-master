@@ -3,8 +3,12 @@ name: publish-tested-native-installers
 on:
   workflow_dispatch:
     inputs:
+      native_run_id:
+        description: Successful manual all-target CI run ID on main. Omit only to verify a legacy release.
+        required: false
+        type: string
       release_sha:
-        description: Exact release commit with successful main push CI and CodeQL; new publication requires current main
+        description: Exact SHA. New releases require source CI, CodeQL and a manual all-target build.
         required: true
         type: string
       confirm_version:
@@ -40,6 +44,7 @@ jobs:
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
+      NATIVE_RUN_ID: ${{ inputs.native_run_id }}
       RELEASE_SHA: ${{ inputs.release_sha }}
       CONFIRM_VERSION: ${{ inputs.confirm_version }}
       CONFIRM_UNSIGNED: ${{ inputs.confirm_unsigned }}
@@ -64,6 +69,9 @@ jobs:
           test "${CONFIRM_UNSIGNED}" = true
           test "${CONFIRM_IMMUTABLE}" = true
           test "$(git rev-parse HEAD)" = "${RELEASE_SHA}"
+          [[ "${NATIVE_RUN_ID}" =~ ^[0-9]+$ ]]
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${NATIVE_RUN_ID}" \
+            --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "workflow_dispatch" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
           test "$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")" = "${CONFIRM_VERSION}"
 
           MAIN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
@@ -100,7 +108,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf downloaded
-          gh run download "${CI_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --pattern 'release-*' --dir downloaded
+          gh run download "${NATIVE_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --pattern 'release-*' --dir downloaded
           node scripts/build/collect-release-assets.mjs \
             --input downloaded --output dist --version "${CONFIRM_VERSION}" --sha "${RELEASE_SHA}"
       - name: Build the versioned Agent Skill archive
@@ -123,6 +131,8 @@ jobs:
           test "$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)" = "${RELEASE_SHA}"
           test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CI_RUN_ID}" \
             --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success"')" = true
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${NATIVE_RUN_ID}" \
+            --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "workflow_dispatch" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
           test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CODEQL_RUN_ID}" \
             --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success"')" = true
           test "$(GH_TOKEN="${RELEASE_ADMIN_TOKEN}" gh api \
@@ -138,6 +148,8 @@ jobs:
           test "$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)" = "${RELEASE_SHA}"
           test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CI_RUN_ID}" \
             --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success"')" = true
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${NATIVE_RUN_ID}" \
+            --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "workflow_dispatch" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
           test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CODEQL_RUN_ID}" \
             --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success"')" = true
           test "$(GH_TOKEN="${RELEASE_ADMIN_TOKEN}" gh api \
@@ -166,6 +178,7 @@ jobs:
       contents: read
     env:
       GH_TOKEN: ${{ github.token }}
+      NATIVE_RUN_ID: ${{ inputs.native_run_id }}
       RELEASE_SHA: ${{ inputs.release_sha }}
       CONFIRM_VERSION: ${{ inputs.confirm_version }}
     steps:
@@ -209,7 +222,12 @@ jobs:
         working-directory: release-source
         run: |
           set -euo pipefail
-          gh run download "${CI_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --pattern 'release-*' --dir downloaded
+          if [[ -n "${NATIVE_RUN_ID}" ]]; then
+            [[ "${NATIVE_RUN_ID}" =~ ^[0-9]+$ ]]
+            test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${NATIVE_RUN_ID}" \
+              --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "workflow_dispatch" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
+          fi
+          gh run download "${NATIVE_RUN_ID:-${CI_RUN_ID}}" --repo "${GITHUB_REPOSITORY}" --pattern 'release-*' --dir downloaded
           node scripts/build/collect-release-assets.mjs \
             --input downloaded --output dist --version "${CONFIRM_VERSION}" --sha "${RELEASE_SHA}"
           ARCHIVE_MTIME="@$(git show -s --format=%ct "${RELEASE_SHA}")"
@@ -227,6 +245,11 @@ jobs:
           test "$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG}" --jq .sha)" = "${RELEASE_SHA}"
           test "$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
             "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.draft == false and .immutable == true')" = true
+          if [[ -n "${NATIVE_RUN_ID}" ]]; then
+            [[ "${NATIVE_RUN_ID}" =~ ^[0-9]+$ ]]
+            test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${NATIVE_RUN_ID}" \
+              --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "workflow_dispatch" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
+          fi
           for RUN_ID in "${CI_RUN_ID}" "${CODEQL_RUN_ID}"; do
             test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" \
               --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success"')" = true

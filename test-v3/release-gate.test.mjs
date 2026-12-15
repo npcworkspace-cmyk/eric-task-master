@@ -14,7 +14,26 @@ function count(sourceText, fragment) {
   return sourceText.split(fragment).length - 1;
 }
 
-test('CI exercises the complete gate on every advertised native target', async () => {
+test('routine CI checks source once and reserves packaging for explicit owner dispatches', async () => {
+  const ci = await source('.github/workflows/ci.yml');
+  const [routine, native] = ci.split(/\r?\n  verify:\r?\n/u);
+  assert.match(routine, /default: source/u);
+  assert.match(routine, /cancel-in-progress: true/u);
+  assert.ok(routine.includes("github.event_name != 'workflow_dispatch' || inputs.target == 'source'"));
+  assert.doesNotMatch(ci, /head_commit|release-ci/u);
+  assert.match(routine, /runs-on: ubuntu-24\.04/u);
+  assert.equal(count(routine, 'npm run check'), 1);
+  assert.doesNotMatch(routine, /upload-artifact|stage-runtime|matrix:|package-(?:windows|macos|linux)/u);
+  assert.ok(native.includes("github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner"));
+  assert.ok(native.includes("github.triggering_actor == github.repository_owner && inputs.target != 'source' && inputs.target != ''"));
+  assert.doesNotMatch(native, /pull_request|event_name == 'push'/u);
+  assert.ok(native.includes("inputs.target == 'all'"));
+  assert.ok(native.includes("fromJSON(format('[{0}]', toJSON(inputs.target)))"));
+  assert.ok(native.includes("inputs.target == 'all' && 14 || 1"));
+  assert.doesNotMatch(native, /if: always\(\)\s+uses: actions\/upload-artifact/u);
+});
+
+test('release CI exercises the complete gate on every advertised native target', async () => {
   const ci = await source('.github/workflows/ci.yml');
   assert.match(ci, /push:\s*\r?\n\s+branches: \[main\]/u, 'feature pushes must not duplicate their PR gate');
   assert.match(ci, /\r?\n  pull_request:\s*\r?\n/u);
@@ -27,12 +46,13 @@ test('CI exercises the complete gate on every advertised native target', async (
     ['linux-x64', 'ubuntu-24.04'],
     ['linux-arm64', 'ubuntu-24.04-arm']
   ]);
-  for (const [target, runner] of targets) {
-    const pair = new RegExp(`- target: ${target}\\r?\\n\\s+os: ${runner}`, 'u');
-    assert.match(ci, pair, `${target} must use ${runner}`);
-    assert.equal(count(ci, `- target: ${target}`), 1, `${target} must occur once`);
-  }
-  assert.equal(count(ci, 'npm run check'), 2, 'both Linux and non-Linux paths must run the complete gate');
+  const native = ci.split(/\r?\n  verify:\r?\n/u)[1];
+  const runners = native.match(/fromJSON\('(\{[^']+\})'\)\[matrix\.target\]/u);
+  const full = native.match(/fromJSON\('(\[[^']+\])'\)/u);
+  assert.deepEqual(JSON.parse(runners[1]), Object.fromEntries(targets));
+  assert.deepEqual(JSON.parse(full[1]), [...targets.keys()]);
+  for (const target of targets.keys()) assert.ok(ci.includes('          - ' + target));
+  assert.equal(count(native, 'npm run check'), 2, 'both Linux and non-Linux paths must run the complete gate');
   assert.match(ci, /name: release-\$\{\{ matrix\.target \}\}/u);
   assert.match(ci, /Install, start, stop, and uninstall Windows package/u);
   assert.match(ci, /Install, start, stop, and uninstall macOS package/u);
@@ -52,12 +72,17 @@ test('CodeQL produces same-SHA main push evidence', async () => {
 
 test('release requires successful CI and CodeQL runs for the exact current main SHA', async () => {
   const release = await source('.github/workflows/release.yml');
+  const publishing = release.split('\n  verify-existing:')[0];
+  assert.ok(publishing.includes('[[ "${NATIVE_RUN_ID}" =~ ^[0-9]+$ ]]'));
+  assert.equal(count(publishing, 'actions/runs/${NATIVE_RUN_ID}'), 3);
+  assert.equal(count(publishing, '.event == "workflow_dispatch" and .path == ".github/workflows/ci.yml"'), 3);
+  assert.ok(publishing.includes('gh run download "${NATIVE_RUN_ID}"'));
   assert.match(release, /test "\$\{MAIN_SHA\}" = "\$\{RELEASE_SHA\}"/u);
   assert.match(release, /actions\/workflows\/ci\.yml\/runs\?branch=main&event=push&status=completed&per_page=100/u);
   assert.match(release, /actions\/workflows\/codeql\.yml\/runs\?branch=main&event=push&status=completed&per_page=100/u);
   assert.ok(count(release, '.head_sha == "\'"${RELEASE_SHA}"\'"') >= 2, 'workflow lookup must filter both runs by exact SHA');
   assert.match(release, /"CODEQL_RUN_ID=\$\{CODEQL_RUN_ID\}"/u);
-  assert.match(release, /gh run download "\$\{CI_RUN_ID\}"[^\n]*--pattern 'release-\*'/u);
+  assert.ok(release.includes('gh run download "${NATIVE_RUN_ID:-${CI_RUN_ID}}"'));
   assert.match(release, /--sha "\$\{RELEASE_SHA\}"/u);
 
   assert.ok(count(release, 'actions/runs/${CI_RUN_ID}') >= 2, 'CI proof must be checked again before publish');
@@ -79,6 +104,7 @@ test('existing release verification is explicit, read-only, and checks original 
   assert.match(release, /verify_existing:[\s\S]*?type: boolean\r?\n\s+default: false/u);
   assert.match(release, /release:\r?\n\s+if: \$\{\{ !inputs\.verify_existing \}\}/u);
   const verify = release.slice(release.indexOf('\n  verify-existing:'));
+  assert.equal(count(verify, 'actions/runs/${NATIVE_RUN_ID}'), 2);
   assert.match(verify, /if: \$\{\{ inputs\.verify_existing \}\}/u);
   assert.match(verify, /permissions:\r?\n\s+actions: read\r?\n\s+contents: read/u);
   assert.doesNotMatch(verify, /gh release (?:create|edit|delete|upload)|contents: write|RELEASE_ADMIN_TOKEN|git\/ref\/heads\/main/u);

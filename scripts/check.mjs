@@ -112,7 +112,7 @@ async function staticChecks() {
   invariant(browser.includes('chromiumSandbox: true'), 'Chrome sandbox must be enabled by default');
 
   for (const target of ['windows-x64', 'macos-arm64', 'macos-x64', 'linux-x64', 'linux-arm64']) {
-    invariant(workflow.includes(`target: ${target}`), `CI lacks ${target}`);
+    invariant(workflow.includes(`"${target}":`), `CI lacks a runner for ${target}`);
   }
   invariant(workflow.includes('npm run check'), 'CI must execute the complete source gate');
   process.stdout.write(`${JSON.stringify({ ok: true, stage: 'static', version: VERSION })}\n`);

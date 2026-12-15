@@ -2,7 +2,15 @@
 
 Eric Task Master publishes only artifacts that were built and exercised by CI from the exact commit being released. For new publication, a green branch, pull request, manual run, older `main` commit, or different commit is not release evidence.
 
+## Routine checks and previews
+
+Pull requests and ordinary pushes to `main` run `npm run check` once on Linux x64, without creating or uploading packages. CodeQL runs separately. New updates cancel superseded runs of the same workflow, event, ref and target. Feature branches use the pull request checks.
+
+For a native change, run `cross-platform-release-gate` manually and select the affected target, e.g. `windows-x64` for the Windows installer. The default `source` runs checks only. Select `all` only when testing all five platforms is necessary. Only the repository owner can request or rerun native builds. Single-platform previews are retained for one day and cannot authorize publication.
+
 ## Required evidence for one commit
+
+No push, tag, or commit message starts a native build. To prepare a release, dispatch `cross-platform-release-gate` on `main` with `target=all`. Save the numeric run ID from its `actions/runs/<id>` URL. This builds and tests all five targets and retains the assets for 14 days. Publishing is a separate manual action. Finalize changes before requesting these builds.
 
 The candidate must be the current 40-character `main` SHA. That same SHA must have two separate successful `push` workflow runs:
 
@@ -13,7 +21,7 @@ The release workflow looks up both runs by workflow, `main`, and `push`, then ve
 
 ## Cross-platform CI
 
-Every CI job runs `npm run check`, stages a self-contained Manager with bundled Node.js and production dependencies, verifies that no Chromium payload was bundled, installs the native package, starts and exercises a real stable Chrome task, and uninstalls it. The five required jobs and uploaded artifact names are:
+Every native job runs `npm run check`, stages a self-contained Manager with bundled Node.js and production dependencies, verifies that no Chromium payload was bundled, installs the native package, starts and exercises a real stable Chrome task, and uninstalls it. The five required jobs and uploaded artifact names are:
 
 | Target | GitHub runner | CI artifact |
 | --- | --- | --- |
@@ -25,7 +33,7 @@ Every CI job runs `npm run check`, stages a self-contained Manager with bundled 
 
 Each job also extracts the target's portable ZIP after native uninstall, then runs its launcher and a real Chrome task using bundled Node in isolated state. Payload hashes, POSIX executable permissions, paths containing spaces, host Node environment isolation, and process/Profile cleanup must pass.
 
-Each artifact contains its native packages, portable ZIP, bundle manifest, SPDX inventory, target checksum file, and acceptance evidence. CI and CodeQL run once per pull-request update and again for `main` pushes; both also support manual diagnostics. Feature-branch pushes do not trigger a duplicate copy alongside their pull request. Every platform and required check remains mandatory. Only a successful `main` **push** run is eligible for release.
+Each artifact contains its native packages, portable ZIP, bundle manifest, SPDX inventory, target checksum file, and acceptance evidence. A new release also requires a successful manual build on the same main SHA. The workflow validates the run ID, actor, workflow path, event, branch, SHA and conclusion. The collector requires all five complete sets of assets.
 
 ## Publication
 
@@ -35,12 +43,13 @@ Dispatch `.github/workflows/release.yml` with the exact current `main` SHA, the 
 gh workflow run release.yml \
   --repo npcworkspace-cmyk/eric-task-master \
   -f release_sha=<40-character-current-main-sha> \
+  -f native_run_id=<manual-all-run-id> \
   -f confirm_version=<package-version> \
   -f confirm_unsigned=true \
   -f confirm_immutable=true
 ```
 
-The workflow downloads `release-*` from the proven CI run; it does not rebuild the native Manager packages. It checks every manifest against the requested version and SHA, creates the small Agent Skill archive, regenerates `SHA256SUMS`, and revalidates current `main`, both exact workflow runs, release immutability, and tag absence immediately before publication. A `RELEASE_ADMIN_TOKEN` secret with read-only repository Administration access is required to verify the immutable-release policy. Published versions and assets are never replaced.
+The workflow downloads `release-*` from the verified manual run. It does not rebuild the native Manager packages. It checks every manifest against the requested version and SHA, creates the small Agent Skill archive, regenerates `SHA256SUMS`, and revalidates current `main`, all three exact workflow runs, release immutability, and tag absence immediately before publication. A `RELEASE_ADMIN_TOKEN` secret with read-only repository Administration access is required to verify the immutable-release policy. Published versions and assets are never replaced.
 
 ## Read-only verification of an existing Release
 
@@ -58,7 +67,7 @@ gh workflow run release.yml \
 
 This separate job has only `contents: read` and `actions: read` permissions. It never creates, edits, deletes, or uploads a Release.
 
-The original SHA need not still be current `main`, but it must have successful exact-SHA `main` push CI and CodeQL runs. Verification resolves `refs/tags/v<version>` explicitly so a same-name branch cannot shadow the tag, requires the published Release to be immutable, downloads its original CI artifacts, and recreates only the Skill ZIP and checksums using the original source and archive timestamp. Every published filename and SHA-256 (including `SHA256SUMS`) must match. Missing or expired original CI artifacts fail verification rather than silently rebuilding installers or weakening the proof. New publication remains the default (`verify_existing=false`) and retains every current-main gate above.
+Supply the original `native_run_id` for a release built manually. Omit this input only for older releases built by push CI. The original SHA need not still be current `main`, but it must have successful exact-SHA `main` push CI and CodeQL runs. Verification resolves `refs/tags/v<version>` explicitly so a same-name branch cannot shadow the tag, requires the published Release to be immutable, downloads its original CI artifacts, and recreates only the Skill ZIP and checksums using the original source and archive timestamp. Every published filename and SHA-256 (including `SHA256SUMS`) must match. Missing or expired original CI artifacts fail verification rather than silently rebuilding installers or weakening the proof. New publication remains the default (`verify_existing=false`) and retains every current-main gate above.
 
 ## Signing boundary
 
