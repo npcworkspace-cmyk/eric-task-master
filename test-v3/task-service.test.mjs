@@ -147,15 +147,18 @@ test('TaskService queues one writer, preserves partial output, and deletes atomi
   await writeFile(source, 'export async function run() { return { ok: true }; }\n');
 
   const inputSecret = 'TASK_INPUT_SECRET_4a07cc';
+  await assert.rejects(service.create({ modulePath: source, showWindow: 'false' }), { code: 'INVALID_WINDOW_PREFERENCE' });
   const stateSecret = 'TASK_STATE_SECRET_780d2b';
   const first = await service.create({
     modulePath: source,
     profileId: profile.id,
     label: 'first',
+    showWindow: true,
     input: { apiKey: inputSecret }
   });
   await until(() => workers.length === 1 && workers[0].config);
   assert.deepEqual(workers[0].config.input, { apiKey: inputSecret });
+  assert.equal(workers[0].config.showWindow, true);
   const leakedSecret = 'reddit_session=do-not-persist-this-cookie';
   workers[0].stdout.write(`${leakedSecret}\n`);
   workers[0].stderr.write(`${leakedSecret}\n`);

@@ -1,4 +1,6 @@
-# Self-contained installers
+# Optional packaged installations
+
+**For 5.0 use [source deployment](SOURCE-DEPLOY.md).** These are packaged-build instructions, with historical v3.1.11 asset names. The latest binary release need not match main; do not use it for source deployments.
 
 Eric Task Master `v3.1.11` is distributed as a CLI-first Manager. Each platform package contains its own pinned Node.js runtime, the production dependency tree, the Manager, CLI, and local Dashboard. Users do not install Node.js, npm, Playwright, or a Playwright browser.
 

@@ -930,6 +930,7 @@ export function createTaskService({
           profile: leased,
           modulePath: task.modulePath,
           builtin: task.builtin,
+          ...(task.showWindow === true && { showWindow: true }),
           input: clone(task.input),
           outputDir: task.outputDir,
           outputBudget: task.outputBudget,
@@ -1289,7 +1290,10 @@ export function createTaskService({
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       throw new TaskServiceError('INVALID_TASK', 'Task request must be an object');
     }
-    const allowed = new Set(['modulePath', 'profileId', 'label', 'input', 'timeoutMs', 'outputBudget', 'requestKey', 'mode', 'skillMode', 'modeReason']);
+    const allowed = new Set(['modulePath', 'profileId', 'label', 'input', 'timeoutMs', 'outputBudget', 'requestKey', 'mode', 'skillMode', 'modeReason', 'showWindow']);
+    if (body.showWindow !== undefined && (builtin || typeof body.showWindow !== 'boolean')) {
+      throw new TaskServiceError('INVALID_WINDOW_PREFERENCE', 'showWindow must be a boolean for script tasks');
+    }
     const unknown = Object.keys(body).filter((key) => !allowed.has(key));
     if (unknown.length) throw new TaskServiceError('INVALID_TASK', `Unsupported fields: ${unknown.join(', ')}`);
     if (typeof body.modulePath !== 'string' || !body.modulePath) {
@@ -1324,6 +1328,7 @@ export function createTaskService({
         requestKeyHash = createHash('sha256').update(body.requestKey).digest('hex');
         requestFingerprint = createHash('sha256').update(canonicalJson(jsonClone({
           moduleSha256, profileId: body.profileId ?? null, input: body.input ?? {},
+          ...(body.showWindow === true && { showWindow: true }),
           label: normalizeLabel(body.label, body.modulePath), timeoutMs: body.timeoutMs ?? null,
           outputBudget: body.outputBudget ?? {}, mode: body.mode ?? null, skillMode: body.skillMode ?? null
         }))).digest('hex');
@@ -1398,6 +1403,7 @@ export function createTaskService({
         moduleSha256: staged.moduleSha256,
         ...(requestKeyHash ? { requestKeyHash, requestFingerprint } : {}),
         input: jsonClone(body.input ?? {}, 'input'),
+        ...(body.showWindow === true && { showWindow: true }),
         timeoutMs: body.timeoutMs ?? null,
         outputBudget: body.outputBudget === undefined ? {} : jsonClone(body.outputBudget, 'outputBudget'),
         outputDir,

@@ -367,7 +367,9 @@ function frameOwnerBox(owner, { point, marker, token, op, privateElements } = {}
 function afterMaskPaint() {
   return new Promise(resolve => {
     let update;
-    const deadline = setTimeout(() => { cancelAnimationFrame(update); resolve(false); }, 1250);
+    // Occluded child frames can be throttled to one paint per second.
+    // Require both real animation frames, never release an unverified mask.
+    const deadline = setTimeout(() => { cancelAnimationFrame(update); resolve(false); }, 3000);
     update = requestAnimationFrame(() => {
       update = requestAnimationFrame(() => { clearTimeout(deadline); resolve(true); });
     });
@@ -757,10 +759,13 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
       const epoch = watch(page).epoch, address = page.url();
       // Flush a pending resize/scroll event before binding the image. A hidden
       // task tab may throttle animation frames, so never wait on one alone.
-      await page.evaluate(() => new Promise(resolve => {
+      // Out-of-process children dispatch scroll in their own rendering cycles.
+      // Flush each authorized document before taking the first signature.
+      const scopes = frameId === undefined ? [page] : frameChain(page, frameId);
+      await Promise.all(scopes.map(scope => scope.evaluate(() => new Promise(resolve => {
         const frame = requestAnimationFrame(() => { clearTimeout(timeout); resolve(); });
         const timeout = setTimeout(() => { cancelAnimationFrame(frame); resolve(); }, 100);
-      }));
+      }))));
       const before = await scene(page);
       if (before.navigationEpoch !== epoch || before.url !== address) throw toolError('STALE_CAPTURE', 'Page changed before capture; take a fresh capture');
       if (selector !== undefined || target !== undefined) clip = await targetBounds(page, target ?? { selector });

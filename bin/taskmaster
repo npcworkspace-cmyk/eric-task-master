@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+unset NODE_OPTIONS NODE_PATH
+root=$(CDPATH= cd -P "$(dirname "$0")/.." && pwd)
+exec node "$root/src/cli.mjs" "$@"

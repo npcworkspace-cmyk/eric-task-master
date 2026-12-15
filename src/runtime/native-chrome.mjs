@@ -3,7 +3,9 @@ import { constants } from 'node:fs';
 import { access } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { probeChromeProfileUsage } from '../lib/process-tree.mjs';
 
@@ -46,12 +48,40 @@ async function requestNativeClose(child, platform) {
   });
 }
 
+// Node's windowsHide hides the console but cannot request SW_SHOWMINNOACTIVE.
+// The hidden supervisor retains its direct Chrome child in the Worker tree.
+function spawnInactiveWindowsChrome(executable, args, spawnHelper) {
+  const helper = fileURLToPath(new URL('./native-chrome-windows.ps1', import.meta.url));
+  // CreateProcessW consumes one command line. Quote argv using Windows' backslash
+  // rule, not shell escaping; paths and the URL only travel over the private pipe.
+  const command = [executable, ...args].map(value => {
+    if (typeof value !== 'string' || value.includes('\0')) throw nativeError('CHROME_LAUNCH_FAILED', 'Invalid Chrome argument');
+    return '"' + value.replace(/(\\*)"/gu, '$1$1\\"').replace(/\\+$/u, '$&$&') + '"';
+  }).join(' ');
+  const child = spawnHelper('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive',
+    '-ExecutionPolicy', 'Bypass', '-File', helper], {
+    detached: false, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], shell: false
+  });
+  let pid;
+  createInterface({ input: child.stdout }).once('line', line => {
+    if (/^[1-9]\d{0,9}$/u.test(line) && Number(line) <= 0xffffffff) pid = Number(line);
+  });
+  child.stdin.on('error', () => {}); // Exit and exact Profile inactivity are checked below.
+  child.stdin.write(JSON.stringify({ executable, command }) + '\n');
+  return {
+    child,
+    get pid() { return pid; },
+    async close() { if (!child.stdin.writableEnded) child.stdin.end(); }
+  };
+}
+
 /** Owns an ordinary Chrome process, not a Playwright connection or debugging port. */
 export async function createNativeChrome(profile, {
   findExecutable = findNativeChrome,
-  spawnProcess = spawn,
+  spawnProcess,
+  spawnWindowsHelper = spawn,
   probeProfile = probeChromeProfileUsage,
-  requestClose = requestNativeClose,
+  requestClose,
   platform = process.platform,
   initialUrl = 'about:blank',
   pollMs = 250,
@@ -70,10 +100,15 @@ export async function createNativeChrome(profile, {
   }
   const executable = await findExecutable();
   if (signal?.aborted) throw signal.reason;
-  const child = spawnProcess(executable, [`--user-data-dir=${directory}`, '--no-first-run', '--new-window', initialUrl], {
+  const args = [`--user-data-dir=${directory}`, '--no-first-run',
+    ...(platform === 'win32' ? [] : ['--start-minimized']), '--new-window', initialUrl];
+  const supervisor = platform === 'win32' && !spawnProcess
+    ? spawnInactiveWindowsChrome(executable, args, spawnWindowsHelper) : null;
+  const child = supervisor?.child ?? (spawnProcess ?? spawn)(executable, args, {
     // Keep Chrome in the supervisor's process tree for the Manager's bounded cleanup.
     detached: false, windowsHide: true, stdio: 'ignore', shell: false
   });
+  const closeChild = requestClose ?? supervisor?.close ?? requestNativeClose;
   let exited = false;
   let spawnError;
   child.once('exit', () => { exited = true; });
@@ -82,11 +117,13 @@ export async function createNativeChrome(profile, {
   const inactive = async () => hasExited() && await probeProfile(directory).catch(() => 'unknown') === 'inactive';
 
   return {
+    get pid() { return supervisor ? supervisor.pid : child.pid; },
     async ready({ timeoutMs = 60_000, signal: readySignal } = {}) {
       const deadline = now() + timeoutMs;
       while (now() < deadline) {
         if (readySignal?.aborted) throw readySignal.reason;
         if (spawnError || hasExited()) throw nativeError('CHROME_LAUNCH_FAILED', 'Chrome exited before its Profile opened', spawnError);
+        if (supervisor && !supervisor.pid) { await pause(pollMs); continue; }
         const usage = await probeProfile(directory).catch(() => 'unknown');
         if (usage === 'active' && !hasExited()) return;
         await pause(pollMs);
@@ -103,7 +140,7 @@ export async function createNativeChrome(profile, {
       const deadline = now() + timeoutMs;
       while (now() < deadline) {
         if (await inactive()) return true;
-        if (!hasExited()) await requestClose(child, platform).catch(() => {});
+        if (!hasExited()) await closeChild(child, platform).catch(() => {});
         await pause(pollMs);
       }
       // A launcher exit alone is not proof: another Chrome may still own this directory.

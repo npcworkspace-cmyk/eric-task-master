@@ -1,5 +1,15 @@
 # Agent runtime: real-time operations and Site Skills
 
+## Window focus
+
+Local automation uses stable Chrome with the selected persistent Profile and sandbox, but no visible desktop window by default. It can still read, type, take screenshots and handle approved popups. On Windows, `profiles open` starts ordinary Chrome minimized without requesting activation. Select its taskbar icon yourself. For the Dashboard URL without opening a browser, use `panel --json`.
+
+For a user-requested visible run, choose **before** launch: merge `"showWindow":true` into the input of `ops start`, `ops open` or `ops open-stream`, or use `run JOB.mjs --show-window`. This mode can take focus. A background task cannot reveal its current window in place. If a surprise challenge needs human action, preserve the last receipt and pause; agree on a visible session before releasing or restarting. Never replay an uncertain write. BitBrowser uses the vendor UI and background targets, not this local-only switch. Its own dialogs may activate.
+
+For a local Windows desktop test, run `node scripts/acceptance-window-focus.mjs`. The passive observer checks foreground transitions and keyboard focus for the test browser PID, not typed content.
+
+## Getting started
+
 An Agent defaults to **real-time control**. Asking for data specifies an outcome, not a mode. For “采集搜索结果” use live interaction for filters, changing layouts and conditional steps. Prefer an authorized native export. Verify representative reads before batching only the stable read-only part. A proven routine or a supplied script can still run directly. The Agent interprets the request; users do not choose a mode.
 
 1. `taskmaster ops open URL --goal "inspect catalog" --json` starts a session, navigates and returns the first scene. For a blank start or strict identity scope, use `taskmaster ops start --profile NAME_OR_ID --json`. Use `ops command OP_ID --input @command.json --json` or `ops stream OP_ID --json` (one request and one reply per NDJSON line). `ops schema --json` is available offline.

@@ -1,5 +1,19 @@
 # Changelog
 
+## 5.0.0 - 2026-12-15
+
+**Source-first deployment.** Give a desktop Agent the repository and a goal. Follow [the deployment guide](docs/SOURCE-DEPLOY.md) with Git, Node.js 22+, npm and local stable Chrome. No installer, Release assets, global npm install, MCP registration or compilation required. Verify the candidate with an isolated local site before switching; install the same checkout's Skill for the selected Agent. Existing data and the Manager API keep their own formats. This entry describes source, not a new binary release.
+
+- **Live by default.** Start from the user's question and an authorized URL. Inspect frames, Shadow DOM, menus, dialogs and virtualized rows; rebind stale controls instead of repeating a gesture. A click receipt alone does not prove a business result.
+- **Evidence and learning.** On public sites, inspect passages and source context. Opt in to private Site Skills, review one to three same-origin hops, compare proven shortcuts and repair a changed step. Advice never expands permissions; a different Profile needs independent evidence for public reuse.
+- **Collection without restarting the task.** Verify a sample live, batch 1–40 known pages, retain completed rows when a field fails, then repair on the same tab. Scheduled work respects Profile leases; standalone `.mjs` tasks remain supported.
+- **Local Chrome and BitBrowser.** Separate Profiles can work concurrently. Configure the vendor's loopback API, bind the authorized Profile, preserve proxy and fingerprint settings, and release only windows whose ownership is confirmed.
+- **Long sessions.** Reuse a CLI stream, inspect stage latency, and bound comparison caches. Durable receipts still allow reconciliation after an uncertain effect. No automatic retries of unknown writes.
+
+See [live control and evidence](docs/AGENT-RUNTIME.md) for the command contracts.
+
+**Window focus.** Local automation runs off the desktop by default. Request a visible session up front for manual takeover. On Windows, ordinary Profile windows launch minimized without requesting activation. BitBrowser retains control of its own UI.
+
 ## 3.1.11 - 2026-10-26
 
 - Add a quiet NPC and Media Bridge introduction beneath the Dashboard workspace, with explicit external links, larger readable text and a native, expanded-by-default overview of open-ended browser workflows.

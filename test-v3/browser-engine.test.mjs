@@ -5,7 +5,8 @@ import { chromeLaunchOptions, launchChromeProfile } from '../src/runtime/browser
 test('stable Chrome enables its sandbox without disabling installed extensions', () => {
   const options = chromeLaunchOptions({ timeout: 60_000 });
   assert.equal(options.channel, 'chrome');
-  assert.equal(options.headless, false);
+  assert.equal(options.headless, true);
+  assert.equal(chromeLaunchOptions({ headless: false }).headless, false);
   assert.equal(options.chromiumSandbox, true);
   assert.deepEqual(options.ignoreDefaultArgs, ['--disable-extensions']);
   assert.equal(options.timeout, 60_000);
@@ -21,6 +22,7 @@ test('persistent Chrome receives sandbox configuration and the original Profile 
   assert.equal(await launchChromeProfile(playwright, { userDataDir: 'test-profile' }), context);
   assert.equal(received.directory, 'test-profile');
   assert.equal(received.options.chromiumSandbox, true);
+  assert.equal(received.options.headless, true);
 });
 
 test('sandbox launch failure is surfaced without silently retrying unsandboxed', async () => {

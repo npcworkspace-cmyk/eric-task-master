@@ -65,7 +65,7 @@ test('detached visual frames are not revisited by session cleanup', async () => 
     frame = {
       url: page.url, parentFrame: page.mainFrame,
       frameElement: async () => ({ evaluate: async () => box, dispose: async () => {} }),
-      evaluate: async (_, options) => {
+      evaluate: async (_, options = {}) => {
         if (options.cleanup) cleanups++;
         return { origin: 'null' };
       }

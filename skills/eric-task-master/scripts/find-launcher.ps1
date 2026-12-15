@@ -19,6 +19,16 @@ function Get-TaskMasterInstallations {
   [pscustomobject]@{ recorded = $recorded; locations = $locations; unknown = $unknown }
 }
 
+function Test-TaskMasterSource {
+  param([string]$Root, [string]$Version)
+  $package = Get-Content -LiteralPath ([System.IO.Path]::Combine($Root, 'package.json')) -Encoding UTF8 -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+  return ($package.name -is [string] -and $package.name -ceq 'eric-task-master' -and
+    $package.version -is [string] -and $package.version -cmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$' -and
+    (-not $PSBoundParameters.ContainsKey('Version') -or $package.version -ceq $Version) -and
+    (Test-Path -LiteralPath ([System.IO.Path]::Combine($Root, 'src', 'cli.mjs')) -PathType Leaf -ErrorAction Stop) -and
+    (Test-Path -LiteralPath ([System.IO.Path]::Combine($Root, 'bin', 'taskmaster.cmd')) -PathType Leaf -ErrorAction Stop))
+}
+
 function Get-TaskMasterManager {
   param([int]$Port = 19946)
   if ($Port -lt 1 -or $Port -gt 65535) { return [pscustomobject]@{ state = 'unknown' } }
@@ -41,6 +51,20 @@ function Get-TaskMasterManager {
             (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction Stop)) {
           $launcher = [System.IO.Path]::GetFullPath($candidate)
         }
+      } elseif ([System.IO.Path]::GetFileName($executable) -ieq 'node.exe' -and $executable -match '^[a-z]:[\\/]' -and
+          $process.ProcessId -eq $health.pid -and $health.version -is [string]) {
+        # Only the direct Node invocation used by the source Manager proves its root.
+        # Never use paths from health or a matching substring in another program's arguments.
+        $command = [regex]::Match([string]$process.CommandLine, '^(?:"(?<exe>[^"]+)"|(?<exe>[^"\s]+))\s+(?:"(?<cli>[^"]+)"|(?<cli>[^"\s]+))\s+(?:"serve"|serve)(?:\s|$)')
+        $entry = $command.Groups['cli'].Value
+        if ($command.Success -and $command.Groups['exe'].Value -ieq $executable -and $entry -match '^[a-z]:[\\/]') {
+          $entry = [System.IO.Path]::GetFullPath($entry)
+          $root = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($entry))
+          if ($entry -ieq [System.IO.Path]::Combine($root, 'src', 'cli.mjs') -and
+              (Test-TaskMasterSource -Root $root -Version $health.version)) {
+            $launcher = [System.IO.Path]::Combine($root, 'bin', 'taskmaster.cmd')
+          }
+        }
       }
     } catch { }
     [pscustomobject]@{ state = 'present'; launcher = $launcher; pid = $health.pid; version = $health.version }
@@ -62,7 +86,7 @@ function Get-TaskMasterSharedLocation {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf -ErrorAction Stop)) {
       return [pscustomobject]@{ recorded = $false; unknown = $false }
     }
-    $record = Get-Content -LiteralPath $file -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    $record = Get-Content -LiteralPath $file -Encoding UTF8 -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
     if ($record.version -ne 1 -or ($record.port -isnot [int] -and $record.port -isnot [long]) -or
         $record.port -lt 1 -or $record.port -gt 65535 -or
         -not [System.IO.Path]::IsPathRooted($record.stateDir) -or
@@ -74,8 +98,13 @@ function Get-TaskMasterSharedLocation {
       if ([System.IO.Path]::GetFileName($candidate) -ine 'taskmaster.cmd' -or
           [System.IO.Path]::GetFileName([System.IO.Path]::GetDirectoryName($candidate)) -ine 'bin') { throw 'Invalid selected launcher' }
       $root = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetDirectoryName($candidate))
-      $package = Get-Content -LiteralPath ([System.IO.Path]::Combine($root, 'app', 'package.json')) -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-      if ($package.name -ne 'eric-task-master' -or -not (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction Stop)) {
+      $bundledPackage = [System.IO.Path]::Combine($root, 'app', 'package.json')
+      if (Test-Path -LiteralPath $bundledPackage -PathType Leaf -ErrorAction Stop) {
+        $package = Get-Content -LiteralPath $bundledPackage -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($package.name -ne 'eric-task-master' -or -not (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction Stop)) {
+          throw 'Selected application is missing'
+        }
+      } elseif ($record.launcher -notmatch '^[a-z]:[\\/]' -or -not (Test-TaskMasterSource -Root $root)) {
         throw 'Selected application is missing'
       }
     }

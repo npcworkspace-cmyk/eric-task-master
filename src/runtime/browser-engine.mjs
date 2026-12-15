@@ -5,9 +5,11 @@ function browserError(code, message, cause) {
 export function chromeLaunchOptions(overrides = {}) {
   return {
     channel: 'chrome',
-    headless: false,
+    // Stable Chrome's unified headless mode keeps even site-created popups
+    // off the input desktop. A visible window is an explicit handoff choice.
+    headless: true,
     chromiumSandbox: true,
-    args: ['--start-minimized'],
+    args: [],
     ignoreDefaultArgs: ['--disable-extensions'],
     ...overrides
   };

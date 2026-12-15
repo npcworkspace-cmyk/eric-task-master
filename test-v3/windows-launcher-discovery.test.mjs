@@ -14,11 +14,11 @@ const locator = fileURLToPath(new URL('../skills/eric-task-master/scripts/find-l
 const windowsOnly = { skip: process.platform !== 'win32' };
 const literal = (value) => `'${String(value).replaceAll("'", "''")}'`;
 
-async function powershell(source) {
+async function powershell(source, env = {}) {
   const encoded = Buffer.from(`. ${literal(locator)}\n${source}`, 'utf16le').toString('base64');
   const result = await execute('powershell.exe', [
     '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded
-  ], { windowsHide: true, timeout: 15_000 });
+  ], { windowsHide: true, timeout: 15_000, env: { ...process.env, ...env } });
   return JSON.parse(result.stdout.trim());
 }
 
@@ -56,6 +56,15 @@ async function launcher(root) {
   await mkdir(path.dirname(file), { recursive: true });
   await writeFile(file, '@echo off\r\necho unexpected > "%~dp0unexpected-invocation"\r\nexit /b 99\r\n');
   return file;
+}
+
+async function sourceCheckout(root, name = 'eric-task-master') {
+  const file = await launcher(root);
+  const cli = path.join(root, 'src', 'cli.mjs');
+  await mkdir(path.dirname(cli), { recursive: true });
+  await writeFile(cli, 'throw new Error("unexpected CLI invocation")');
+  await writeFile(path.join(root, 'package.json'), JSON.stringify({ name, version: '5.0.0' }));
+  return { file, cli };
 }
 
 test('registry finds a custom installation before stale PATH and never executes or modifies it', windowsOnly, async (t) => {
@@ -252,6 +261,75 @@ ConvertTo-Json -InputObject @($verified, $wrongVersion, $unreadableProcess) -Dep
   }
   await assert.rejects(access(path.join(path.dirname(current), 'unexpected-invocation')), { code: 'ENOENT' });
   assert.equal(await readFile(executable, 'utf8'), 'fixture runtime must not be executed');
+});
+
+test('source Manager requires direct system Node, absolute cli.mjs serve, matching PID, package and version', windowsOnly, async (t) => {
+  const root = await fixture(t);
+  const current = await sourceCheckout(path.join(root, 'current source'));
+  const other = await sourceCheckout(path.join(root, 'wrong package'), 'another-package');
+  const stale = await launcher(path.join(root, 'stale path'));
+  const args = `"${process.execPath}" "${current.cli}" serve`;
+  const cases = [
+    { command: `${args} --host 127.0.0.1 --port 19946` },
+    { command: args, pid: 456 },
+    { command: args, version: '4.2.1' },
+    { command: args, exe: path.join(root, 'another node', 'node.exe') },
+    { command: `"${process.execPath}" "${other.cli}" serve` },
+    { command: `"${process.execPath}" src/cli.mjs serve` },
+    { command: `"${process.execPath}" other.mjs "${current.cli}" serve` },
+    { command: `"${process.execPath}" "${current.cli}" start` },
+    { command: '' }
+  ];
+  const results = await powershell(`
+function Invoke-RestMethod {
+  [pscustomobject]@{ ok = $true; service = 'eric-task-master'; apiVersion = 3; pid = 123; stateId = 'state_fixture'
+    version = $case.version; launcher = ${literal(stale)} }
+}
+function Get-CimInstance {
+  [pscustomobject]@{ ProcessId = $case.pid; ExecutablePath = $case.exe; CommandLine = $case.command }
+}
+$cases = ConvertFrom-Json ${literal(JSON.stringify(cases.map((c) => ({ pid: 123, version: '5.0.0', exe: process.execPath, ...c }))))}
+$results = @(foreach ($case in $cases) {
+  Find-TaskMasterLauncher -ReadSharedLocation { [pscustomobject]@{ recorded = $false } } -ReadManager { Get-TaskMasterManager } -ReadCommands { @(${literal(stale)}) }
+})
+ConvertTo-Json -InputObject $results -Compress
+`);
+  assert.equal(results.length, cases.length);
+  assert.equal(results[0].source, 'running-manager');
+  assert.equal(await realpath(results[0].launcher), await realpath(current.file));
+  for (const entry of results.slice(1)) {
+    assert.equal(entry.status, 'unresolved');
+    assert.equal(entry.launcher, null);
+    assert.equal(entry.canFreshInstall, false);
+  }
+  await assert.rejects(access(path.join(path.dirname(current.file), 'unexpected-invocation')), { code: 'ENOENT' });
+});
+
+test('shared location validates a stopped source checkout and rejects incomplete or unrelated checkouts', windowsOnly, async (t) => {
+  const root = await fixture(t);
+  const current = await sourceCheckout(path.join(root, 'current source'));
+  const other = await sourceCheckout(path.join(root, 'wrong package'), 'unrelated');
+  const missing = path.join(root, 'missing entry');
+  const incomplete = await launcher(missing);
+  await writeFile(path.join(missing, 'package.json'), JSON.stringify({ name: 'eric-task-master', version: '5.0.0' }));
+  const dir = path.join(root, '.eric-task-master');
+  await mkdir(dir);
+  for (const file of [current.file, other.file, incomplete]) {
+    await writeFile(path.join(dir, 'default-state.json'), JSON.stringify({
+      version: 1, port: 19946, stateDir: root, identityDir: root, launcher: file
+    }));
+    const result = await powershell(`
+Find-TaskMasterLauncher -ReadManager { [pscustomobject]@{ state = 'absent' } } -ReadCommands { @(${literal(current.file)}) } | ConvertTo-Json -Compress
+`, { USERPROFILE: root });
+    if (file === current.file) {
+      assert.equal(result.source, 'shared-location');
+      assert.equal(await realpath(result.launcher), await realpath(current.file));
+    } else {
+      assert.equal(result.status, 'unresolved');
+      assert.equal(result.launcher, null);
+    }
+    assert.equal(result.canFreshInstall, false);
+  }
 });
 
 test('unrelated health and invalid process identifiers cannot select a launcher', windowsOnly, async () => {

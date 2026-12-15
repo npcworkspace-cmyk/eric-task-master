@@ -445,6 +445,7 @@ export async function runTaskWorker(config, {
         return handle.context;
       })() : launchChromeProfile(playwright, config.profile, {
         artifactsDir,
+        headless: !(config.builtin === 'fast-operations' ? config.input?.showWindow === true : config.showWindow === true),
         ...(config.builtin === 'fast-operations' && config.input?.singleSendTransport === true && { serviceWorkers: 'block' })
       });
       return launchPromise;

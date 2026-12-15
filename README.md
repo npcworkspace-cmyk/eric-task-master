@@ -4,151 +4,79 @@
 
 # Eric Task Master
 
-This source tree supports [live Agent control, batch collection, Site Skills and BitBrowser](docs/AGENT-RUNTIME.md) alongside standalone `.mjs` tasks. [Latest](https://github.com/npcworkspace-cmyk/eric-task-master/releases/latest) is a separate packaged build. Use its matching Skill. If `taskmaster --help` does not list `ops`, the installed runtime supports scripts only; copying a newer Skill does not upgrade the runtime.
+**Give your desktop Agent a browser task, a goal and a few limits.** It can work in local Chrome or an authorized BitBrowser Profile, then bring back the evidence and files. No dashboard or manual mode selection required.
 
-**Keep the task running after the Agent leaves the chat.**
+English · [简体中文](README.zh-CN.md) · [Deploy from source](docs/SOURCE-DEPLOY.md) · [Agent guide](docs/AGENT-RUNTIME.md) · [Task Master Skills](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill) · **[NPC Website ↗](https://www.npctech.site/)**
 
-Tell your desktop Agent “Use Task Master to open the catalog and check which items are sold out. Leave inventory unchanged.” Your Agent interprets the request and decides what to do next. Eric Task Master runs the browser locally and returns the page and action receipts. No voice trigger, dashboard or manual mode selection is required.
+## Paste this into your desktop Agent
 
-Codex, Claude Code, WorkBuddy, Hermes, Pi, and any other Agent that can run a local CLI and read JSON can use the same interface.
+> Deploy Eric Task Master from the main branch of https://github.com/npcworkspace-cmyk/eric-task-master following docs/SOURCE-DEPLOY.md. Use source only, install the Skill from the same commit for this Agent, run the checks and report the commit and launcher path. Don't download a Release, build packages or disturb existing tasks and Profiles.
 
-English | [简体中文](README.zh-CN.md) | [Latest Release](https://github.com/npcworkspace-cmyk/eric-task-master/releases/latest) | [Task Master Skills](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill) | **[NPC Website ↗](https://www.npctech.site/)**
+Use a desktop Agent that can run local commands and read JSON, such as Codex, Claude Code, WorkBuddy, Hermes or Pi. It needs read access to the repository, Git, Node.js 22+ with built-in WebSocket, npm and stable Google Chrome. For BitBrowser, enable its local API. Request an upgrade explicitly if you want to replace an older runtime. Installing a Skill alone won’t switch the running service.
+
+## What's new in 5.0
+
+**Keep typing while the Agent works.** Local Chrome runs live tasks and batches without showing a desktop window. Web input and popups stay inside Chrome. Say “show the window for this task” before starting if you need to sign in or take over. On Windows, manually opened Profiles start minimized in the taskbar. BitBrowser owns its window; tasks use background tabs, but the vendor may still activate its UI. [Window and handoff details](docs/AGENT-RUNTIME.md#window-focus)
+
+**Try this task: “Start at the store homepage. List every out-of-stock folding table with its name, color and product link. Don't change inventory.”**
+
+| What happens | How the Agent and Task Master handle it |
+| --- | --- |
+| You don't know the way to the catalog | **Public site exploration.** In local Chrome, start with a homepage and a question. The Agent can choose among links on the current page, then check the returned passages and their sources against the product you asked about. |
+| A popup covers the filter, or every row has a Details button | **Live interaction.** Inspect the obstruction and narrow the search to the right row. Work with authorized cross-origin frames, Shadow DOM, custom dropdowns and virtual tables. Locate controls again when the page changes. |
+| Nothing seems to happen after a click | **Outcome checks.** Specify the expected product and stock text before acting, then read back the right region. A click receipt alone doesn't prove success. If delivery is uncertain, inspect the result instead of clicking twice. |
+| Dozens of product pages look alike | **In-session collection.** Check a sample live, then collect 1–40 known pages per read-only batch. An empty read keeps earlier results. Verify the intended field in the original tab and continue with only the remaining pages. |
+| Next week the store changes its menu | **Site Skills.** Opt into private learning and review same-origin routes of 1–3 clicks. Compare verified paths, test a shortcut or repair one renamed link. Recheck the live page on reuse and withdraw a route that no longer works. |
+| Several Agents are working at once | **Parallel Profiles and BitBrowser.** Separate Profiles can run concurrently, each with one writer. The bridge opens an authorized idle Profile through the official local API without changing its proxy or fingerprint. On stop, it cleans up task tabs and closes only its own verified window if no unrelated tabs have appeared. |
+
+For long sessions, `ops open-stream` keeps one CLI process open across actions. Inspect queue, write and action timings with `ops performance`. Under sustained pressure the background queue admits fewer new jobs without interrupting work already running.
+
+[Explore public sites](docs/AGENT-RUNTIME.md#fast-public-exploration) · [Review or roll back a Site Skill](docs/AGENT-RUNTIME.md#site-skills) · [BitBrowser ownership](docs/AGENT-RUNTIME.md#bitbrowser-window-ownership) · [Long sessions](docs/AGENT-RUNTIME.md#long-sessions)
+
+## Deploy from source
+
+**First, check for the Manager, install only if missing.** If the existing runtime is compatible, preserve its data and install/update only the Agent Skill. If the running Manager's launcher or state location is uncertain, report the conflict. Don't reinstall, migrate data or recreate Profiles. Follow the [source deployment guide](docs/SOURCE-DEPLOY.md).
+
+1. **Get the source.** Use a separate clean checkout of `main` and record its commit. Repeat this in a new directory for each upgrade. Never run `git pull` or `npm ci` in a checkout serving active work.
+2. **Install dependencies and verify.** Run the commands below at the checkout root. The script uses an isolated Chrome Profile to open a local test page, collect two records and verify that the test Profile is released and its Manager exits. Replace the example path with the current Agent's **skills directory** (the parent of `eric-task-master`). If the host doesn't support Skills, omit `--skill-dir` and its argument and read the [Skill from this checkout](skills/eric-task-master/SKILL.md).
+3. **Keep the launcher path.** Use the absolute path returned by deployment: `bin/taskmaster.cmd` on Windows or `bin/taskmaster` on macOS and Linux. In the examples below, `taskmaster` stands for this launcher. No global PATH change is required.
+
+```sh
+npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+node scripts/source-deploy.mjs --skill-dir "/absolute/path/to/skills"
+```
+
+**Upgrades:** Only when the owner explicitly requests an upgrade and the existing tasks and Profiles are idle, follow the guide and add `--upgrade` to the deployment command in the new checkout. Pulling source or copying a Skill alone doesn't switch the live Manager. See [legacy package notes](docs/INSTALLERS.md) for existing packaged installations.
+
+**First use:** Keep your default Profile if you have one. Otherwise, use `taskmaster panel` to create or select one. If sign-in is needed, sign in yourself in that Profile's native Chrome window and close it afterward. Check the identity of any `Recovered profile_<id>` before selection. See [state recovery](docs/STATE-BACKUP-RECOVERY.md).
+
+## Use your imagination
 
 Built by **NPC**, a global PR and brand team with client-side experience—the creators of the Media Bridge media-resource platform and Task Master AI tool.
 
 [Explore NPC ↗](https://www.npctech.site/) · [Media Bridge · media.npctech.site ↗](https://media.npctech.site/)
 
-## Use your imagination
-
-Automated public-data collection and web task execution are only some possibilities. You can also organize information in bulk, compare data across sites, fill forms and update back-office records, download and archive files, manage content and e-commerce workflows, monitor pages, and test browser flows.
-
-Most work you can do on a webpage can be designed as a workflow by the AI Agent you already use, then executed reliably on your own computer with Task Master.
-
-- **Long research and data collection:** search, read, organize, and persist results across many pages without depending on one Agent turn.
-- **Unattended batch work:** keep a bounded script running in the background or overnight with its own pacing, checkpoints, and recovery logic.
-- **Multiple accounts and workspaces:** retain each signed-in session in a separate Chrome Profile and let different Agents use different Profiles concurrently.
-- **Web operations and repetitive workflows:** automate back-office entry, forms, content processes, product work, and account workflows through a task-specific script or Skill.
-- **Monitoring, inspection, and QA:** observe page changes, verify workflows, record exceptions, and make intermediate results available while the task is still running.
-- **Reusable professional capabilities:** package a proven script, domain rules, and result checks as a Skill that other Agents and computers can reuse.
-
-It is designed for web work with a clear objective that needs real Chrome, may run for a long time, and must not lose its results. A new idea can start as a disposable script; a proven workflow can grow into a reusable Skill.
-
-## Why not only use an Agent's built-in browser
-
-Built-in Agent browsers are excellent for immediate interaction, but they are not designed to own long-running, recoverable work with persistent identity. Direct Playwright is flexible, but every Agent then has to rebuild process management, Profiles, progress, output, and cleanup.
-
-Task Master supplies that missing operational layer:
-
-- **The Agent can exit while the job continues:** the local Manager and Worker keep running.
-- **Sign in once and reuse the session:** named Profiles use the computer's stable Chrome and preserve browser state.
-- **Multiple Agents can work without fighting for one window:** different Profiles run concurrently; each Profile has one writer at a time.
-- **Results arrive during execution:** progress and files remain readable even if a task stops before reaching its full target.
-- **Human verification does not destroy the task:** Chrome stays open, the user is notified, and work can resume from the retained session.
-- **Lifecycle cleanup is built in:** stop and delete terminate owned processes, release Profiles, and reclaim stale leases only after old process inactivity is confirmed.
-
-## One foundation, three levels of use
-
-### 1. Manager: the durable execution layer
-
-The Manager owns browser processes, Profile leases, task state, progress, output files, stop, resume, and cleanup. A human sees current work in the local Dashboard; Agents operate the same state through the CLI.
-
-### 2. `.mjs`: the fastest free-form task
-
-Ordinary lookups and interactions use live commands. For custom collection logic, the Agent can also run a small JavaScript file with Playwright, `page.evaluate()`, CDP, HTTP, local files, custom concurrency, pacing, retries, and checkpoints.
-
-### 3. Skill: a reusable professional capability
-
-Once a workflow proves useful, its instructions, task script, business rules, and result checks can become a Skill. Task Master stays general while vertical capabilities evolve independently, so the core never has to absorb every website and business process.
-
-The layers work independently or together: run a small script for a one-off need, use a dedicated Skill for established work, and let both share the same durable execution foundation.
-
-## Platform value
-
-Task Master is intended to be more than a way to control one browser. It is a local task execution platform shared by multiple Agents:
-
-- **One common entry point:** terminal-capable Agents use the same CLI without a host-specific plugin or protocol.
-- **Tasks are independent of conversations:** the Manager owns the job after submission; the originating chat does not need to stay alive.
-- **Capabilities are independent of the core:** business changes update a script or Skill instead of continually expanding the Manager.
-- **Open result files:** outputs remain ordinary files that can be analyzed, audited, transformed, and delivered by other tools.
-- **Less repeated work:** reusing signed-in state, task state, and specialized Skills reduces the time and tokens spent re-reading pages, rebuilding context, and rewriting controllers.
-- **A path from one-off work to scale:** validate with a minimal script, then preserve high-value workflows as Skills and build a personal or team automation library.
-
-The same foundation can support web research, data collection, content and account workflows, e-commerce administration, lead development, page monitoring, browser QA, and other work an Agent can express in JavaScript.
+| Tell your Agent | A useful approach |
+| --- | --- |
+| “Find the return policy in this catalog and cite the source.” | Inspect the page with `ops open`. For a public question in local Chrome, `ops explore` can start from the authorized homepage. |
+| “Get the model and price for these products. I need to be able to check each one.” | Prefer an authorized native export. Otherwise, use `ops collect` for verified fields and retain source URLs and command IDs. |
+| “Check these pages once a day for the next three days.” | Schedule a finite read-only queue with `ops queue-create`. The Manager records the results for the Agent to compare. |
+| “Pick up where we left off.” | Locate the session with `ops handoff` and check the goal, Profile and latest receipt before acting. |
 
 ## How it works
 
 ```text
-Reusable Skill ─┐
-Disposable .mjs ├─> Agent ─> taskmaster CLI ─> local Manager ─> Worker ─> Chrome Profile
-Natural language┘                              │
-                                               └─> progress, events, result files
-
-Human ───────────────────────────────> local Dashboard: task control and Profile management
+Natural language goal + Skill
+           ↓
+Desktop Agent → taskmaster CLI → local Manager → Worker → Chrome / BitBrowser Profile
+                                      ├── progress, receipts and files
+                                      └── optional Dashboard for tasks and Profiles
 ```
 
-Agent-to-Manager communication is a local CLI with machine-readable JSON:
-
-1. `run --detach` submits the script and input, then returns a task ID immediately;
-2. `follow` reads progress, state, and an event cursor;
-3. `files` lists task artifacts, and `files --read` reads a selected result file;
-4. `stop`, `resume`, and `delete` control the task lifecycle.
-
-The Manager binds only to `127.0.0.1`. There is no MCP registration, browser extension, pairing code, or separate controller installation for each Agent.
-
-## Deploy in three steps
-
-### Step 1: check for the Manager, install only if missing
-
-For Windows deployment, first use the Skill's [read-only launcher locator](skills/eric-task-master/scripts/find-launcher.ps1), even when an inherited PATH contains an older launcher. It prefers the verified running Manager, then the selected shared location and installation registration. On macOS/Linux, use the installed or known portable launcher. Verify the absolute launcher with `--help` and retain it for the session. If it works, keep existing Profiles and install/update only the Agent Skill. An unresolved lookup or state-location error requires reporting the evidence, not reinstalling, merging state, or recreating Profiles. See the [installation guide](docs/INSTALLERS.md).
-
-Agents running as the same OS user share one selected Manager and Profile pool by default, regardless of working directory. For a separate data project, explicitly pass `--state-dir ABSOLUTE_DIRECTORY` on every command; it discovers its own port unless `--port` is supplied. Normal startup reuses the Manager without replacing its version. Only an Owner explicitly requesting an idle runtime upgrade uses `manager start --upgrade`. Native install/uninstall refuse an in-use runtime; Skill updates never stop the shared Manager.
-
-Stable Google Chrome is required in either case. Only when no Manager is present, download two files from the [latest GitHub Release](https://github.com/npcworkspace-cmyk/eric-task-master/releases/latest):
-
-1. the Manager installer **or portable ZIP** matching the operating system and CPU;
-2. `eric-task-master-skill-v<VERSION>.zip`.
-
-| Platform | Installer | Portable package |
-| --- | --- | --- |
-| Windows 10/11 x64 | `eric-task-master-v<VERSION>-windows-x64-setup.exe` | `eric-task-master-v<VERSION>-windows-x64-portable.zip` |
-| macOS Apple silicon | `eric-task-master-v<VERSION>-macos-arm64.pkg` | `eric-task-master-v<VERSION>-macos-arm64-portable.zip` |
-| macOS Intel | `eric-task-master-v<VERSION>-macos-x64.pkg` | `eric-task-master-v<VERSION>-macos-x64-portable.zip` |
-| Debian/Ubuntu x64 | `eric-task-master-v<VERSION>-linux-x64.deb` | `eric-task-master-v<VERSION>-linux-x64-portable.zip` |
-| Debian/Ubuntu arm64 | `eric-task-master-v<VERSION>-linux-arm64.deb` | `eric-task-master-v<VERSION>-linux-arm64-portable.zip` |
-
-The package includes Node.js, Playwright, the CLI, local Dashboard, and an on-demand background Manager. Users do not configure Node.js or download a separate Chromium.
-
-If the installer is unavailable, download `eric-task-master-v<VERSION>-<target>-portable.zip` and `SHA256SUMS` from the same Release, verify the archive, and extract it into a permanent directory:
-
-```powershell
-# Windows
-& 'C:\Tools\eric-task-master\bin\taskmaster.cmd' panel
-```
-
-```bash
-# macOS / Linux
-'/absolute/path/eric-task-master/bin/taskmaster' panel
-```
-
-Portable packages need no administrator access or system Node.js. Current Windows and macOS packages are unsigned, so the operating system may ask the user to approve them; a portable ZIP does not bypass SmartScreen or Gatekeeper. See the [installation guide](docs/INSTALLERS.md) for target selection, upgrades, and compatibility details.
-
-### Step 2: prepare the default Profile
-
-Run:
-
-```bash
-taskmaster panel
-```
-
-If a default Profile already exists, keep using it. Otherwise create one in the Dashboard, open its native Chrome window, and sign in. Close the window, then make that Profile the default. Automated tasks reuse the same browser state. Individual sites may still request verification later.
-
-Reinstalling the Manager keeps Profiles in the separate user-state directory. If the Profile registry was lost but its v3 Profile directories remain, Manager 3.1.5+ lists them again as `Recovered profile_<id>` without changing their browser files; select the intended default in the Dashboard. See [state recovery](docs/STATE-BACKUP-RECOVERY.md) for the scope and safety limits.
-
-### Step 3: give the Skill to the Agent
-
-Import `eric-task-master-skill-v<VERSION>.zip` with the Agent's Skill manager. For folder-based installation, extract it first and confirm that `SKILL.md` is at the Skill root. If the Agent has no Skill mechanism, give it this repository and ask it to read `skills/eric-task-master/SKILL.md`.
-
-State the goal and constraints. The Agent can use [live actions and handoff](docs/AGENT-RUNTIME.md), switch to read-only collection in the same session on request, or run a script. Submitted scripts and queues can continue locally without the chat. New decisions require a running Agent.
+- **Decisions:** The Agent interprets limits, chooses actions and verifies outcomes. New decisions require an active Agent. Submitted scripts and scheduled queues can continue without the chat while the local Manager is running.
+- **State:** Agents running as the same OS user share one Manager and Profile pool by default. The Manager binds only to `127.0.0.1`. No MCP registration, browser extension or pairing code is required. For a separate project, pass the same `--state-dir ABSOLUTE_DIRECTORY` on every command.
+- **Cleanup:** The Agent ends a completed live session with `ops stop` and confirms cleanup and Profile release. Preserve sessions that require human takeover or investigation. Files already saved remain available after the task stops.
+- **Scripts:** A proven routine, custom data processing or checkpoint logic can still run as one `.mjs` file with Playwright, CDP, HTTP, local files and custom concurrency. Turn a tested workflow into a reusable Skill when it makes sense.
 
 ## The script path
 
@@ -202,11 +130,11 @@ taskmaster panel
 - The Dashboard shows only current queued, running, waiting, and stopping work. Terminal cards disappear automatically, while records and outputs remain readable through the CLI or available for explicit cleanup.
 - **Clean space** clears idle Profile caches and finished-task temporary scripts. Historical output is a separate opt-in; signed-in state, extension data, and active work are preserved.
 
-## Why it stays maintainable and extensible
+## How scripts and Skills stay portable
 
-- **A thin core:** the Manager owns tasks, processes, Profiles, progress, and results—not website-specific rules.
+- **Site-specific knowledge:** keep business rules in the task or a dedicated Skill. Private Site Skills can suggest verified reading techniques but never grant new permissions.
 - **Clear upgrade boundaries:** application files are stored separately from Profiles, signed-in state, task records, and outputs.
-- **A bundled runtime:** Agents use the Manager's tested browser automation dependencies; they do not install or select a Playwright version themselves.
+- **Locked dependencies:** source deployment uses `npm ci` with the repository lockfile. Scripts import `playwright` directly without choosing a second version.
 - **No script registration:** a new one-off task runs directly and does not become an asset or Task Type to maintain.
 - **Skills evolve separately:** website adapters, domain knowledge, and result validation can be released, replaced, and reused independently.
 - **One cross-platform contract:** Windows, macOS, and Linux use the same CLI and task-file model.
@@ -232,7 +160,7 @@ The Manager control plane binds to local `127.0.0.1`, redacts credentials from M
 
 ## Project principle
 
-> **Receive the task → write the smallest free script → run one CLI command → stream useful results.**
+> **Inspect the live page, verify the result, and automate the repeatable part.**
 
 If a feature cannot make work start faster, run more reliably, or finish more cleanly—but adds a required step before the first browser action—it does not belong in the Manager.
 

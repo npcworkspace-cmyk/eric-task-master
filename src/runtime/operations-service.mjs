@@ -343,6 +343,9 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     if (body.hostAdapter && (!path.isAbsolute(body.hostAdapter.executable || '') || !Array.isArray(body.hostAdapter.args))) throw opsError('INVALID_HOST_ADAPTER', 'Host adapter requires an explicit absolute executable and argument array');
     const budgets = validateBudgets(body.budgets);
     if (body.showCursor !== undefined && typeof body.showCursor !== 'boolean') throw opsError('INVALID_CURSOR_PREFERENCE', 'showCursor must be a boolean');
+    if (body.showWindow !== undefined && (typeof body.showWindow !== 'boolean' || profile.bitProfileId)) {
+      throw opsError('INVALID_WINDOW_PREFERENCE', 'showWindow is a boolean for local Chrome only; BitBrowser manages its own windows');
+    }
     if (body.singleSendTransport !== undefined && typeof body.singleSendTransport !== 'boolean') throw opsError('INVALID_TRANSPORT_POLICY', 'singleSendTransport must be an explicit boolean');
     const operation = { id: operationId(), taskId: null, goal: String(body.goal || '').slice(0, 2000), businessKind: body.businessKind || 'general',
       ...(body.autoLearn && { autoLearn:true }),
@@ -355,6 +358,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       cursorEnabled: body.showCursor ?? selected.mode === 'operations', singleSendTransport: body.singleSendTransport === true,
       identity: body.identity || null, runtimeOptions: { effectPolicy: body.effectPolicy || 'standard', singleSendTransport: body.singleSendTransport === true, businessContext: body.businessContext, commandLimit: body.commandLimit, safetyConditions: body.safetyConditions, ...(body.showCursor === undefined ? {} : { showCursor: body.showCursor }) },
       schedule: validateSchedule(body.schedule), hostAdapter: body.hostAdapter || null, createdAt: timestamp(now), updatedAt: timestamp(now) };
+    if (body.showWindow === true) operation.runtimeOptions.showWindow = true;
     if (shortcutTarget && operation.localExploration && operation.autoLearn && operation.goal.trim() &&
         typeof body.explorationStart==='string' && URL.canParse(body.explorationStart) &&
         authorization.origins.length===1 && authorization.origins[0]===new URL(body.explorationStart).origin) {
@@ -1013,6 +1017,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       return detail === 'compact' ? commandReply(id, record, { detail }) : record;
     }
     if (body.action === 'update') {
+      if (body.showWindow !== undefined) throw opsError('WINDOW_POLICY_IMMUTABLE', 'Window visibility is selected only at operation start');
       if (body.singleSendTransport !== undefined) throw opsError('TRANSPORT_POLICY_IMMUTABLE', 'Transport context policy is selected at operation start, not changed on a running browser');
       if (body.showCursor !== undefined && typeof body.showCursor !== 'boolean') throw opsError('INVALID_CURSOR_PREFERENCE', 'showCursor must be a boolean');
       let cursorTaskId;

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { createNativeChrome, findNativeChrome, nativeChromeCandidates } from '../src/runtime/native-chrome.mjs';
 
@@ -55,14 +56,61 @@ function fixture() {
 
 test('manual Chrome launches directly with the original directory and no automation arguments', async () => {
   const f = fixture();
-  const browser = await createNativeChrome({ userDataDir: f.directory }, f.options);
+  const browser = await createNativeChrome({ userDataDir: f.directory }, { ...f.options, platform: 'linux' });
   await browser.ready();
-  assert.deepEqual(f.spawned, ['/stable/chrome', [`--user-data-dir=${f.directory}`, '--no-first-run', '--new-window', 'about:blank'], {
+  assert.deepEqual(f.spawned, ['/stable/chrome', [`--user-data-dir=${f.directory}`, '--no-first-run', '--start-minimized', '--new-window', 'about:blank'], {
     detached: false, windowsHide: true, stdio: 'ignore', shell: false
   }]);
   assert.doesNotMatch(JSON.stringify(f.spawned), /remote-debugging|enable-automation|no-sandbox|headless/u);
   assert.equal(await browser.close(), true);
   assert.equal(f.closes, 1);
+});
+
+function windowsFixture() {
+  const f = fixture();
+  Object.assign(f.child, { stdin: new PassThrough(), stdout: new PassThrough() });
+  Object.assign(f.options, {
+    platform: 'win32', spawnWindowsHelper: f.options.spawnProcess, spawnProcess: undefined, requestClose: undefined
+  });
+  return f;
+}
+
+test('Windows keeps the hidden supervisor attached and requires the actual browser PID before readiness', async () => {
+  const f = windowsFixture();
+  const browser = await createNativeChrome({ userDataDir: f.directory }, f.options);
+  const [program, args, options] = f.spawned;
+  assert.equal(program, 'powershell.exe');
+  assert.equal(path.basename(args.at(-1)), 'native-chrome-windows.ps1');
+  assert.deepEqual(options, { detached: false, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], shell: false });
+  assert.ok(!args.includes(f.directory));
+  const { command } = JSON.parse(f.child.stdin.read());
+  assert.equal(command, '"/stable/chrome" "--user-data-dir=' + f.directory + '" "--no-first-run" "--new-window" "about:blank"');
+  assert.equal(browser.pid, undefined);
+  await assert.rejects(browser.ready({ timeoutMs: 3 }), { code: 'CHROME_LAUNCH_FAILED' });
+  f.child.stdout.write('12233\r\n');
+  await browser.ready();
+  assert.equal(browser.pid, 12233);
+  assert.notEqual(browser.pid, f.child.pid);
+  assert.equal(await browser.close({ timeoutMs: 3 }), false);
+  assert.equal(f.child.stdin.writableEnded, true);
+  f.exit();
+  assert.equal(await browser.close({ timeoutMs: 3 }), false, 'supervisor exit cannot prove Profile inactivity');
+  f.usage = 'inactive';
+  assert.equal(await browser.close(), true);
+});
+
+test('Windows cannot mistake a failed or cancelled supervisor launch for active Chrome', async () => {
+  const f = windowsFixture();
+  const browser = await createNativeChrome({ userDataDir: f.directory }, f.options);
+  f.child.stdout.write('invalid\n');
+  const controller = new AbortController();
+  controller.abort(new Error('cancelled'));
+  await assert.rejects(browser.ready({ signal: controller.signal }), /cancelled/u);
+  f.child.emit('error', new Error('helper unavailable'));
+  await assert.rejects(browser.ready(), { code: 'CHROME_LAUNCH_FAILED' });
+  assert.equal(browser.pid, undefined);
+  assert.equal(await browser.close({ timeoutMs: 3 }), false);
+  assert.equal(f.child.stdin.writableEnded, false, 'never signal an exited launcher');
 });
 
 test('pre-existing or unobservable Profile usage never spawns another Chrome', async () => {

@@ -1,18 +1,20 @@
 {
   "name": "eric-task-master",
-  "version": "3.1.11",
-  "description": "A local, durable Chrome task runner for AI agents: write one script, run one command, stream results.",
+  "version": "5.0.0",
+  "description": "Source-first browser automation for desktop agents: live control, verified Site Skills, batch collection and BitBrowser.",
   "license": "MIT",
   "type": "module",
   "private": true,
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "bin": {
     "taskmaster": "./src/cli.mjs"
   },
   "scripts": {
     "start": "node src/cli.mjs manager foreground",
+    "deploy:source": "node scripts/source-deploy.mjs",
+    "check:source": "node scripts/source-smoke.mjs",
     "acceptance": "node scripts/acceptance.mjs",
     "acceptance:dashboard": "node scripts/dashboard-acceptance.mjs",
     "build:bundle": "node scripts/build/build-bundle.mjs",

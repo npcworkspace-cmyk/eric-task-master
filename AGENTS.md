@@ -1,5 +1,7 @@
 # Repository instructions
 
+For a **deployment or upgrade** request, follow [docs/SOURCE-DEPLOY.md](docs/SOURCE-DEPLOY.md) from the authorized main checkout. Default to source, not installers or Release archives. Use a separate clean checkout for upgrades; never run npm ci on a live runtime. Do not stop shared work to install a Skill.
+
 Keep the stable script path:
 
 > Receive the task, write the smallest free `.mjs`, run one CLI command, stream results.
@@ -23,4 +25,4 @@ Keep the stable script path:
 - Any new required pre-run step needs explicit product justification.
 - Add a regression test for every bug fix.
 - Run `npm run check` before commit.
-- Use SemVer; the public “3.00” release is `3.0.0`.
+- Use SemVer; 5.0 is `5.0.0`. Source deployment does not imply publishing a Release.

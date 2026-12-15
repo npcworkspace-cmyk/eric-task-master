@@ -324,7 +324,7 @@ test('restart of an idle session permits explicit resume while uncertain effects
   const { service, stateDir, taskService, profileStore, input, tasks } = await setup(t);
   const safetyConditions = { loginExpired: { target: { selector: '#login-expired' }, state: 'visible' } };
   const businessContext = { currency: { selector: '#currency', expected: 'USD' } };
-  const idle = await service.start({ ...input, safetyConditions, businessContext, commandLimit: 2, showCursor: false }); tasks.get(idle.taskId).state = 'stopped';
+  const idle = await service.start({ ...input, safetyConditions, businessContext, commandLimit: 2, showCursor: false, showWindow: true }); tasks.get(idle.taskId).state = 'stopped';
   assert.deepEqual(idle.task.input.safetyConditions, safetyConditions);
   await service.close();
   const recovered = await createOperationsService({ stateDir, taskService, profileStore, tickMs: 60000 });
@@ -335,6 +335,7 @@ test('restart of an idle session permits explicit resume while uncertain effects
   assert.notEqual(resumed.taskId, idle.taskId); assert.equal(resumed.task.input.reconcileRequired, false);
   assert.deepEqual(resumed.task.input.safetyConditions, safetyConditions); assert.deepEqual(resumed.task.input.businessContext, businessContext); assert.equal(resumed.task.input.commandLimit, 2);
   assert.equal(resumed.task.input.showCursor, false); assert.equal(resumed.cursorEnabled, false);
+  assert.equal(resumed.task.input.showWindow, true);
   assert.equal(resumed.mode, 'operations'); assert.equal(resumed.status, 'running');
   await recovered.durable(resumed.taskId, 'command-result', { commandId: resumed.pending, status: 'confirmed' });
   tasks.get(resumed.taskId).state = 'waiting';
@@ -521,6 +522,9 @@ test('budget snapshot recheck cannot overwrite a concurrent terminal stop or rev
 test('operation cursor defaults follow modes; explicit toggles persist without changing takeover or authority', async (t) => {
   const { service, input, controls, tasks } = await setup(t);
   const operations = await service.start(input); assert.equal(operations.cursorEnabled, true); assert.equal(operations.task.input.showCursor, true);
+  assert.notEqual(operations.task.input.showWindow, true);
+  await assert.rejects(service.start({ ...input, showWindow: 'true' }), { code: 'INVALID_WINDOW_PREFERENCE' });
+  await assert.rejects(service.action(operations.id, { action: 'update', showWindow: true }), { code: 'WINDOW_POLICY_IMMUTABLE' });
   const batch = await service.start({ ...input, mode: 'batch' }); assert.equal(batch.cursorEnabled, false); assert.equal(batch.task.input.showCursor, false);
   tasks.get(batch.taskId).state = 'waiting';
   await service.action(batch.id, { action: 'resume', mode: 'operations' }); assert.equal((await service.get(batch.id)).cursorEnabled, true, 'Mode default changes only when there is no explicit cursor preference');

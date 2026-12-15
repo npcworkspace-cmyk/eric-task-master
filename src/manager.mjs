@@ -4,6 +4,7 @@ import { access, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { API_VERSION, DEFAULT_HOST, DEFAULT_PORT, VERSION } from './contracts.mjs';
+import { runtimeLocation, runtimeDigest } from './lib/runtime-identity.mjs';
 import { HttpError, readJson, sendJson, serveStatic } from './lib/http-utils.mjs';
 import { JsonStore, JsonStoreConflictError } from './lib/json-store.mjs';
 import { ManagerLock } from './lib/manager-lock.mjs';
@@ -129,6 +130,7 @@ export async function createManager({
   const resolvedIdentityDir = path.resolve(identityDir);
   if (!['shared', 'project'].includes(scope)) throw new TypeError('Manager scope must be shared or project');
   await assertStateOutsideApplication(resolvedDataDir);
+  const runtimeHash = await runtimeDigest();
   await mkdir(resolvedDataDir, { recursive: true, mode: 0o700 });
   const managerLock = new ManagerLock(path.join(resolvedDataDir, '.manager.lock'));
   await managerLock.acquire();
@@ -343,6 +345,7 @@ export async function createManager({
             ok: true,
             service: 'eric-task-master',
             version: VERSION,
+            runtimeLocation, runtimeHash,
             apiVersion: API_VERSION,
             capabilities: ['task.request-key', 'manager.idle-stop', 'manager.state-recovery',
               'manager.state-location', 'manager.owner-proof', 'verification.notifications',

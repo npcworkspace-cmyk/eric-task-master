@@ -2,11 +2,12 @@
 import { spawn } from 'node:child_process';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
-import { access, appendFile, mkdir, open, readFile, realpath } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { API_VERSION, DEFAULT_HOST, DEFAULT_PORT, PROFILE_ACTION_TIMEOUT_MS, TERMINAL_TASK_STATES, VERSION } from './contracts.mjs';
 import { isProcessAlive } from './lib/process-tree.mjs';
+import { runtimeLocation, runtimeDigest } from './lib/runtime-identity.mjs';
 import { ManagerLock } from './lib/manager-lock.mjs';
 import { consolidateLegacySharedState } from './lib/state-upgrade.mjs';
 import { managerOwnershipProof, managerRecoveryProof, managerStateId, readManagerConfig } from './lib/manager-state.mjs';
@@ -20,7 +21,9 @@ const CLI_PATH = fileURLToPath(import.meta.url);
 const HELP = `Eric Task Master ${VERSION}
 
 Fast path:
-  taskmaster run JOB.mjs [--profile NAME_OR_ID] [--input JSON_OR_@FILE] [--label TEXT] [--request-key KEY] [--detach]
+  taskmaster run JOB.mjs [--profile NAME_OR_ID] [--input JSON_OR_@FILE] [--label TEXT] [--request-key KEY] [--detach] [--show-window]
+  Local Chrome runs without a desktop window by default. For manual handoff opt in at start:
+  scripts: --show-window; ops open/start/open-stream: --input '{"showWindow":true}'. BitBrowser manages its own UI.
 
 Tasks:
   taskmaster follow TASK_ID [--after SEQUENCE] [--wait-ms 0..60000]
@@ -398,13 +401,22 @@ async function rememberSharedState(config, manager) {
   if (!manager.stateDirectoryId) {
     await requestJson(config, '/v1/status', { token: await readToken(config) });
   }
-  let launcher = null;
-  const candidate = path.resolve(path.dirname(CLI_PATH), '..', '..', 'bin',
-    process.platform === 'win32' ? 'taskmaster.cmd' : 'taskmaster');
-  try {
-    await access(candidate);
-    launcher = await realpath(candidate);
-  } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  // A client that reused a different Manager is not its launcher.
+  let launcher;
+  const root = path.resolve(path.dirname(CLI_PATH), '..');
+  const bin = process.platform === 'win32' ? 'taskmaster.cmd' : 'taskmaster';
+  if (manager.runtimeLocation === runtimeLocation) {
+    const source = path.join(root, 'bin', bin);
+    const bundled = path.join(path.dirname(root), 'bin', bin);
+    const candidate = path.basename(root) === 'app' && path.dirname(process.execPath) === path.join(path.dirname(root), 'runtime')
+      ? bundled : source;
+    launcher = await realpath(candidate).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+  } else {
+    launcher = (await readDefaultStateLocation(config.environment))?.launcher;
+  }
   const credentials = await readManagerCredentials(config);
   await rememberDefaultStateLocation({
     stateDir: credentials.stateDirEffective, identityDir: config.identityDir || config.stateDir,
@@ -657,7 +669,9 @@ export async function ensureManager(config, { startManager = startBackgroundMana
       'Finish or stop the existing work, stop the Manager with its compatible CLI, then run manager start.'
     );
   }
-  if (!maintainVersion || current.version === VERSION) {
+  const sameVersion = current.version === VERSION;
+  if (!maintainVersion || sameVersion && (!current.runtimeLocation ||
+      current.runtimeLocation === runtimeLocation && current.runtimeHash === await runtimeDigest())) {
     await rememberSharedState(config, current);
     return current;
   }
@@ -850,12 +864,16 @@ async function runCommand(args, options, json) {
         name: '--timeout', minimum: 1_000, maximum: 30 * 24 * 60 * 60_000
       });
   const outputBudget = parseOutputBudgetOptions(options);
+  if (options['show-window'] !== undefined && options['show-window'] !== true) {
+    throw cliError('INVALID_WINDOW_PREFERENCE', 'Use --show-window without a value for a visible script task');
+  }
   const requestKey = options['request-key'];
   if (requestKey !== undefined && (typeof requestKey !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/u.test(requestKey))) {
     throw cliError('INVALID_REQUEST_KEY', '--request-key requires 1-160 letters, digits, dots, underscores, colons or hyphens, starting with a letter or digit');
   }
   const body = {
     modulePath,
+    ...(options['show-window'] === true && { showWindow: true }),
     ...(options.profile ? { profileId: options.profile } : {}),
     ...(options.label ? { label: options.label } : {}),
     input: await parseJsonInput(options.input),
@@ -1199,7 +1217,7 @@ async function main() {
     return serveCommand(await settings(options, { serving: true }), json);
   }
   if (command === 'run') {
-    assertAllowedOptions(options, ['detach', 'input', 'label', 'max-bytes', 'max-entries', 'max-files', 'profile', 'request-key', 'timeout']);
+    assertAllowedOptions(options, ['detach', 'input', 'label', 'max-bytes', 'max-entries', 'max-files', 'profile', 'request-key', 'timeout', 'show-window']);
     return runCommand(args, options, json);
   }
   if (command === 'ops' || command === 'sites') {

@@ -118,9 +118,18 @@ test('real cross-origin nested visual capture maps native input and rejects stal
   const beforeScroll = await take();
   await leaf.evaluate(() => scrollTo(0, 30));
   await assert.rejects(tools.resolvePoint(page, makePoint(beforeScroll)), { code: 'STALE_CAPTURE' });
-  await leaf.evaluate(() => scrollTo(0, 0));
+  await leaf.evaluate(() => {
+    scrollTo(0, 0);
+    const raf = window.requestAnimationFrame;
+    window.requestAnimationFrame = callback => {
+      window.requestAnimationFrame = raf;
+      window.captureFlushed = !document.adoptedStyleSheets.length;
+      return raf.call(window, callback);
+    };
+  });
 
   const beforePrivateOwner = await take();
+  assert.equal(await leaf.evaluate(() => window.captureFlushed), true, 'flush the leaf before masking');
   await page.locator('body').evaluate(node => { node.setAttribute('data-private', ''); });
   await assert.rejects(take(), { code: 'CAPTURE_FRAME_UNSUPPORTED' });
   await assert.rejects(tools.resolvePoint(page, makePoint(beforePrivateOwner)), { code: 'CAPTURE_TARGET_MISMATCH' });
