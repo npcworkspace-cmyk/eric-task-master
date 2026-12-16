@@ -2,6 +2,8 @@
 
 Use only for setup, an explicit upgrade or a launcher problem. Follow `docs/SOURCE-DEPLOY.md` from the same trusted [official main checkout](https://github.com/npcworkspace-cmyk/eric-task-master). Use source, not an installer, Release archive or build. Never edit another user's state, Agent settings, PATH or registry.
 
+For a new Agent or Skill update, locate the existing application and install/update only this Skill. Never stop the shared Manager to install or update an Agent Skill. Preserve explicit `--state-dir ABSOLUTE_DIRECTORY` and `--port`.
+
 ## Find the existing runtime
 
 When onboarding an Agent or if the expected launcher fails, identify the selected installation. On Windows use the bundled read-only locator (replace `<SKILL_ROOT>` with this Skill folder; optionally add `-PortableRoot 'KNOWN_EXTRACTION'`):
@@ -15,7 +17,7 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '<SKILL_
 - `absent`: a fresh install still requires an installation request. A broken launcher, unknown owner, permission or state error is **not** absence.
 - On macOS/Linux check the selected launcher in `~/.eric-task-master/default-state.json` before PATH, then known source or package paths (macOS `/usr/local/bin/taskmaster`; Linux `/usr/bin/taskmaster`).
 
-When comparing installations check the required commands in `--help` (e.g. `ops explore`, `ops open-stream`, `sites …|review`) and, when live, `manager status --json` for the matching runtime and scope. Neither a version string nor `ops open` proves compatibility. Prefer a matching Skill for an existing compatible runtime. If the commit or capabilities differ, report the mismatch and offer a matching Skill or an explicit idle Owner upgrade. Never stop shared tasks to add an Agent.
+When comparing installations check the required commands in `help all` (e.g. `open`, `see`, `do`, `close`, `ops explore`, `ops open-stream`, `sites …|review`) and, when live, `manager status --json` for the matching runtime and scope. Neither a version string nor `ops open` proves compatibility. Prefer a matching Skill for an existing compatible runtime. If the commit or capabilities differ, report the mismatch and offer a matching Skill or an explicit idle Owner upgrade. Never stop shared tasks to add an Agent.
 
 ## Deploy from source
 

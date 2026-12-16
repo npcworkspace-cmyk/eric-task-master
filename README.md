@@ -14,11 +14,28 @@ English · [简体中文](README.zh-CN.md) · [Deploy from source](docs/SOURCE-D
 
 Use a desktop Agent that can run local commands and read JSON, such as Codex, Claude Code, WorkBuddy, Hermes or Pi. It needs read access to the repository, Git, Node.js 22+ with built-in WebSocket, npm and stable Google Chrome. For BitBrowser, enable its local API. Request an upgrade explicitly if you want to replace an older runtime. Installing a Skill alone won’t switch the running service.
 
-## What's new in 6.0
+## One browser session
 
-**See what a page can do as it opens.** The [Site Operation Map](docs/SITE-OPERATION-MAP.md) connects visited states, field dependencies, blockers and verified outcomes. Hand several clear steps to the Manager together; resolve competing choices only when needed. Page changes require fresh checks. A click alone is not proof.
+**The Agent decides. Task Master shows the page and performs the requested actions.** Use the authorized URL, the `id` returned by `open` and an actual element `ref` from the current page. The first receipt already includes the page; use `see` only for a closer look or a refresh.
 
-For a public fare preview, use `ops begin` to open and probe, `ops execute` to run a checked plan against the current labels and `ops map` to inspect progress. Cross-task hints require private learning opt-in. The map does not crawl a site, grant permission or replace receipts.
+```sh
+taskmaster open URL
+taskmaster do OP_ID read REF
+taskmaster see OP_ID find TEXT
+taskmaster close OP_ID
+```
+
+Read `id`, `state` and `items` at the top level. `ready` is not proof of success: check `result.actions`. Read up to 16 visible fields together with `taskmaster do OP_ID read r2 r4`. On a lost response, `taskmaster see OP_ID receipt COMMAND_ID` retrieves the original receipt without repeating the action.
+
+**Filter a catalog in one request.** Suppose a local filter is `r3`, its apply button `r5` and a visible result count `r7`. Use the actual refs. Narrow the view with `taskmaster see OP_ID probe Filter Results` if needed.
+
+```sh
+echo '[["fill","r3","Desk"],["click","r5"],["read","r7","changed"]]' | taskmaster do OP_ID --input -
+```
+
+The Worker samples the count before clicking and waits for stable, different text on that same node. Check the text against the goal. If the count can stay the same, verify a specific result instead. Group up to 16 inspected, reversible public gestures. Stop on uncertainty; never replay the group. Consent, submissions and writes require separate authorization and guarded commands. See `taskmaster do --help` or the [Agent guide](docs/AGENT-RUNTIME.md) for page lists and streaming in the same session.
+
+The [Site Operation Map](docs/SITE-OPERATION-MAP.md) tracks visited states, dependencies and changes. Inspect it with `ops map` if needed. Cross-task learning is opt-in. Neither a hint nor a successful click proves the user's goal.
 
 **One installation for your desktop Agents.** Add another Agent's Skill while tasks keep running. Request the latest source explicitly and Task Master checks GitHub `main`, tests live control and collection in isolated Chrome, and switches only when idle. See stage timings and migration progress while keeping the original data.
 
@@ -35,7 +52,7 @@ For a public fare preview, use `ops begin` to open and probe, `ops execute` to r
 | Next week the store changes its menu | **Site Skills.** Opt into private learning and review same-origin routes of 1–3 clicks. Compare verified paths, test a shortcut or repair one renamed link. Recheck the live page on reuse and withdraw a route that no longer works. |
 | Several Agents are working at once | **Parallel Profiles and BitBrowser.** Separate Profiles can run concurrently, each with one writer. The bridge opens an authorized idle Profile through the official local API without changing its proxy or fingerprint. On stop, it cleans up task tabs and closes only its own verified window if no unrelated tabs have appeared. |
 
-For long sessions, `ops open-stream` keeps one CLI process open across actions. Inspect queue, write and action timings with `ops performance`. Under sustained pressure the background queue admits fewer new jobs without interrupting work already running.
+For longer visits, `open URL --stream` or `do OP_ID --stream` keeps a CLI process open. Read each reply before sending the next line. Closing the pipe does not close the browser session. [Command reference](docs/AGENT-RUNTIME.md#getting-started)
 
 [Explore public sites](docs/AGENT-RUNTIME.md#fast-public-exploration) · [Review or roll back a Site Skill](docs/AGENT-RUNTIME.md#site-skills) · [BitBrowser ownership](docs/AGENT-RUNTIME.md#bitbrowser-window-ownership) · [Long sessions](docs/AGENT-RUNTIME.md#long-sessions)
 
@@ -63,8 +80,8 @@ Built by **NPC**, a global PR and brand team with client-side experience—the c
 
 | Tell your Agent | A useful approach |
 | --- | --- |
-| “Find the return policy in this catalog and cite the source.” | Inspect the page with `ops open`. For a public question in local Chrome, `ops explore` can start from the authorized homepage. |
-| “Get the model and price for these products. I need to be able to check each one.” | Prefer an authorized native export. Otherwise, use `ops collect` for verified fields and retain source URLs and command IDs. |
+| “Find the return policy in this catalog and cite the source.” | Open the catalog, check the current links and read the relevant section. Keep the source URL. |
+| “Get the model and price for these products. I need to be able to check each one.” | Prefer an authorized native export. Otherwise verify a sample, then pass the remaining pages to `do OP_ID --input '@pages.json'` in the same session. |
 | “Check these pages once a day for the next three days.” | Schedule a finite read-only queue with `ops queue-create`. The Manager records the results for the Agent to compare. |
 | “Pick up where we left off.” | Locate the session with `ops handoff` and check the goal, Profile and latest receipt before acting. |
 
@@ -80,51 +97,8 @@ Desktop Agent → taskmaster CLI → local Manager → Worker → Chrome / BitBr
 
 - **Decisions:** The Agent interprets limits, chooses actions and verifies outcomes. New decisions require an active Agent. Submitted scripts and scheduled queues can continue without the chat while the local Manager is running.
 - **State:** Agents running as the same OS user share one Manager and Profile pool by default. The Manager binds only to `127.0.0.1`. No MCP registration, browser extension or pairing code is required. For a separate project, pass the same `--state-dir ABSOLUTE_DIRECTORY` on every command.
-- **Cleanup:** The Agent ends a completed live session with `ops stop` and confirms cleanup and Profile release. Preserve sessions that require human takeover or investigation. Files already saved remain available after the task stops.
-- **Scripts:** A proven routine, custom data processing or checkpoint logic can still run as one `.mjs` file with Playwright, CDP, HTTP, local files and custom concurrency. Turn a tested workflow into a reusable Skill when it makes sense.
-
-## The script path
-
-```bash
-taskmaster run ./job.mjs --input '@./input.json' --detach --json
-taskmaster panel --json
-taskmaster follow TASK_ID --wait-ms 60000 --json
-taskmaster files TASK_ID --json
-```
-
-The first `follow` call needs no cursor. On later calls, continue with the returned `after` value: `taskmaster follow TASK_ID --after AFTER --wait-ms 60000 --json`. Omit `--profile` to use the default Profile selected in the Dashboard. `run` starts the Manager in the background when needed. Every command supports `--json`, giving different Agents the same stable interface.
-
-`panel --json` returns the fixed Dashboard link without opening a browser. Reuse that link across tasks; use `taskmaster panel` only to explicitly open the panel. Task browser windows close when their task ends; a manually opened Dashboard stays open.
-
-Minimal task:
-
-```js
-export async function run({ page, input, outputDir, progress, signal }) {
-  await page.goto(input.url, { waitUntil: 'domcontentloaded' });
-  const title = await page.title();
-  await progress({ current: 1, total: 1, message: 'Collected title' });
-  return { title, outputDir, aborted: signal.aborted };
-}
-```
-
-Only the submitted `.mjs` entry is frozen. Keep it self-contained: use Node.js built-ins, bare `playwright`, task `input`, absolute paths, or `outputDir`. Relative sibling imports and resources beside the source entry are not copied automatically.
-
-## Essential commands
-
-```bash
-taskmaster status --json
-taskmaster profiles list --json
-taskmaster profiles create NAME --json
-taskmaster profiles default NAME_OR_ID --json
-taskmaster run ./job.mjs --input '@./input.json' --detach --json
-taskmaster follow TASK_ID --wait-ms 60000 --json
-taskmaster files TASK_ID --json
-taskmaster files TASK_ID --read RELATIVE_PATH --json
-taskmaster stop TASK_ID --json
-taskmaster resume TASK_ID --json
-taskmaster delete TASK_ID --json
-taskmaster panel
-```
+- **Cleanup:** End completed sessions with `close OP_ID`. Confirm cleanup and Profile release. Preserve sessions needing human takeover or investigation. Saved files remain available.
+- **Existing routines:** A supplied, trusted local Chrome script can still run via `taskmaster run ./job.mjs`. It starts a separate task; do not rewrite a page interaction as a script to get past a blocker. [Script reference](skills/eric-task-master/references/scripts.md)
 
 ## Long work, verification, and results
 

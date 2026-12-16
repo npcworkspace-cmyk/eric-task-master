@@ -1,26 +1,40 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
-import { request as httpRequest } from 'node:http';
 import { appendFile, mkdir, open, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { API_VERSION, DEFAULT_HOST, DEFAULT_PORT, PROFILE_ACTION_TIMEOUT_MS, TERMINAL_TASK_STATES, VERSION } from './contracts.mjs';
-import { isProcessAlive } from './lib/process-tree.mjs';
-import { runtimeLocation, runtimeDigest } from './lib/runtime-identity.mjs';
-import { ManagerLock } from './lib/manager-lock.mjs';
-import { consolidateLegacySharedState } from './lib/state-upgrade.mjs';
-import { managerOwnershipProof, managerRecoveryProof, managerStateId, readManagerConfig } from './lib/manager-state.mjs';
-import {
-  chooseDefaultState, defaultDataDirectory, projectStateEnvironment, readDefaultStateLocation, readStateEndpoint,
-  rememberDefaultStateLocation, stateEnvironment, writeStateEndpoint
-} from './lib/state-directory.mjs';
 import { redactSensitiveText, redactSensitiveValue } from './lib/redaction.mjs';
 
 const CLI_PATH = fileURLToPath(import.meta.url);
+const DIRECT = ['open', 'see', 'do', 'close'];
 const HELP = `Eric Task Master ${VERSION}
 
-Fast path:
+  taskmaster open URL [--profile NAME_OR_ID]
+  taskmaster see OP_ID [find TEXT]
+  taskmaster do OP_ID click REF | fill REF VALUE | read REF
+  taskmaster close OP_ID
+
+Use the returned id and current items[].ref. Continue only when state=ready.
+Check result.actions. Never replay an uncertain action. Close when done.
+More: taskmaster see --help | taskmaster do --help
+Scripts, taskmaster manager foreground and advanced commands: taskmaster help all
+panel --json returns its URL without opening a browser.`;
+
+const ADVANCED_HELP = `Eric Task Master ${VERSION}
+
+One browser session (compact JSON; use the returned id and current refs):
+  taskmaster open URL [--profile NAME_OR_ID] [--stream] [--goal TEXT] [--input JSON_OR_@FILE]
+  taskmaster see OP_ID [REF | find TEXT | probe TERM ... | links | frames | tabs | --image | --input OBSERVATION_JSON]
+  taskmaster do OP_ID click REF | fill REF VALUE | read REF
+  taskmaster do OP_ID --input JSON_OR_@FILE_OR_- | --stream
+  taskmaster close OP_ID
+  --detail full returns the original receipt. Only continue when the compact state is ready.
+  Short gestures declare authorized local browsing only, never consent or submission.
+  Send one action or an array of up to 16 together. Use full guarded commands for effects.
+  See taskmaster do --help for gestures, verified reads and page lists.
+  --stream accepts one JSON request per line. Stop on interruption; EOF does not close.
+
+Existing script:
   taskmaster run JOB.mjs [--profile NAME_OR_ID] [--input JSON_OR_@FILE] [--label TEXT] [--request-key KEY] [--detach] [--show-window]
   Local Chrome runs without a desktop window by default. For manual handoff opt in at start:
   scripts: --show-window; ops open/start/open-stream: --input '{"showWindow":true}'. BitBrowser manages its own UI.
@@ -74,8 +88,7 @@ Data is independent of the application and Agent host. Defaults share one select
 --state-dir DIR isolates a project and discovers its own port unless --port is supplied.
 follow --wait-ms returns current state and an after cursor when the wait expires.`;
 
-function parseArgs(argv) {
-  const positionals = [];
+function parseArgs(argv, positionals) {
   const options = {};
   for (let index = 0; index < argv.length; index += 1) {
     const value = argv[index];
@@ -84,11 +97,13 @@ function parseArgs(argv) {
       continue;
     }
     const equals = value.indexOf('=');
+    const key = value.slice(2, equals > 2 ? equals : undefined);
+    if (Object.hasOwn(options, key) && ['profile','input','port','state-dir','host'].includes(key))
+      throw cliError('DUPLICATE_OPTION', 'Supply --' + key + ' only once');
     if (equals > 2) {
-      options[value.slice(2, equals)] = value.slice(equals + 1);
+      options[key] = value.slice(equals + 1);
       continue;
     }
-    const key = value.slice(2);
     const next = argv[index + 1];
     // A global JSON flag can precede a command. Only consume explicit
     // boolean values for it; leave positional commands and IDs intact.
@@ -101,7 +116,7 @@ function parseArgs(argv) {
       options[key] = true;
     }
   }
-  return { positionals, options };
+  return options;
 }
 
 const COMMON_OPTIONS = Object.freeze(['help', 'host', 'json', 'port', 'state-dir']);
@@ -172,9 +187,20 @@ export function parseOutputBudgetOptions(options = {}) {
   };
 }
 
+// Help, schema and rejected gestures need neither state discovery nor a Manager.
+async function liveEndpoint(stateDir) {
+  const { readStateEndpoint } = await import('./lib/state-directory.mjs');
+  const endpoint = await readStateEndpoint(stateDir);
+  if (!endpoint) return null;
+  const { isProcessAlive } = await import('./lib/process-tree.mjs');
+  return isProcessAlive(endpoint.pid) ? endpoint : null;
+}
+
 async function settings(options = {}, { serving = false } = {}) {
   const host = options.host || process.env.ERIC_TASK_MASTER_HOST || DEFAULT_HOST;
   if (host !== DEFAULT_HOST) throw cliError('LOOPBACK_REQUIRED', `Manager must use ${DEFAULT_HOST}`);
+  const { stateEnvironment, readDefaultStateLocation, defaultDataDirectory, projectStateEnvironment } =
+    await import('./lib/state-directory.mjs');
   const explicitState = Boolean(options['state-dir'] || process.env.ERIC_TASK_MASTER_HOME);
   const shared = options.shared === true || !explicitState;
   const environment = stateEnvironment();
@@ -191,10 +217,7 @@ async function settings(options = {}, { serving = false } = {}) {
     options.port ?? process.env.ERIC_TASK_MASTER_PORT ?? location?.port ?? DEFAULT_PORT,
     { name: '--port', minimum: serving ? 0 : 1, maximum: 65_535 }
   );
-  if (autoPort) {
-    const endpoint = await readStateEndpoint(stateDir);
-    if (endpoint && isProcessAlive(endpoint.pid)) port = endpoint.port;
-  }
+  if (autoPort) port = (await liveEndpoint(stateDir))?.port ?? 0;
   return {
     host, port, stateDir, baseUrl: `http://${host}:${port}`,
     shared, autoPort, discoverDefault: shared && !explicitState, environment,
@@ -216,6 +239,7 @@ function emit(value, json = false) {
 }
 
 async function requestJson(config, pathname, { method = 'GET', body, token, timeoutMs = 30_000, refreshAuth = true, healthNonce } = {}) {
+  const { request: httpRequest } = await import('node:http');
   let response;
   let source;
   const signal = AbortSignal.timeout(timeoutMs);
@@ -278,6 +302,7 @@ async function requestJson(config, pathname, { method = 'GET', body, token, time
 
 async function rawHealth(config, timeoutMs = 1_500, nonce = null, healthNonce) {
   if (config.projectEnvironment) {
+    const { readDefaultStateLocation } = await import('./lib/state-directory.mjs');
     const location = await readDefaultStateLocation(config.projectEnvironment);
     if (location) {
       config.stateDir = location.stateDir;
@@ -285,8 +310,8 @@ async function rawHealth(config, timeoutMs = 1_500, nonce = null, healthNonce) {
     }
   }
   if (config.autoPort) {
-    const endpoint = await readStateEndpoint(config.stateDir);
-    if (endpoint && isProcessAlive(endpoint.pid)) {
+    const endpoint = await liveEndpoint(config.stateDir);
+    if (endpoint) {
       config.port = endpoint.port;
       config.baseUrl = endpoint.baseUrl;
     }
@@ -298,6 +323,7 @@ async function rawHealth(config, timeoutMs = 1_500, nonce = null, healthNonce) {
 }
 
 async function readManagerCredentials(config) {
+  const { readManagerConfig, managerStateId } = await import('./lib/manager-state.mjs');
   try {
     const value = await readManagerConfig(path.join(config.stateDir, 'config.json'));
     const physicalDir = path.dirname(await realpath(path.join(config.stateDir, 'config.json')));
@@ -341,11 +367,13 @@ function managerStateMismatch(manager, config, credentials = null) {
 }
 
 async function health(config, timeoutMs = 1_500) {
+  const { randomUUID, timingSafeEqual } = await import('node:crypto');
   const nonce = randomUUID();
   const result = await rawHealth(config, timeoutMs, null, nonce);
   const proof = result.ownerProof;
   delete result.ownerProof;
   if (config.discoverDefault && typeof result.stateId === 'string') {
+    const { chooseDefaultState } = await import('./lib/state-directory.mjs');
     try {
       const selected = await chooseDefaultState({ environment: config.environment, manager: result });
       config.stateDir = selected.stateDir;
@@ -374,6 +402,7 @@ async function health(config, timeoutMs = 1_500) {
         }
         // Older Managers accept only the query form of the challenge.
         const proven = proof === undefined ? await rawHealth(config, timeoutMs, nonce) : { ownerProof: proof };
+        const { managerOwnershipProof } = await import('./lib/manager-state.mjs');
         const expected = managerOwnershipProof(credentials.token, result, nonce);
         const supplied = typeof proven.ownerProof === 'string' ? proven.ownerProof : '';
         if (!expected || supplied.length !== expected.length ||
@@ -389,6 +418,7 @@ async function health(config, timeoutMs = 1_500) {
 
 async function prepareStateForStart(config, { upgrade = false } = {}) {
   if (config.discoverDefault) {
+    const { chooseDefaultState } = await import('./lib/state-directory.mjs');
     const selected = await chooseDefaultState({ environment: config.environment });
     config.stateDir = selected.stateDir;
     config.identityDir = selected.identityDir;
@@ -398,11 +428,16 @@ async function prepareStateForStart(config, { upgrade = false } = {}) {
     config.port = 0;
     config.baseUrl = 'http://' + config.host + ':0';
   }
-  if (upgrade) await consolidateLegacySharedState(config);
+  if (upgrade) {
+    const { consolidateLegacySharedState } = await import('./lib/state-upgrade.mjs');
+    await consolidateLegacySharedState(config);
+  }
 }
 
 async function rememberSharedState(config, manager) {
   if (!config.shared || manager.scope === 'project') return;
+  const { runtimeLocation } = await import('./lib/runtime-identity.mjs');
+  const { readDefaultStateLocation, rememberDefaultStateLocation } = await import('./lib/state-directory.mjs');
   // Legacy Managers have no ownership proof. Validate the retained credentials
   // against a read-only protected request before recording a shared location.
   if (!manager.stateDirectoryId) {
@@ -483,12 +518,17 @@ async function startupError({ startupLog, code = null, signal = null, cause = nu
   return error;
 }
 
+async function startupLock(config) {
+  const { ManagerLock } = await import('./lib/manager-lock.mjs');
+  return new ManagerLock(config.projectEnvironment.locatorFile + '.startup.lock');
+}
+
 export async function startBackgroundManager(config, options = {}) {
   if (!config.projectEnvironment) return spawnBackgroundManager(config, options);
   // A lexical AppData path can resolve to different stores in different hosts.
   // This short bootstrap lock is deliberately outside AppData, unlike the
   // lifetime lock held inside the selected physical data project.
-  const bootstrap = new ManagerLock(config.projectEnvironment.locatorFile + '.startup.lock');
+  const bootstrap = await startupLock(config);
   try {
     await bootstrap.acquire();
   } catch (error) {
@@ -506,11 +546,13 @@ export async function startBackgroundManager(config, options = {}) {
 }
 
 async function spawnBackgroundManager(config, {
-  spawnProcess = spawn,
+  spawnProcess,
   waitForReady = waitForManager,
   executable = process.execPath,
   cliPath = CLI_PATH
 } = {}) {
+  const { randomUUID } = await import('node:crypto');
+  spawnProcess ??= (await import('node:child_process')).spawn;
   const cleanEnvironment = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'NODE_OPTIONS')
   );
@@ -596,6 +638,7 @@ async function spawnBackgroundManager(config, {
 }
 
 async function waitForManagerStop(config, timeoutMs = 20_000, managerPid = null) {
+  const { isProcessAlive } = await import('./lib/process-tree.mjs');
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (managerPid && !isProcessAlive(managerPid)) return true;
@@ -615,6 +658,7 @@ async function waitForManagerStop(config, timeoutMs = 20_000, managerPid = null)
 }
 
 async function recoverChangedManager(config, mismatch, startManager, { force = false } = {}) {
+  const { managerRecoveryProof } = await import('./lib/manager-state.mjs');
   const current = mismatch.manager;
   if (!current?.capabilities?.includes('manager.state-recovery') ||
       current.stateChanged !== true || typeof current.recoveryNonce !== 'string') throw mismatch;
@@ -651,6 +695,13 @@ async function recoverChangedManager(config, mismatch, startManager, { force = f
   return startManager(config);
 }
 
+async function sameRuntime(current) {
+  if (current.version !== VERSION) return false;
+  if (!current.runtimeLocation) return true;
+  const { runtimeLocation, runtimeDigest } = await import('./lib/runtime-identity.mjs');
+  return current.runtimeLocation === runtimeLocation && current.runtimeHash === await runtimeDigest();
+}
+
 export async function ensureManager(config, { startManager = startBackgroundManager, maintainVersion = false } = {}) {
   let current;
   try {
@@ -676,9 +727,7 @@ export async function ensureManager(config, { startManager = startBackgroundMana
       'Finish or stop the existing work, stop the Manager with its compatible CLI, then run manager start.'
     );
   }
-  const sameVersion = current.version === VERSION;
-  if (!maintainVersion || sameVersion && (!current.runtimeLocation ||
-      current.runtimeLocation === runtimeLocation && current.runtimeHash === await runtimeDigest())) {
+  if (!maintainVersion || await sameRuntime(current)) {
     await rememberSharedState(config, current);
     return current;
   }
@@ -1057,7 +1106,8 @@ async function filesCommand(taskId, options, json) {
   return result;
 }
 
-function openUrl(url) {
+async function openUrl(url) {
+  const { spawn } = await import('node:child_process');
   const command = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
   const child = spawn(command, [url], { detached: true, stdio: 'ignore', windowsHide: true });
   child.unref();
@@ -1065,6 +1115,7 @@ function openUrl(url) {
 
 async function serveCommand(config, json, { onReady = async () => {} } = {}) {
   const { startManager } = await import('./manager.mjs');
+  const { writeStateEndpoint, rememberDefaultStateLocation } = await import('./lib/state-directory.mjs');
   const manager = await startManager({
     host: config.host, port: config.port, dataDir: config.stateDir,
     identityDir: config.stateDirAliases[0] || config.identityDir,
@@ -1115,7 +1166,7 @@ async function managerCommand(action, options, json) {
     } catch (error) { if (error.code !== 'MANAGER_UNREACHABLE') throw error; }
     await prepareStateForStart(config);
     if (config.projectEnvironment) {
-      const bootstrap = new ManagerLock(config.projectEnvironment.locatorFile + '.startup.lock');
+      const bootstrap = await startupLock(config);
       try { await bootstrap.acquire(); } catch (error) {
         if (!['MANAGER_ALREADY_RUNNING', 'MANAGER_LOCK_BUSY'].includes(error.code)) throw error;
         emit({ ok: true, manager: await waitForManager(config), reused: true }, json);
@@ -1194,6 +1245,7 @@ async function managerCommand(action, options, json) {
     await requestJson(config, '/v1/manager/stop', {
       method: 'POST', body: options['if-idle'] === true ? { onlyIfIdle: true } : {}, token
     });
+    const { isProcessAlive } = await import('./lib/process-tree.mjs');
     const managerPid = Number.isSafeInteger(current.pid) && current.pid > 0 ? current.pid : null;
     const deadline = Date.now() + 20_000;
     let stopObservation = null;
@@ -1227,15 +1279,19 @@ async function managerCommand(action, options, json) {
   throw cliError('UNKNOWN_COMMAND', `Unknown manager command: ${action}`);
 }
 
-async function main() {
-  const parsed = parseArgs(process.argv.slice(2));
-  const options = parsed.options;
-  const args = parsed.positionals;
+async function main(positionals) {
+  const options = parseArgs(process.argv.slice(2), positionals);
+  const [name, ...args] = positionals;
   const json = options.json === true || options.json === 'true';
-  const command = args.shift() || 'status';
+  const command = name || (options.help ? 'help' : 'status');
   if (command === 'help' || options.help) {
     assertAllowedOptions(options);
-    return emit(HELP);
+    const topic = command === 'help' ? args[0] : command;
+    if (['see','do'].includes(topic)) {
+      const {directHelp} = await import('./lib/direct-command.mjs');
+      return emit(json ? {topic, usage:directHelp[topic]} : directHelp[topic].join('\n'), json);
+    }
+    return emit(!topic || DIRECT.includes(topic) ? HELP : ADVANCED_HELP);
   }
   if (command === 'doctor' || command === 'smoke') {
     assertAllowedOptions(options);
@@ -1263,9 +1319,10 @@ async function main() {
     assertAllowedOptions(options, ['detach', 'input', 'label', 'max-bytes', 'max-entries', 'max-files', 'profile', 'request-key', 'timeout', 'show-window']);
     return runCommand(args, options, json);
   }
-  if (command === 'ops' || command === 'sites') {
+  if (DIRECT.includes(command) || command === 'ops' || command === 'sites') {
     const { runAgentCli } = await import('./lib/agent-cli.mjs');
-    return runAgentCli(command, args.shift() || 'list', args, options, {
+    const legacy = command === 'ops' || command === 'sites';
+    return runAgentCli(legacy ? command : 'direct', legacy ? args.shift() || 'list' : command, args, options, {
       apiContext, cliError, requestJson, parseJsonInput, parseIntegerOption, emit, assertAllowedOptions, health
     });
   }
@@ -1300,17 +1357,26 @@ async function main() {
     assertAllowedOptions(options);
     const context = await apiContext(options);
     const url = `${context.config.baseUrl}/dashboard`;
-    if (!json) openUrl(url);
+    if (!json) await openUrl(url);
     return emit({ ok: true, url }, json);
   }
   throw cliError('UNKNOWN_COMMAND', `Unknown command: ${command}`);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(CLI_PATH)) main().catch((error) => {
-  const parsed = parseArgs(process.argv.slice(2));
-  const json = parsed.options.json === true || parsed.options.json === 'true';
+function reportFailure(error, [command, target]) {
+  const direct = DIRECT.includes(command);
+  const json = direct || process.argv.slice(2).some(arg => arg === '--json' || arg === '--json=true');
+  const id = error.details?.operationId ?? (command === 'open' ? undefined : target);
+  const uncertain = error.details?.doNotReplay === true || error.details?.state === 'uncertain' ||
+    error.code === 'WRITE_RESULT_UNKNOWN';
   const payload = {
     ok: false,
+    ...(direct && {
+      ...(typeof id === 'string' && /^op_[a-z0-9_-]+$/iu.test(id) && { id }),
+      ...(error.details?.commandId && {commandId:redactSensitiveText(error.details.commandId)}),
+      state: uncertain ? 'uncertain' : 'blocked', items: [],
+      ...(uncertain && { doNotReplay: true })
+    }),
     error: {
       code: error.code || 'TASKMASTER_FAILED',
       message: redactSensitiveText(error.message || 'Task Master failed'),
@@ -1320,4 +1386,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(CLI_PATH))
   };
   process.stderr.write(`${json ? JSON.stringify(payload) : JSON.stringify(payload, null, 2)}\n`);
   process.exitCode = 1;
-});
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(CLI_PATH)) {
+  // Keep the already parsed command even if a later flag is invalid. Never parse twice.
+  const positionals = [];
+  main(positionals).catch(error => reportFailure(error, positionals));
+}

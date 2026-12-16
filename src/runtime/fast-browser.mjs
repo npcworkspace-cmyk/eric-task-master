@@ -100,7 +100,7 @@ export function delay(ms, signal) {
 
 // Runs only in the page. Captures safe current values; sensitive controls are
 // masked before slicing. No credentials or full HTML are collected.
-function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [], descriptorRules, maxItems, offset, fields, search, captureDestinations, peer, textMode = 'own', textOffset = 0, maxTextChars = 2000, valueOffset = 0, maxValueChars = 512, nameOffset = 0, maxNameChars = 512 }) {
+function pageSnapshot({ key, cursorKey, serial, metadataOnly, scope, expectedRef, redactionRules = [], descriptorRules, maxItems, offset, fields, search, captureDestinations, peer, textMode = 'own', textOffset = 0, maxTextChars = 2000, valueOffset = 0, maxValueChars = 512, nameOffset = 0, maxNameChars = 512 }) {
   // Legacy libraries replace window.Element. Named forms can replace
   // body/title, and named inputs can hide any method on a form.
   const element = Object.getPrototypeOf(HTMLElement.prototype);
@@ -140,6 +140,9 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
   if (!state || state.document !== document) {
     state?.observer?.disconnect();
     state = { document, epoch: `${Date.now()}-${Math.random()}`, revision: 0, ids: new WeakMap(), references: new Map(), next: 0 };
+    // Prefix-free decimal namespace per document (also covers peer tabs and
+    // same-URL reloads). Never rebind an old short ID to a new document.
+    const prefix = 'r' + String(serial).length + serial;
     // A virtual grid can keep the same connected node while assigning another
     // business record to it. The selector engine checks this binding on polls.
     const rowFor = (node) => {
@@ -187,20 +190,53 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
       if (!name || name.length > 160 || !raw || raw.length > 2048 || el.textContent.length > 512 || title?.length > 512) return;
       return JSON.stringify([location.href,raw,el.href,target,attr(el,'role'),name,el.textContent,title]);
     };
+    // A connected control can change meaning between two gestures. Bind its
+    // semantics, not typed values, selection or arbitrary editor contents.
+    // This comparison stays in the document, never in a receipt or log.
+    const clickVersion = node => {
+      const control = closest(node,'a,button,input,select,textarea,summary,[contenteditable],[role=button],[role=link],[role=tab],[role=option],[role=menuitem],[role=textbox],[role=combobox],[onclick]');
+      if (!control) return;
+      const button = control instanceof HTMLButtonElement, input = control instanceof HTMLInputElement;
+      const proto = button ? HTMLButtonElement.prototype : input ? HTMLInputElement.prototype :
+        control instanceof HTMLSelectElement ? HTMLSelectElement.prototype :
+        control instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : null;
+      const form = proto && getter(proto, 'form').call(control);
+      const editor = matchesSelector(control,'textarea,select,[contenteditable],[role=textbox],[role=combobox]');
+      const text = el => el && getter(nodeProto, 'textContent').call(el);
+      const ids = attr(control,'aria-labelledby') || '';
+      if (ids.length > 512) return null;
+      const labels = ids.trim().split(/\s+/u).filter(Boolean);
+      if (labels.length > 8) return null;
+      const fields = [
+        ...['role','type','name','title','aria-label','placeholder','autocomplete','contenteditable','href','target','download','form','formaction','formtarget','formmethod','onclick','onkeydown','onchange']
+          .map(name => attr(control,name)),
+        control instanceof HTMLAnchorElement ? control.href : null,
+        ...(form ? ['id','action','target','method'].map(name => attr(form,name)) : []),
+        form || tagName.call(control) === 'A' ? getter(nodeProto,'baseURI').call(control) : null,
+        input && /^(button|submit|reset|image)$/u.test(inputType(control)) ? valueOf(control) : editor ? null : text(control),
+        ids, ...labels.map(id => text(doc.getElementById.call(document,id)))
+      ];
+      if (fields.some(value => value?.length > 4096)) return null;
+      const signature = JSON.stringify(fields);
+      return signature.length <= 4096 ? signature : null;
+    };
     state.referenceNode = (ref) => {
       const guarded = ref.startsWith('link:');
       const mapped = ref.startsWith('map:');
+      const direct = ref.startsWith('direct:');
       if (guarded) ref = ref.slice(5);
       if (mapped) ref = ref.slice(4);
+      if (direct) ref = ref.slice(7);
       const entry = state.references.get(ref);
       if (!entry || !getter(nodeProto, 'isConnected').call(entry.node) ||
           getter(nodeProto, 'ownerDocument').call(entry.node) !== state.document || state.ids.get(entry.node) !== ref) return null;
+      if (direct && (entry.url !== location.href || entry.click === null || clickVersion(entry.node) !== entry.click)) return null;
       if (guarded && (!entry.link || entry.link !== state.linkVersion(entry.node) || !state.publicPage() ||
           !element.checkVisibility.call(entry.node,{checkOpacity:true,checkVisibilityCSS:true}))) return null;
       if (mapped) {
         // A connected node can change its type, form, label or ownership.
         // Require the exact observed revision on every native selector poll.
-        if (relevant(state.observer.takeRecords())) state.revision++;
+        state.consume(state.observer.takeRecords());
         const el = entry.node;
         if (entry.mapRevision !== state.revision || !state.publicPage() ||
             closest(el, 'a,[contenteditable],[hidden],[inert],[aria-hidden=true],[aria-disabled=true],[data-private],[data-sensitive],[data-account-id]') ||
@@ -215,25 +251,59 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
       let ref = state.ids.get(node);
       // Keep identity across ordinary post-gesture observations, including
       // hidden/offscreen anchors. Only a fresh visible find arms guardLink.
-      const prior = ref && state.references.get(ref)?.discovery;
+      const previous = ref && state.references.get(ref);
+      const prior = previous?.discovery;
       const identity = discovery || prior ? state.linkVersion(node) : undefined;
-      if (!ref || prior && prior !== identity || state.referenceNode(ref) !== node) {
+      const click = clickVersion(node);
+      if (!ref || previous?.url !== location.href || previous?.click !== click || prior && prior !== identity || state.referenceNode(ref) !== node) {
         if (ref) state.references.delete(ref);
-        ref = `r${++state.next}`;
+        ref = prefix + ++state.next;
         state.ids.set(node, ref);
       }
       state.references.delete(ref);
-      state.references.set(ref, { node, ...rowFor(node), discovery:identity });
+      state.references.set(ref, { node, ...rowFor(node), discovery:identity, click, url:location.href });
       while (state.references.size > 1000) state.references.delete(state.references.keys().next().value);
       return ref;
     };
-    state.observer = new MutationObserver((records) => { if (relevant(records)) state.revision += 1; });
+    // Cache membership only, never text, visibility, geometry or authority.
+    // Rewalk small structural changes lazily; discard the index on churn.
+    state.consume = records => {
+      if (!relevant(records)) return;
+      state.revision++;
+      for (let i = 0; i < Math.min(records.length, 64); i++) {
+        const change = records[i];
+        if (change.type === 'attributes' && /^aria-(expanded|pressed|checked|selected)$/u.test(change.attributeName)) {
+          const entry = state.references.get(state.ids.get(change.target));
+          if (entry) entry.toggleAt = state.revision;
+        } else if (change.type === 'childList' && element.isPrototypeOf(change.target) && tagName.call(change.target) === 'OUTPUT') {
+          state.outputAt = state.revision;
+        }
+      }
+      state.wake?.();
+      const index = state.index;
+      if (!index) return;
+      if (records.length > 64) { state.index = null; return; }
+      for (const record of records) {
+        if (record.type === 'attributes') {
+          if (/^(role|contenteditable|hidden|aria-hidden|data-(fast-context|account-id|resource-id|error))$/iu.test(record.attributeName))
+            index.dirty.add(record.target);
+        } else if (record.type === 'childList') {
+          if (!index.prune) for (const node of record.removedNodes) {
+            if (element.isPrototypeOf(node)) { index.prune = true; break; }
+          }
+          if (record.addedNodes.length > 16) { state.index = null; return; }
+          for (const node of record.addedNodes) if (element.isPrototypeOf(node)) index.dirty.add(node);
+        }
+        if (index.dirty.size > 16) { state.index = null; return; }
+      }
+    };
+    state.observer = new MutationObserver(state.consume);
     state.observer.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
     window[key] = state;
   }
-  const pending = state.observer.takeRecords();
-  if (relevant(pending)) state.revision += 1;
-  if (maxItems === 0 && !scope) return { url: location.href, title: docField('title'), epoch: state.epoch, revision: state.revision, items: [], total: 0, offset };
+  state.consume(state.observer.takeRecords());
+  const metadata = () => ({ url: location.href, title: docField('title'), epoch: state.epoch, revision: state.revision });
+  if (maxItems === 0 && !scope) return metadata();
   const referenced = expectedRef && state.referenceNode(expectedRef);
   if (expectedRef && !referenced) return { staleRef: true };
   const body = docField('body'), documentElement = docField('documentElement');
@@ -272,6 +342,7 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
       }
     } catch { /* Missing timing or inaccessible DOM is not evidence. */ }
   })();
+  if (metadataOnly) return { ...metadata(), ...(accessBarrier && { accessBarrier }) };
   const redactors = redactionRules.map(({ source, flags, replacement }) => ({ pattern: new RegExp(source, flags), replacement }));
   const descriptor = descriptorRules && { direct: new RegExp(descriptorRules.direct.source, descriptorRules.direct.flags), compact: descriptorRules.compact.map(rule => new RegExp(rule.source, rule.flags)), named: new RegExp(descriptorRules.named.source, descriptorRules.named.flags) };
   const sensitiveName = value => {
@@ -318,7 +389,7 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
     }
     throw new UnsafeChunk('CONTEXT_INSUFFICIENT: No redaction-stable boundary fits; request a larger full field read');
   };
-  const sceneSelector = 'a,button,input,select,textarea,[role],[contenteditable]:not([contenteditable="false"]),iframe,canvas,h1,h2,h3,p,li,dialog,[data-fast-context],[data-account-id],[data-resource-id],[data-error]';
+  const sceneSelector = 'a,button,input,select,textarea,output,[role],[contenteditable]:not([contenteditable="false"]),iframe,canvas,h1,h2,h3,p,li,dialog,[data-fast-context],[data-account-id],[data-resource-id],[data-error]';
   const observedSelector = sceneSelector + (search?.terms ? ',h4,h5,h6,pre,caption,th' : '') +
     (search?.context || search?.plan ? ',legend' : '');
   const hidden = 'script,style,[hidden],[aria-hidden="true"]';
@@ -506,17 +577,55 @@ function pageSnapshot({ key, cursorKey, scope, expectedRef, redactionRules = [],
   let sceneTotal = 0;
   const limit = search ? 2048 : maxItems;
   let total = 0;
-  if (!owned(root) && !closest(root, hidden)) {
-    const walk = doc.createTreeWalker.call(document, root, NodeFilter.SHOW_ELEMENT, node =>
+  function* walkScene(start) {
+    if (owned(start) || closest(start, hidden)) return;
+    if (start === root || matchesSelector(start, observedSelector)) yield start;
+    const walk = doc.createTreeWalker.call(document, start, NodeFilter.SHOW_ELEMENT, node =>
       owned(node) || matchesSelector(node, hidden) ? NodeFilter.FILTER_REJECT :
         matchesSelector(node, observedSelector) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP);
-    for (let el = root; el; el = walk.nextNode()) {
-      if (!element.getClientRects.call(el).length && !(directory && revealFor(el))) continue;
-      if (entryItems && (el === root || matchesSelector(el, sceneSelector))) {
-        if (sceneTotal++ < maxItems) entryItems.add(el);
+    for (let el = walk.nextNode(); el; el = walk.nextNode()) yield el;
+  }
+  function* candidates() {
+    // Scoped reads already visit just their root. Never evict the whole-page
+    // index for those, or reuse it for a probe with a different selector.
+    if (scope || expectedRef || peer || search) return yield* walkScene(root);
+    const index = state.index;
+    if (index?.root === root) {
+      if (closest(root, hidden) || index.dirty.has(documentElement)) {
+        state.index = null;
+        return yield* walkScene(root);
       }
-      if (total++ >= offset && selected.length < limit) selected.push(el);
+      if (!index.dirty.size && !index.prune) return yield* index.nodes;
+      state.index = null;
+      const dirty = [...index.dirty].filter(node => contains(root, node));
+      const nodes = new Set(index.nodes.filter(el => contains(root, el) && !dirty.some(node => contains(node, el))));
+      for (const node of dirty) {
+        for (const el of walkScene(node)) {
+          nodes.add(el);
+          if (nodes.size > 4096) return yield* walkScene(root);
+        }
+      }
+      index.nodes = [...nodes];
+      if (dirty.length) index.nodes.sort((a,b) => nodeProto.compareDocumentPosition.call(a,b) & 4 ? -1 : 1);
+      index.dirty.clear();
+      index.prune = false;
+      state.index = index;
+      return yield* index.nodes;
     }
+    let nodes = [];
+    for (const el of walkScene(root)) {
+      if (nodes?.length === 4096) nodes = null;
+      nodes?.push(el);
+      yield el;
+    }
+    state.index = nodes && !closest(root, hidden) && { root, nodes, dirty: new Set() };
+  }
+  for (const el of candidates()) {
+    if (!element.getClientRects.call(el).length && !(directory && revealFor(el))) continue;
+    if (entryItems && (el === root || matchesSelector(el, sceneSelector))) {
+      if (sceneTotal++ < maxItems) entryItems.add(el);
+    }
+    if (total++ >= offset && selected.length < limit) selected.push(el);
   }
   const start = Math.min(offset, total);
   const coverage = search && { from: start, to: start + selected.length, total };
@@ -1295,6 +1404,13 @@ function inspectOutcome({ goal, key, url }) {
   } catch { return error('invalid-selector'); }
 }
 
+function directReadText(value) {
+  const text = typeof value === 'string' ? redactSensitiveText(value) : null;
+  const size = text?.length ?? value;
+  if (size > 8000) throw fastError('CONTEXT_INSUFFICIENT', 'Text exceeds the bounded direct read; use scoped observe with textOffset continuation', { totalCharacters: size });
+  return text;
+}
+
 export function createFastBrowser({ page: initialPage, context, signal, outputDir, pageTools, frameTools, showCursor = false, onEvent = async () => {} }) {
   const key = `__etm_${randomUUID().replaceAll('-', '')}`;
   const ids = new WeakMap();
@@ -1487,9 +1603,24 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
     if (signal?.aborted) throw signal.reason || fastError('TASK_STOPPED', 'Stopped');
     if (disposed || page.isClosed?.()) throw fastError('BROWSER_DISCONNECTED', 'Browser page unavailable');
   };
+  let serial = 0;
   const snapshotOf = async (selected, options) => {
     const before = epoch;
-    try { return await selected.evaluate(pageSnapshot, options); }
+    try {
+      // A page check should not serialize the entire observer on every call.
+      if (!options.maxItems && !options.metadataOnly) {
+        const metadata = await selected.evaluate(key => {
+          const state = window[key];
+          if (state?.document !== document) return;
+          state.consume(state.observer.takeRecords());
+          const doc = Object.getPrototypeOf(HTMLDocument.prototype);
+          const title = Object.getOwnPropertyDescriptor(doc,'title').get.call(document);
+          return { url: location.href, title, epoch: state.epoch, revision: state.revision };
+        }, key);
+        if (metadata) return metadata;
+      }
+      return await selected.evaluate(pageSnapshot, { ...options, serial: ++serial });
+    }
     catch (error) {
       const message = error.message || '';
       if (/\bUNSAFE_TEXT_OFFSET\b/u.test(message)) throw fastError('UNSAFE_TEXT_OFFSET', 'Requested source offset creates a secret boundary; restart this field from offset 0');
@@ -1570,7 +1701,7 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
     }
     throw fastError('INVALID_TARGET', 'Map gesture does not match the observed local control');
   };
-  const locator = async (target, { timeoutMs = 0, guarded = false, mapped = false } = {}) => {
+  const locator = async (target, { timeoutMs = 0, guarded = false, mapped = false, direct = false } = {}) => {
     active();
     if (!target || typeof target !== 'object') throw fastError('INVALID_TARGET', 'A structured target is required');
     if (target.deepRef) {
@@ -1585,7 +1716,8 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
       const current = await meta();
       if (!ref || !sameDocument(ref.pageVersion, current.pageVersion) || ref.pageId !== current.pageId) throw fastError('STALE_OBSERVATION', 'Target document changed; observe the page again');
       if (mapped && ref.pageVersion !== current.pageVersion) throw fastError('STALE_OBSERVATION', 'The mapped scene changed; probe the target again');
-      value = page.locator(`${FAST_REFERENCE_ENGINE}=${JSON.stringify({ key, ref: guarded ? 'link:' + target.ref : mapped ? 'map:' + target.ref : target.ref })}`);
+      const prefix = guarded ? 'link:' : mapped ? 'map:' : direct ? 'direct:' : '';
+      value = page.locator(`${FAST_REFERENCE_ENGINE}=${JSON.stringify({ key, ref: prefix + target.ref })}`);
     } else if (target.selector && typeof target.selector === 'string' && target.selector.length <= 2000) value = scope.locator(target.selector);
     else if (target.role && typeof target.name === 'string') value = scope.getByRole(target.role, { name: target.name, exact: true });
     else if (typeof target.text === 'string') value = scope.getByText(target.text, { exact: true });
@@ -1657,6 +1789,51 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
   };
   return {
     meta, locator, condition,
+    // A wakeup only asks the caller to recheck. Never turn a mutation into
+    // a successful verify. Host timer covers suspended/background renderer
+    // timers, CSS and property-only changes not seen by MutationObserver.
+    async waitForChange(source, ms, stop, ref) {
+      active();
+      const selected = page;
+      if (!source || !selected.on) return delay(ms, stop);
+      if (stop.aborted || selected.url() !== source.url) return;
+      const [, documentId, revision] = source.pageVersion.split(':');
+      return new Promise(resolve => {
+        const finish = event => {
+          clearTimeout(timer);
+          for (const type of ['framenavigated','popup','close']) selected.off(type, finish);
+          stop.removeEventListener('abort', finish);
+          resolve(event === 'control');
+        };
+        const timer = setTimeout(finish, ms);
+        stop.addEventListener('abort', finish, { once: true });
+        for (const type of ['framenavigated','popup','close']) selected.on(type, finish);
+        selected.evaluate(({key, documentId, revision, ms, ref}) => {
+          const state = window[key];
+          if (state?.epoch !== documentId || state.document !== document) return;
+          return new Promise(done => {
+            // Keep at most one waiting closure even when page timers throttle.
+            state.wake?.();
+            const wake = () => {
+              clearTimeout(timer);
+              if (state.wake === wake) state.wake = null;
+              done(ref && (state.references.get(ref)?.toggleAt > revision || state.outputAt > revision) ? 'control' : '');
+            };
+            const timer = setTimeout(wake, ms);
+            state.wake = wake;
+            if (state.revision !== revision) wake();
+          });
+        }, { key, documentId, revision: Number(revision), ms, ref }).then(finish, finish);
+      });
+    },
+    async collectMeta() {
+      active();
+      const selected = page;
+      const { epoch: documentId, revision, ...metadata } = await snapshotOf(selected, { key, cursorKey: cursor.key, metadataOnly: true });
+      if (metadata.unavailable) throw fastError('OBSERVATION_UNAVAILABLE', 'Document root is not ready', { cause: metadata.unavailable });
+      return redactSensitiveValue({ ...metadata, pageId: id(selected), pageVersion: `${epoch}:${documentId}:${revision}`,
+        metadataOnly: true, items: [], ...(unsafePages.has(selected) && { warning: unsafePages.get(selected).code }) });
+    },
     async publicArticleAllowed(expectedUrl) {
       active();
       // The same public-document gate used for discovery must still hold
@@ -1729,8 +1906,11 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
       const textMode = options.textMode || (options.detail === 'full' ? 'full' : 'own');
       if (!['own', 'full'].includes(textMode)) throw fastError('INVALID_COMMAND', 'textMode must be own or full');
       if (options.ref && options.scope) throw fastError('INVALID_COMMAND', 'Use either ref or scope, not both');
-      let scope = options.scope || null;
-      if (options.ref) { await locator({ ref: options.ref }); scope = refs.get(options.ref).selector; }
+      // pageSnapshot resolves the exact node and row inside the read itself.
+      // No locator count or second selector lookup on this path.
+      const binding = options.ref && refs.get(options.ref);
+      if (options.ref && binding?.pageId !== id(page)) throw fastError('STALE_OBSERVATION', 'Reference is not on this page');
+      const scope = binding?.selector || options.scope || null;
       const maxItems = boundedInteger(options.maxItems, 60, 200, 'maxItems');
       if (options.maxChars !== undefined) boundedInteger(options.maxChars, 12000, 64000, 'maxChars', 512);
       const captureMaxChars = boundedInteger(options.captureMaxChars, options.maxChars ?? 12000, 64000, 'captureMaxChars', 512);
@@ -1752,6 +1932,8 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
       if (snapshot.unavailable) throw fastError('OBSERVATION_UNAVAILABLE', 'Document root is not ready; retry observation', { cause: 'DOCUMENT_NOT_READY' });
       if (snapshot.staleRef) throw fastError('STALE_OBSERVATION', 'Target element changed while expanding its reference');
       const version = `${epoch}:${snapshot.epoch}:${snapshot.revision}`;
+      if (binding && (refs.get(options.ref) !== binding || !sameDocument(binding.pageVersion, version)))
+        throw fastError('STALE_OBSERVATION', 'Document changed while expanding its reference');
       const mapCandidates = new Map();
       const remember = rows => {
         for (const item of rows) if (item.ref) {
@@ -1828,7 +2010,7 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
         }
         return current;
       }
-      const scopeKey = JSON.stringify([scope, offset, maxItems, options.fields || null, textOffset, maxTextChars, textMode, captureMaxChars, valueOffset, maxValueChars, nameOffset, maxNameChars]);
+      const scopeKey = JSON.stringify([options.ref, scope, offset, maxItems, options.fields || null, textOffset, maxTextChars, textMode, captureMaxChars, valueOffset, maxValueChars, nameOffset, maxNameChars]);
       const previous = baselines.get(options.baselineId);
       const baselineId = `observation_${randomUUID().slice(0, 12)}`;
       const original = current;
@@ -1864,6 +2046,50 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
         }) };
       }));
     },
+    // One synchronous renderer turn. Never resolve a missing ref by position,
+    // selector or label, and never read past a stale row or an oversized field.
+    async readRefs(names, source) {
+      active();
+      const selected = page;
+      const [, documentId] = source.pageVersion.split(':');
+      const stale = names.findIndex(name => {
+        const ref = refs.get(name);
+        return ref?.pageId !== source.pageId || !sameDocument(ref.pageVersion, source.pageVersion);
+      });
+      const sample = await selected.evaluate(({ key, documentId, url, names }) => {
+        const state = window[key];
+        if (state?.epoch !== documentId || state.document !== document || location.href !== url) return;
+        state.consume(state.observer.takeRecords());
+        const innerText = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'innerText').get;
+        const values = [];
+        for (const name of names) {
+          const node = state.referenceNode(name);
+          if (!(node instanceof HTMLElement) || state.references.get(name).url !== url) break;
+          const value = innerText.call(node);
+          if (value.length > 8000) { values.push(value.length); break; }
+          values.push(value);
+        }
+        return { values, revision: state.revision };
+      }, { key, documentId, url: source.url, names: stale < 0 ? names : names.slice(0, stale) });
+      active();
+      if (!sample || page !== selected || id(page) !== source.pageId || String(epoch) !== source.pageVersion.split(':')[0]) {
+        throw fastError('STALE_OBSERVATION', 'Document changed during read; observe again');
+      }
+      return { pageVersion: [epoch,documentId,sample.revision].join(':'), texts: sample.values.map(directReadText) };
+    },
+    async sampleResult(target, timeout) {
+      const element = await locator(target);
+      const text = await element.evaluate(el => {
+        const blocked = '[hidden],[aria-hidden=true],[aria-busy=true],[data-loading=true],progress:not([value]),[role=progressbar]:not([aria-valuenow]),[inert],[data-private],[data-sensitive],input[type=password],input[autocomplete=one-time-code]';
+        if (!el.isConnected || !el.getClientRects().length ||
+            !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) ||
+            el.closest(blocked) || el.querySelector(blocked)) return null;
+        return el.innerText?.trim().slice(0, 8001) ?? null;
+      }, null, { timeout });
+      if (text === null) return null;
+      if (text.length > 8000) throw fastError('CONTEXT_INSUFFICIENT', 'Choose a smaller result region');
+      return redactSensitiveText(text);
+    },
     async read(target, { publicURL }={}) {
       let value;
       try { value=await locator(target); }
@@ -1889,9 +2115,7 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
         if (!match || !await this.publicArticleAllowed(publicURL)) throw error;
         return redactSensitiveText(match);
       }
-      const text = redactSensitiveText(await value.innerText());
-      if (text.length > 8000) throw fastError('CONTEXT_INSUFFICIENT', 'Text exceeds the bounded direct read; use scoped observe with textOffset continuation', { totalCharacters: text.length });
-      return text;
+      return directReadText(await value.innerText());
     },
     async readSelection(target) {
       const frame = target?.frameId || target?.frameUrl ? frameScope(target) : null;
@@ -1924,7 +2148,7 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
       };
       return { accountId: await read(config.account, 'account'), resourceId: config.resource ? await read(config.resource, 'resource') : null };
     },
-    async validateAction(action, timeoutMs = 5000, { browse } = {}) {
+    async validateAction(action, timeoutMs = 5000, { browse, direct } = {}) {
       validateAgentActionShape(action);
       const guarded = guardLink(action,browse);
       const mapped = guardMap(action,browse);
@@ -1949,7 +2173,7 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
         }
         return;
       }
-      const value = await locator(action.target, { timeoutMs, guarded, mapped });
+      const value = await locator(action.target, { timeoutMs, guarded, mapped, direct });
       if (action.type !== 'upload' && !await value.isVisible() || !await value.isEnabled()) throw fastError('TARGET_NOT_ACTIONABLE', 'Target is not visible and enabled');
       if (action.type === 'click' && !action.target.frameId && !action.target.frameUrl && !action.target.deepRef) {
         await checkCover(value, timeoutMs, simpleBrowseClick(action, browse));
@@ -1987,6 +2211,7 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
         const expectedPageId = expectedScene?.pageId, expectedVersion = expectedScene?.pageVersion;
         if (typeof expectedPageId !== 'string' || typeof expectedVersion !== 'string') throw fastError('INVALID_COMMAND', 'Expected action scene needs pageId and pageVersion');
         const current = await meta();
+        if (expectedScene.direct && current.url !== expectedScene.url) throw fastError('SCENE_CHANGED', 'Address changed after validation');
         if (page !== binding.page || epoch !== binding.epoch || current.pageId !== expectedPageId
           || !sameDocument(current.pageVersion, expectedVersion) || current.pageVersion.split(':')[0] !== expectedVersion.split(':')[0]) {
           throw fastError('STALE_OBSERVATION', 'Page, document or control ownership changed after the action was approved');
@@ -1999,6 +2224,8 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
         checkDeadline();
         if (binding.commandSignal?.aborted) throw binding.commandSignal.reason || fastError('TASK_STOPPED', 'Action was stopped');
         if (page !== binding.page || epoch !== binding.epoch) throw fastError('STALE_OBSERVATION', 'Page or control ownership changed before dispatch');
+        if (expectedScene?.direct && action.type !== 'new-tab' && page.url() !== expectedScene.url)
+          throw fastError('SCENE_CHANGED', 'Address changed before native dispatch');
         if (unsafePages.has(page) || handlingDialogs.has(page)) throw fastError('UNEXPECTED_DIALOG', 'A native dialog interrupted the current action');
         for (const [target, expected] of boundFrames) if (frameScope(target) !== expected) throw fastError('STALE_OBSERVATION', 'The frame changed before dispatch');
       };
@@ -2118,22 +2345,25 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
           });
         } else throw fastError('INVALID_TARGET', 'This action is not supported for a captured point');
       } else {
-        const value = await locator(action.target,{guarded,mapped});
+        const direct = expectedScene?.direct;
+        const value = await locator(action.target,{guarded,mapped,direct});
         if (action.type !== 'upload' && !await value.isVisible() || !await value.isEnabled()) throw fastError('TARGET_NOT_ACTIONABLE', 'Target is not visible and enabled');
         // Native locator actions already scroll and perform their own actionability
         // waits. A preparatory scroll duplicates stable-frame waits, even for fill.
         await cursor.point(page, value, { click: action.type === 'click' });
         if (action.type === 'click') {
-          const surface=await value.evaluate((el,guarded)=>{
+          const surface=await value.evaluate((el,{guarded,direct}={})=>{
             const embedded=el.matches('button,a,[role=button],[role=link]') && !!el.querySelector('iframe,object,embed');
-            if (!guarded || embedded || document.visibilityState!=='hidden') return {embedded};
+            const hover = direct && Boolean(el.closest('[onmouseenter],[onmouseover],[onpointerenter],[onpointerover]') ||
+              el.onmouseenter || el.onmouseover || el.onpointerenter || el.onpointerover);
+            if (!(guarded || hover) || embedded || document.visibilityState!=='hidden') return {embedded,hover};
             // A background tab may receive stable animation frames a second apart.
             // Extend one native hover only if its centre actually hits the target.
             const b=el.getBoundingClientRect();
             const x=(Math.max(b.left,0)+Math.min(b.right,innerWidth))/2;
             const y=(Math.max(b.top,0)+Math.min(b.bottom,innerHeight))/2;
-            return {embedded,backgroundHit:el.contains(document.elementFromPoint(x,y))};
-          },guarded || mapped,{timeout:timeoutMs});
+            return {embedded,hover,backgroundHit:el.contains(document.elementFromPoint(x,y))};
+          },{guarded:guarded || mapped,direct},{timeout:timeoutMs});
           if (surface.embedded) {
             throw fastError('TARGET_NOT_ACTIONABLE', 'Control contains an embedded document; inspect its scope first',
               {pointer:'covered', dispatched:false, next:'inspect-blocker'});
@@ -2156,10 +2386,10 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
           const slowButton = local && expectedScene?.localVerifiedButton === true && expectedScene.browse === true &&
             context.pages().length > 1 && proof.selector && (expectedScene.tabText || typeof proof.text === 'string' && proof.text.trim());
           const pointer = slowButton ? { key, previous, positions: pointerPositions, tabText: expectedScene.tabText } : null;
-          if (local && !mapped) result = await native(() => clickOnce(page, value, options, checkCurrent, proof, locator, pointer));
+          if (local && !mapped && !surface.hover) result = await native(() => clickOnce(page, value, options, checkCurrent, proof, locator, pointer));
           else await native(async () => {
-            if (!guarded && !mapped) return value.click(options);
-            const targetKind = mapped ? 'Map control' : 'Link';
+            if (!guarded && !mapped && !surface.hover) return value.click(options);
+            const targetKind = mapped ? 'Map control' : direct ? 'Control' : 'Link';
             // Hover can trigger a menu or a mask, never a second click. Use
             // the native timeout so a failed hover cannot continue in the background.
             const until = performance.now() + timeoutMs;
@@ -2173,13 +2403,13 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
               checkCurrent();
               const covered = /intercepts pointer events/u.test(error.message || '');
               throw fastError('TARGET_NOT_ACTIONABLE', targetKind + ' hover timed out before the click', {
-                phase:mapped ? 'map-hover' : 'link-hover', dispatched:false, ...(surface.backgroundHit && {backgroundHit:true}),
+                phase:mapped ? 'map-hover' : direct ? 'direct-hover' : 'link-hover', dispatched:false, ...(surface.backgroundHit && {backgroundHit:true}),
                 ...(covered && {pointer:'covered'}),
                 next:covered ? 'inspect-blocker' : 'inspect-current-page'
               });
             }
             checkCurrent();
-            await locator(action.target,{guarded,mapped});
+            await locator(action.target,{guarded,mapped,direct});
             checkCurrent();
             options.timeout = Math.min(timeoutMs, until - performance.now());
             if (options.timeout <= 0) throw fastError('TARGET_NOT_ACTIONABLE', targetKind + ' click budget elapsed before dispatch',
@@ -2190,7 +2420,7 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
               // Playwright may still be waiting on navigation after the real
               // click. A timeout proves neither delivery nor non-delivery.
               throw fastError('ACTION_FAILED', targetKind + ' click timed out; inspect the current page without replay', {
-                phase:mapped ? 'map-click' : 'link-click', deliveryUncertain:true, doNotReplay:true, next:'inspect-current-page'
+                phase:mapped ? 'map-click' : direct ? 'direct-click' : 'link-click', deliveryUncertain:true, doNotReplay:true, next:'inspect-current-page'
               });
             }
           });
@@ -2342,7 +2572,7 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
       await cursor.dispose();
       for (const value of attached.keys()) {
         detach(value);
-        if (!value.isClosed?.()) await value.evaluate((storageKey) => { window[storageKey]?.observer?.disconnect(); delete window[storageKey]; }, key).catch(() => {});
+        if (!value.isClosed?.()) await value.evaluate((storageKey) => { window[storageKey]?.observer?.disconnect(); window[storageKey]?.wake?.(); delete window[storageKey]; }, key).catch(() => {});
       }
       refs.clear(); baselines.clear();
     }

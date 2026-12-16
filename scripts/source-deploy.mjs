@@ -96,7 +96,7 @@ async function dependencies(before) {
   requireThat(!await optional(path.join(root, 'node_modules')), 'Dependencies differ or are incomplete; use a fresh checkout');
   const selected = (await readDefaultStateLocation())?.launcher;
   // A verified pre-5 Manager does not report runtimeLocation. It cannot be this
-  // 5.x checkout with absent node_modules. Never replace an existing dependency tree.
+  // source checkout with absent node_modules. Never replace an existing dependency tree.
   requireThat(!before || before.runtimeLocation !== runtimeLocation &&
     (before.runtimeLocation || /^[34]\.\d+\.\d+$/.test(before.version)),
     'Will not install dependencies in a live or unidentified checkout');
@@ -196,12 +196,14 @@ async function main() {
     const reusable = owns(before);
     if (!reusable || values.verify) {
       await timed('smoke', async () => {
-        const help = await run(process.execPath, [cli, '--help']);
-        requireThat(['ops begin ', 'ops map ', 'ops explore ', 'ops open-stream ', 'ops collect ', 'ops bind-bit ', 'rollback|review', 'doctor ', 'smoke ']
+        const help = await run(process.execPath, [cli, 'help', 'all']);
+        requireThat(['taskmaster open ', 'taskmaster see ', 'taskmaster do ', 'taskmaster close ',
+          'ops begin ', 'ops map ', 'ops explore ', 'ops open-stream ', 'ops collect ', 'ops bind-bit ', 'rollback|review', 'doctor ', 'smoke ']
           .every(name => help.includes(name)), 'The candidate CLI lacks required operations');
         report.smoke = JSON.parse(await run(process.execPath, [path.join(root, 'scripts/source-smoke.mjs')], 95000));
         requireThat(report.smoke.ok && report.smoke.managerStopped && report.smoke.profileReleased &&
-          report.smoke.live === 'confirmed' && report.smoke.collected === 2, 'Candidate self-test failed');
+          report.smoke.live === 'confirmed' && report.smoke.changedRead === 'verified' &&
+          report.smoke.operationMap && report.smoke.collected === 2, 'Candidate self-test failed');
       });
     } else report.smoke = { skipped: true, reason: 'matching-running-runtime' };
     if (!reusable || values.verify || plan.skills.some(s => s.action === 'pending')) {
@@ -220,7 +222,8 @@ async function main() {
     });
     requireThat(owns(running) && running.state === 'ready' &&
       running.scope === (state ? 'project' : 'shared') && (!before || running.stateId === before.stateId) &&
-      ['agent.site-operation-map','agent.explore-next','agent.collection-queue','agent.site-skills','agent.bitbrowser','operations.stream']
+      ['agent.direct','agent.changed-read','agent.site-operation-map','agent.explore-next','agent.collection-queue',
+        'agent.site-skills','agent.bitbrowser','operations.stream']
         .every(c => running.capabilities.includes(c)), 'Manager verification failed; inspect manager status before retrying');
     report.manager = { pid: running.pid, scope: running.scope, reused: reusable, runtimeHash: hash };
     await timed('skillsInstall', () => plan.install());

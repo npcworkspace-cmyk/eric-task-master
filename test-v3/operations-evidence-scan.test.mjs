@@ -7,6 +7,27 @@ import { setImmediate as turn } from 'node:timers/promises';
 import { OperationsStore } from '../src/lib/operations-store.mjs';
 import { removeTestTree } from './test-fs.mjs';
 
+test('only small confirmed local receipts stay inline, including after restart', async t => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'etm-local-receipt-'));
+  t.after(() => removeTestTree(stateDir));
+  const store = await new OperationsStore({ stateDir }).init();
+  const commands = ['browse', 'collectPage', 'guarded', 'large', 'effect', 'uncertain'].map(name => ({
+    commandId: name, createdAt:new Date().toISOString(), status:'confirmed',
+    envelope:{kind:'batch', payload:{browse:name !== 'guarded' && name !== 'collectPage', collectPage:name === 'collectPage',
+      actions:[{type:'read', effect:name === 'effect'}]}},
+    reply:{text:name + '-'.repeat(name === 'large' ? 4200 : 2300), needsDecision:name === 'uncertain'}
+  }));
+  await store.update(d => { d.commands = commands; });
+  const inline = s => s.project(d => d.commands.filter(c => !c.replyRef).map(c => c.commandId));
+  assert.deepEqual(await inline(store), ['browse','collectPage']);
+  const restarted = await new OperationsStore({stateDir}).init();
+  assert.deepEqual(await inline(restarted), ['browse','collectPage']);
+  assert.deepEqual((await restarted.read()).commands, commands);
+  const custom = await new OperationsStore({stateDir, evidenceOptions:{thresholdBytes:2048}}).init();
+  assert.deepEqual(await inline(custom), []);
+  assert.deepEqual((await custom.read()).commands, commands);
+});
+
 async function fixture(t) {
   const stateDir = await mkdtemp(path.join(os.tmpdir(), 'etm-evidence-scan-'));
   t.after(() => removeTestTree(stateDir));

@@ -214,7 +214,7 @@ export async function createManager({
     });
     let agentInitialization;
     function startAgentService() {
-      agentInitialization ??= Promise.allSettled([siteSkills.warnings.load(),siteSkills.techniques.load()]).then(() => createOperationsService({
+      agentInitialization ??= Promise.allSettled([siteSkills.warnings.load(),siteSkills.techniques.load(),siteSkills.mapLessons.load()]).then(() => createOperationsService({
         stateDir: effectiveDataDir, taskService, profileStore, runtimeMetrics, shortcutTarget:siteSkills.shortcutTarget,
         operationMap:{record:graph.record,forget:maps.forget},
         onBrowseReceipt(context,command) {
@@ -354,7 +354,7 @@ export async function createManager({
             apiVersion: API_VERSION,
             capabilities: ['task.request-key', 'manager.idle-stop', 'manager.state-recovery',
               'manager.state-location', 'manager.owner-proof', 'verification.notifications',
-              'operations.durable', 'operations.stream', 'agent.live-workflow', 'agent.bitbrowser', 'agent.site-skills', 'agent.collection-queue', 'agent.profile-pool', 'agent.open-probe', 'agent.performance', 'agent.auto-learn', 'agent.explore-next','agent.site-operation-map'],
+              'operations.durable', 'operations.stream', 'agent.live-workflow', 'agent.bitbrowser', 'agent.site-skills', 'agent.collection-queue', 'agent.profile-pool', 'agent.open-probe', 'agent.performance', 'agent.auto-learn', 'agent.explore-next','agent.site-operation-map','agent.direct','agent.changed-read'],
             state: stopping ? 'stopping' : 'ready',
             ...stateLocation,
             stateChanged,
@@ -857,7 +857,7 @@ export async function createManager({
         await agentInitialization?.catch(() => null);
         await operationsService?.close();
         await taskService.close({ abandonState });
-        await Promise.all([siteSkills.warnings.flush(),siteSkills.techniques.flush()]);
+        await Promise.all([siteSkills.warnings.flush(),siteSkills.techniques.flush(),siteSkills.mapLessons.flush()]);
         verificationNotifier.close();
         if (address) {
           await new Promise((resolve, reject) => {

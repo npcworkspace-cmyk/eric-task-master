@@ -1,13 +1,49 @@
-import { operationCommandLines } from './operations-stream.mjs';
-import { operationsSchema } from './operations-schema.mjs';
+import { randomUUID } from 'node:crypto';
 import { redactSensitiveText } from './redaction.mjs';
-import { collectLivePages, openLivePage } from './live-workflow.mjs';
+import { canStream, directCommand, directReceipt, directSee } from './direct-command.mjs';
+
+const pageList = input => input && !input.kind && Object.hasOwn(input, 'pages');
 
 export async function runAgentCli(group, action, args, options, {
   apiContext, cliError, requestJson, parseJsonInput, parseIntegerOption, emit, assertAllowedOptions, health
 }) {
+  const direct = group === 'direct';
+  let directBody;
+  if (direct) {
+    const allowed = { open: ['profile','input','stream','goal'], do: ['input','stream'],
+      see: ['image','input'], close: [] };
+    assertAllowedOptions(options, ['detail', ...allowed[action]]);
+    for (const key of ['profile','state-dir','input']) {
+      if (Object.hasOwn(options, key) && (typeof options[key] !== 'string' || !options[key].trim()))
+        throw cliError('INVALID_ARGUMENT', 'Provide a nonempty value for --' + key);
+    }
+    const rest = args.slice(1);
+    if (action !== 'open' && !/^op_[a-z0-9_-]+$/iu.test(args[0] || ''))
+      throw cliError('OPERATION_REQUIRED', 'Copy the session id returned by open');
+    if (options.stream !== undefined && options.stream !== true ||
+        ['open','close'].includes(action) && args.length !== 1 ||
+        action === 'do' && Number(!!options.stream) + Number(options.input !== undefined) + Number(!!rest.length) !== 1)
+      throw cliError('INVALID_ARGUMENT', 'Use one gesture, --input JSON, or --stream. Open and close each take one argument.');
+    if (action === 'see' && rest[0] === 'receipt') {
+      if (rest.length !== 2 || !/^[a-z0-9._:-]{1,160}$/iu.test(rest[1]) || options.image !== undefined || options.input !== undefined)
+        throw cliError('INVALID_OBSERVATION','Use taskmaster see OP_ID receipt COMMAND_ID');
+      action = 'get';
+      options = { ...options, detail:'full', command:rest[1] };
+    } else if (action === 'see') directBody = directSee(rest, options, await parseJsonInput(options.input));
+    if (action === 'do' && !options.stream) {
+      const input = rest.length ? rest : await parseJsonInput(options.input);
+      if (pageList(input)) { action = 'collect'; directBody = input; }
+      else directBody = directCommand(input);
+    }
+    action = ({ open: options.stream ? 'open-stream' : 'open', do: options.stream ? 'stream' : 'command',
+      see: 'command', close: 'stop' })[action] ?? action;
+    group = 'ops';
+    const { image, stream, ...common } = options;
+    options = common;
+  }
   if (group === 'ops' && ['schema', 'help'].includes(action)) {
     assertAllowedOptions(options, ['section']);
+    const { operationsSchema } = await import('./operations-schema.mjs');
     return emit(operationsSchema({ section: options.section }), Boolean(options.json));
   }
   const isSites = group === 'sites';
@@ -23,6 +59,8 @@ export async function runAgentCli(group, action, args, options, {
     throw cliError('STDIN_INPUT_REQUIRED', 'Pipe one command per line; use an inline object or @file for opening options');
   }
   const context = await apiContext(options);
+  if (direct && !context.manager.capabilities?.includes('agent.direct'))
+    throw cliError('AGENT_RUNTIME_REQUIRED', 'Direct gestures need the matching Manager. Preserve existing sessions; do not replay.');
   if (!context.manager.capabilities?.includes('operations.durable')) {
     throw cliError('AGENT_RUNTIME_REQUIRED', 'Start this Agent build with a separate --state-dir; the running Manager does not support Agent operations.');
   }
@@ -34,13 +72,14 @@ export async function runAgentCli(group, action, args, options, {
   const request = (route, method = 'GET', body) => requestJson(context.config, route, {
     token: context.token, method, body, timeoutMs: 45000
   });
+  let id = args[0];
+  const present = receipt => direct ? directReceipt(receipt, detail, id, action === 'stop') : receipt;
   const output = (data) => {
     const value = data.operation || data.command || data.result;
     const result = value && typeof value === 'object' && !Array.isArray(value) ? { ok: data.ok, ...value } : data;
-    emit(result, Boolean(options.json));
+    emit(present(result), direct || Boolean(options.json));
     return result;
   };
-  let id = args[0];
   if (performanceReport) {
     if (!context.manager.capabilities.includes('agent.performance')) throw cliError('PERFORMANCE_UNAVAILABLE', 'Use a Manager with runtime performance reporting');
     return output(await request('/v1/agent/performance'));
@@ -100,6 +139,7 @@ export async function runAgentCli(group, action, args, options, {
         ...(options.profile && {profileId:options.profile}),
         authorization:{origins:[new URL(id).origin],allowedActions:['navigate','read','fill','select','click','locate','wait']}
       });
+      const { openLivePage } = await import('./live-workflow.mjs');
       opened = await openLivePage({url:id,body:{openProbe:{queries}},start,request,detail,waitMs:30000});
       if (!input.plan || opened.status !== 'confirmed' || opened.needsDecision)
         return output({ok:true,result:{...opened,after:opened.commandId,next:opened.status==='confirmed' && !opened.needsDecision ? 'inspect-map' : 'inspect-do-not-replay'}});
@@ -167,6 +207,7 @@ export async function runAgentCli(group, action, args, options, {
     return output({ok:true,result:{id,taskId:op.taskId,lastCommandId:last,...result}});
   }
   if (action === 'start' || action === 'open' || openStream || explore) {
+    const { openLivePage } = await import('./live-workflow.mjs');
     const body = await parseJsonInput(options.input);
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw cliError('INVALID_INPUT', 'Operation input must be an object');
     if ((body.profilePool !== undefined || body.profileWaitMs !== undefined) && !context.manager.capabilities.includes('agent.profile-pool')) {
@@ -176,6 +217,15 @@ export async function runAgentCli(group, action, args, options, {
       throw cliError('PROFILE_SELECTION_CONFLICT', '--profile and input must select the same explicit Profile');
     }
     const {openProbe, ...operation} = body;
+    if (direct) {
+      if ([body.profile, body.profileId, body.browserSelection?.profileId].some(value =>
+        value !== undefined && (typeof value !== 'string' || !value.trim())) ||
+        body.browserSelection !== undefined && !body.browserSelection?.profileId)
+        throw cliError('INVALID_BROWSER_SELECTION', 'Specify a nonempty Profile or omit the selection to use the default');
+      if (operation.mapManaged || operation.localExploration)
+        throw cliError('INVALID_INPUT', 'Open a general session without managed planning or exploration flags');
+      operation.direct = true;
+    }
     if (explore) {
       assertAllowedOptions(options,['profile','goal','input']);
       if (!context.manager.capabilities.includes('agent.auto-learn') || !options.goal?.trim() ||
@@ -227,8 +277,8 @@ export async function runAgentCli(group, action, args, options, {
     const waitMs = parseIntegerOption(options['wait-ms'] ?? 30000, { name: '--wait-ms', minimum: 0, maximum: 30000 });
     const opened = await openLivePage({ url: id, body, start, request, detail, waitMs });
     if (!openStream) return output({ ok: true, result: opened });
-    await lineReply({ ok: true, ...opened });
-    if (opened.status !== 'confirmed' || opened.needsDecision || !opened.id) return;
+    await lineReply(present({ ok:true, ...opened }));
+    if (opened.status !== 'confirmed' || opened.needsDecision || !opened.id || direct && !canStream(opened)) return;
     id = opened.id;
   }
   if (action === 'list') return output(await request(`${base}?detail=${detail}`));
@@ -238,15 +288,41 @@ export async function runAgentCli(group, action, args, options, {
     name: '--wait-ms', minimum: 0, maximum: 30000
   });
   const commandQuery = `waitMs=${waitMs}&detail=${detail}`;
-  const send = (body) => request(`${route}/commands?${commandQuery}`, 'POST', body);
-  if (action === 'collect') {
-    assertAllowedOptions(options, ['input']);
-    const plan = await parseJsonInput(options.input);
-    const result = await collectLivePages({ id, plan, request });
+  // The receipt must be addressable even if the response is lost after dispatch.
+  const dispatch = async (path, body) => {
+    if (body?.operationId !== undefined && body.operationId !== id)
+      throw cliError('OPERATION_MISMATCH','The supplied operationId differs from OP_ID. No command was sent.');
+    if (Array.isArray(body?.payload?.actions) && body.payload.actions.some(a => a?.changed) && !context.manager.capabilities.includes('agent.changed-read'))
+      throw cliError('AGENT_RUNTIME_REQUIRED','This Manager cannot verify changed reads. No gesture was sent.');
+    if (!direct) return request(path, 'POST', body);
+    const commandId = body.commandId ?? 'cmd_' + randomUUID().replaceAll('-', '');
+    if (typeof commandId !== 'string' || !/^[A-Za-z0-9._:-]{1,160}$/u.test(commandId))
+      throw cliError('INVALID_COMMAND_ID','Supply a stable commandId or omit the field.');
+    try {
+      const response = await request(path, 'POST', { ...body, commandId });
+      if (!response?.command && !response?.result) throw cliError('INVALID_MANAGER_RESPONSE', 'No receipt returned');
+      return response;
+    } catch (error) {
+      if (!error.statusCode || error.statusCode >= 500) {
+        error.details = { ...error.details, operationId:id, commandId, doNotReplay:true };
+        error.nextAction = 'Inspect taskmaster see ' + id + ' receipt ' + commandId + ' before continuing. Never replay an uncertain action.';
+      }
+      throw error;
+    }
+  };
+  const send = (body) => dispatch(`${route}/commands?${commandQuery}`, body);
+  const collect = async (plan, send) => {
+    const { collectLivePages } = await import('./live-workflow.mjs');
+    const result = await collectLivePages({ id, plan, request, send });
     if (result.status === 'partial') {
       result.nextAction = 'Keep completed records. Inspect ops handoff and the original receipt. Do not rewrite or relaunch. If allowed, resolve the blocker live and verify a nonempty read on that tab before collecting remaining pages.';
     }
-    return output({ ok: true, result });
+    return result;
+  };
+  if (action === 'collect') {
+    assertAllowedOptions(options, direct ? ['input','detail'] : ['input']);
+    const plan = directBody ?? await parseJsonInput(options.input);
+    return output({ ok:true, result: await collect(plan, direct ? body => dispatch(route + '/commands?waitMs=30000&detail=full', body) : undefined) });
   }
   if (action === 'get') return output(await request(`${route}?detail=${detail}${options.command ? `&commandId=${encodeURIComponent(options.command)}` : ''}`));
   if (action === 'events' || action === 'listen') {
@@ -261,18 +337,19 @@ export async function runAgentCli(group, action, args, options, {
       cursor = data.nextCursor ?? cursor;
     }
   }
-  if (action === 'command') return output(await send(await parseJsonInput(options.input)));
+  if (action === 'command') return output(await send(directBody ?? await parseJsonInput(options.input)));
   if (action === 'stream' || openStream) {
+    const { operationCommandLines } = await import('./operations-stream.mjs');
     if (process.stdin.isTTY) throw cliError('STDIN_INPUT_REQUIRED', 'Pipe one JSON command per line to ops stream');
     const streamSessionId = context.manager.streamSessionId;
     // A replacement may only understand /commands. A separate route guarantees
     // it cannot silently ignore the generation check and dispatch this stream.
-    const streamRoute = typeof streamSessionId === 'string' && /^[A-Za-z0-9_-]{32}$/u.test(streamSessionId)
-      ? `${route}/stream-commands?${commandQuery}&streamSessionId=${streamSessionId}` : null;
+    const boundStream = typeof streamSessionId === 'string' && /^[A-Za-z0-9_-]{32}$/u.test(streamSessionId);
     const sessionChanged = () => cliError('MANAGER_SESSION_CHANGED', 'Inspect the last receipt before continuing with a different Manager');
-    const sendLine = async (body) => {
-      if (streamRoute) {
-        try { return await request(streamRoute, 'POST', body); }
+    const sendLine = async (body, full = false) => {
+      const query = full ? 'waitMs=30000&detail=full' : commandQuery;
+      if (boundStream) {
+        try { return await dispatch(`${route}/stream-commands?${query}&streamSessionId=${streamSessionId}`, body); }
         catch (error) {
           if (error.statusCode === 404 && ['NOT_FOUND', 'HTTP_404'].includes(error.code)) throw sessionChanged();
           throw error;
@@ -283,10 +360,13 @@ export async function runAgentCli(group, action, args, options, {
           manager.stateDirectoryId !== context.manager.stateDirectoryId || manager.pid !== context.manager.pid) {
         throw sessionChanged();
       }
-      return send(body);
+      return dispatch(route + '/commands?' + query, body);
     };
     const writeError = async (error) => {
-      await new Promise((resolve) => process.stdout.write(`${JSON.stringify({ ok: false, error: { code: error.code || 'AGENT_STREAM_FAILED', message: redactSensitiveText(error.message || 'Stream failed') } })}\n`, resolve));
+      const receipt = direct && error.details?.doNotReplay ? {
+        operationId: id, commandId: error.details.commandId, doNotReplay: true, nextAction:error.nextAction
+      } : {};
+      await lineReply(present({ ok: false, ...receipt, error: { code: error.code || 'AGENT_STREAM_FAILED', message: redactSensitiveText(error.message || 'Stream failed') } }));
       process.exitCode = 1;
     };
     try { for await (const line of operationCommandLines(process.stdin)) {
@@ -295,14 +375,22 @@ export async function runAgentCli(group, action, args, options, {
         let body;
         try { body = JSON.parse(line.replace(/^\uFEFF/u, '')); }
         catch { throw cliError('INVALID_JSON', 'Invalid command JSON'); }
+        if (direct && pageList(body)) {
+          const result = await collect(body, command => sendLine(command, true));
+          await lineReply(present({ok:true,...result}));
+          if (!canStream(result)) break;
+          continue;
+        }
+        if (direct) body = directCommand(body);
         if (!body || typeof body !== 'object' || Array.isArray(body)) throw cliError('INVALID_COMMAND', 'Send one Agent command object per line');
         const reply = await sendLine(body);
         const receipt = reply.command || reply.result;
-        await lineReply({ ok: reply.ok, ...receipt });
-        if (openStream && (!reply.ok || receipt?.status !== 'confirmed' || receipt.needsDecision)) break;
+        await lineReply(present({ok:reply.ok, ...receipt}));
+        if (direct ? !reply.ok || !canStream(receipt) :
+            openStream && (!reply.ok || receipt?.status !== 'confirmed' || receipt.needsDecision)) break;
       } catch (error) {
         await writeError(error);
-        if (openStream || !error.code || /^(?:MANAGER_|AGENT_STATE_|AUTH_REQUIRED|HTTP_5|ECONN|ETIMEDOUT)/u.test(error.code)) break;
+        if (direct || openStream || !error.code || /^(?:MANAGER_|AGENT_STATE_|AUTH_REQUIRED|HTTP_5|ECONN|ETIMEDOUT)/u.test(error.code)) break;
       }
     } } catch (error) { await writeError(error); }
     return;

@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import test from 'node:test';
 import { startManager } from '../src/manager.mjs';
 import { createAgentCollectionQueue } from '../src/runtime/agent-collection-queue.mjs';
+import { pageReceipt } from './fixtures/collection-receipt.mjs';
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
@@ -37,7 +38,8 @@ test('bounded read-only queue persists its schedule, prior receipts and cancella
     command: async (id, command) => { commands.push({ id, ...command }); },
     waitCommand: async (id, commandId) => {
       if (held.has(id)) { await delay(20); return { status: 'pending', operationStatus: 'running' }; }
-      return { status: 'confirmed', operationStatus: 'running', result: { actions: [{ text: `text/${id}/${commandId}` }] } };
+      const command = commands.find(c => c.id === id && c.commandId === commandId);
+      return pageReceipt(commandId, command.payload.actions[0].value, `text/${id}/${commandId}`);
     },
     action: async (id, params) => {
       assert.equal(params.action, 'stop'); stopped.push(id);
@@ -66,8 +68,13 @@ test('bounded read-only queue persists its schedule, prior receipts and cancella
     assert.deepEqual(sessions[0].authorization.allowedActions, ['navigate', 'read']);
     assert.deepEqual(sessions[0].authorization.origins, ['http://localhost']);
     assert.equal(sessions[0].showCursor, false);
-    assert.deepEqual(commands.map(({ payload }) => payload.actions[0].type), ['navigate', 'read']);
-    assert.deepEqual(commands[1].payload.preconditions, [{ url: 'http://localhost/test' }]);
+    assert.equal(sessions[0].budgets.maxRuns, 1);
+    assert.equal(commands.length, 1);
+    assert.deepEqual(commands[0].sessionGuard, { taskId: 'task-mock-1', after: null, collection: true });
+    assert.deepEqual(commands[0].payload, { collectPage: true, actions: [
+      { type: 'navigate', value: 'http://localhost/test', effect: false }, { type: 'read', target: { selector: '#record' } }
+    ] });
+    assert.equal(first.jobs[0].receipts[0].navigateId, commands[0].commandId);
 
     await queue.close(); await setup();
     current += 60000; await queue.tick();
@@ -130,6 +137,35 @@ test('bounded read-only queue persists its schedule, prior receipts and cancella
   } finally { await queue.close(); }
 });
 
+test('queue keeps the verified prefix and stops dispatch on a mismatched document', async t => {
+  const stateDir = await temporary(t);
+  const pages = ['a', 'b', 'c'].map(name => ({ url: 'http://localhost/' + name, selector: 'h1' }));
+  const commands = [];
+  const queue = await createAgentCollectionQueue({ stateDir, profileStore: { get: async id => ({ id }) },
+    operations: {
+      start: async () => ({ id: 'op', taskId: 'task' }),
+      command: async (id, command) => commands.push(command),
+      waitCommand: async (id, commandId) => {
+        const receipt = pageReceipt(commandId, pages[commands.length - 1].url, 'a'.repeat(600));
+        if (commands.length === 2) receipt.readProof.pageVersion = '1:replacement:2';
+        return receipt;
+      },
+      action: async () => ({ status: 'stopped', task: { state: 'stopped' } })
+    } });
+  t.after(() => queue.close());
+  await queue.create({ queueId: 'prefix', jobs: [{ id: 'read', profileId: 'reader', pages }] });
+  const job = getJob(await waitFor(() => queue.get('prefix'), entry => entry.status === 'failed'));
+  assert.deepEqual(commands.map(c => c.sessionGuard), [
+    { taskId: 'task', after: null, collection: true },
+    { taskId: 'task', after: 'page-1-read', collection: true }
+  ]);
+  assert.equal(job.error, 'COLLECTION_READ_UNVERIFIED');
+  assert.equal(job.recovery.nextIndex, 1);
+  assert.equal(job.receipts.length, 1);
+  assert.equal(job.receipts[0].textPreview, 'a'.repeat(512));
+  assert.equal(job.receipts[0].truncated, true);
+});
+
 test('a blank read stops scheduled copies of that lane without cancelling independent work', async t => {
   const stateDir = await temporary(t);
   let clock = Date.parse('2031-01-01T00:00:00Z');
@@ -138,9 +174,8 @@ test('a blank read stops scheduled copies of that lane without cancelling indepe
     operations: {
       start: async ({ profileId }) => { seen.push(profileId); return { id: profileId, taskId: profileId }; },
       command: async () => {},
-      waitCommand: async (id, commandId) => ({ status: 'confirmed', operationStatus: commandId.endsWith('-read') ? 'paused' : 'running',
-        pauseReason: commandId.endsWith('-read') ? { code: 'OPERATION_BUDGET_EXCEEDED' } : null,
-        result: { actions: [{ text: id === 'interactive' ? '   ' : 'found' }] } }),
+      waitCommand: async (id, commandId) => ({ ...pageReceipt(commandId, 'http://localhost/' + id, id === 'interactive' ? '   ' : 'found'),
+        operationStatus: 'paused', pauseReason: { code: 'OPERATION_BUDGET_EXCEEDED' } }),
       action: async () => ({ status: 'stopped', task: { state: 'stopped' } })
     } });
   t.after(() => queue.close());
@@ -161,9 +196,9 @@ test('collection wakes at the due time, sleeps idle, and retries an externally l
   let dispatchChecks = 0;
   const queue = await createAgentCollectionQueue({ stateDir, tickMs: 20, assertCurrentState: () => { dispatchChecks++; },
     profileStore: { get: async () => profile }, operations: {
-      start: async () => { started.push(Date.now()); return { id: `operation-${started.length}` }; },
+      start: async () => { started.push(Date.now()); return { id: `operation-${started.length}`, taskId: `task-${started.length}` }; },
       command: async () => {},
-      waitCommand: async () => ({ status: 'confirmed', operationStatus: 'running', result: { actions: [{ text: 'verified' }] } }),
+      waitCommand: async (id, commandId) => pageReceipt(commandId, 'https://example.test/record'),
       action: async () => ({ status: 'stopped', task: { state: 'stopped' } })
     } });
   const jobs = [{ id: 'read', profileId: profile.id, pages: [{ url: 'https://example.test/record', selector: '#record' }] }];
@@ -208,7 +243,7 @@ test('Agent CLI runs two simultaneous read-only jobs in isolated real Chrome Pro
       response.end('<!doctype html><main><h1 id="record">restored schedule</h1></main>');
       return;
     }
-    if (!['/record-a', '/record-b'].includes(request.url)) { response.writeHead(404); response.end(); return; }
+    if (!['/record-a', '/record-b', '/next-a', '/next-b'].includes(request.url)) { response.writeHead(404); response.end(); return; }
     hits.push(request.url);
     waiting.add({ response, route: request.url });
     if (waiting.size === 2) barrierReached = true;
@@ -233,18 +268,22 @@ test('Agent CLI runs two simultaneous read-only jobs in isolated real Chrome Pro
     assert.notEqual(a.profile.id, b.profile.id);
     const plan = { queueId: 'native-fanout', concurrency: 2, jobs: [a, b].map(({ profile }, index) => {
       const letter = index === 0 ? 'a' : 'b';
-      return { id: letter, profileId: profile.id, pages: [{ url: `${base}/record-${letter}`, selector: '#record' }] };
+      return { id: letter, profileId: profile.id, pages: ['record', 'next'].map(p => ({ url: `${base}/${p}-${letter}`, selector: '#record' })) };
     }) };
     const initial = await call('ops', 'queue-create', '--input', JSON.stringify(plan));
     assert.equal(initial.id, 'native-fanout');
     const done = await waitFor(() => call('ops', 'queue-get', initial.id), ({ status }) => !['running', 'queued'].includes(status), 45000);
     assert.equal(done.status, 'completed', JSON.stringify(done));
     assert.equal(barrierReached, true, 'Both independent tasks must reach the fixture before either one receives its first page');
-    assert.deepEqual(hits.sort(), ['/record-a', '/record-b']);
-    assert.deepEqual(done.jobs.map((job) => job.receipts[0].textPreview), ['record-a', 'record-b']);
+    assert.deepEqual(hits.sort(), ['/next-a', '/next-b', '/record-a', '/record-b']);
+    assert.deepEqual(done.jobs.map(job => job.receipts.map(r => r.textPreview)), [['record-a', 'next-a'], ['record-b', 'next-b']]);
     assert.notEqual(done.jobs[0].operationId, done.jobs[1].operationId);
     const recovered = await call('ops', 'get', done.jobs[1].operationId, '--command', done.jobs[1].receipts[0].commandId, '--detail', 'full');
     assert.equal(recovered.command.status, 'confirmed');
+    const { result, readProof } = recovered.command.reply;
+    assert.equal(result.actions.length, 2);
+    assert.equal(readProof.actionId, result.actions[1].actionId);
+    assert.equal(readProof.outcome, 'verified');
     const { profiles } = await call('profiles', 'list');
     assert.equal(profiles.filter((profile) => profile.state === 'idle').length, 2);
     assert.equal((await call('ops', 'queue-list')).queues[0].status, 'completed');

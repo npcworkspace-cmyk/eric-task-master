@@ -12,7 +12,8 @@ const official = new Map([
   ['ef61c1576a014be81c3eb5d9925fec58d62e2481605dde7db8614b6fb6d52eb4', '3.1.11'],
   ['ba4f0f4b212bdfb7828401bc2d8c8b1dee3ee1852f530631c0ca58552c4a9c3d', '4.2.1'],
   ['cfd5c428c17c06bf68c8ef47cbd6256aa06f96a1f902ca65a6984b34e4480883', '5.0.0'],
-  ['685c93b2f5f09ef723dba2bf5a4aa710e0696eed4588be6388c385fcab4d5cf5', '5.1.0']
+  ['685c93b2f5f09ef723dba2bf5a4aa710e0696eed4588be6388c385fcab4d5cf5', '5.1.0'],
+  ['cce8d57ff610f13513cfee23b06c0a8ddda3862c35e10d101734eda26c2b7746', '6.0.0']
 ]);
 
 const optional = async file => lstat(file).catch(e => { if (e.code !== 'ENOENT') throw e; });

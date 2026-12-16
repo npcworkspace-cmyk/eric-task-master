@@ -1,4 +1,5 @@
-import { fingerprint, opsError, scopeIncludes } from './operations-contracts.mjs';
+import { fingerprint, opsError, scopeIncludes, verifiedPageRead } from './operations-contracts.mjs';
+import { sameDocument } from './operations-actions.mjs';
 import { redactSensitiveText } from './redaction.mjs';
 import { entrySearch } from '../runtime/agent-probe.mjs';
 
@@ -43,9 +44,59 @@ export async function openLivePage({ url, body, start, request, detail, waitMs }
   }
 }
 
-// The CLI only sequences existing page primitives. The Manager remains the
-// authority for each receipt, the live Profile and every pause or takeover.
-export async function collectLivePages({ id, plan, request }) {
+// Foreground and scheduled collection share one guarded command per page.
+// The transport only delivers the command; it never decides what to commit.
+export function createPageReader({ operationId, taskId, after = null, send }) {
+  if (!taskId) throw opsError('INVALID_SESSION_GUARD', 'A collection requires a bound task', 409);
+  const issue = async (commandId, payload, page, final = false) => {
+    const reply = await send({
+      commandId, kind: 'batch', payload, sessionGuard: { taskId, after, collection: true },
+      ...(page && { pageId: page.pageId, pageVersion: page.pageVersion })
+    });
+    if (reply?.commandId !== commandId || (reply.taskId !== undefined && reply.taskId !== taskId) ||
+        (reply.operationId !== undefined && reply.operationId !== operationId)) {
+      throw opsError('COLLECTION_RECEIPT_MISMATCH', 'Inspect the original collection command', 409);
+    }
+    // A scheduled operation can reach its exact run cap after committing
+    // the last read. Never resume it or accept a different pause reason.
+    const atCap = final && reply.operationStatus === 'paused' && reply.pauseReason?.code === 'OPERATION_BUDGET_EXCEEDED';
+    const blocked = reply.storageFailure && 'STORAGE_FAILURE' || reply.manualLock && 'MANUAL_TAKEOVER' ||
+      reply.unresolvedActionCount && 'RECONCILIATION_REQUIRED' || reply.result?.observation?.accessBarrier && 'ACCESS_BARRIER' ||
+      reply.identityStatus?.warning || reply.identityStatus?.verified === false && 'IDENTITY_UNVERIFIED' ||
+      reply.needsDecision && 'DECISION_REQUIRED';
+    if (blocked || reply.status !== 'confirmed' || (reply.operationStatus !== 'running' && !atCap)) {
+      const reason = reply.reason || reply.identityStatus?.reason || blocked || reply.pauseReason?.code ||
+        (reply.operationStatus !== 'running' ? reply.operationStatus : reply.status);
+      throw opsError(reason || 'COLLECTION_READ_FAILED', 'Inspect the original operation receipt', 409);
+    }
+    after = commandId;
+    return reply;
+  };
+  return async ({ url, selector }, commandId, { legacyNavigationId, final = false } = {}) => {
+    const navigate = { type: 'navigate', value: url, effect: false };
+    const read = { type: 'read', target: { selector } };
+    let row;
+    if (!legacyNavigationId) {
+      const reply = await issue(commandId, { collectPage: true, actions: [navigate, read] }, null, final);
+      if (verifiedPageRead(reply, url)) row = reply.result.actions[1];
+    } else {
+      // Only older Managers and strict identity sessions use two commands.
+      const nav = await issue(legacyNavigationId, { actions: [{ ...navigate, expected: { url } }] });
+      if (nav.url !== url) throw opsError('COLLECTION_DESTINATION_CHANGED', 'Navigation changed the destination', 409);
+      const reply = await issue(commandId, { preconditions: [{ url }], actions: [read] }, nav);
+      const readback = reply.result?.actions?.[0], proof = reply.readProof;
+      // Old Managers may omit readProof. Never accept a contradictory one.
+      if (reply.url === url && reply.pageId === nav.pageId && nav.pageVersion && sameDocument(reply.pageVersion, nav.pageVersion) &&
+          (!proof || proof.outcome === 'verified' && proof.pageId === nav.pageId && proof.actionId === readback?.actionId &&
+            sameDocument(proof.pageVersion, nav.pageVersion) && proof.origin === new URL(url).origin &&
+            (proof.urlHash === undefined || proof.urlHash === fingerprint(url)))) row = readback;
+    }
+    if (typeof row?.text !== 'string' || !row.text.trim()) throw opsError('COLLECTION_READ_UNVERIFIED', 'No verified text; inspect the original receipt', 409);
+    return { commandId, text: row.text.slice(0, 512), truncated: row.text.length > 512 || Boolean(row.textContinuation) };
+  };
+}
+
+export async function collectLivePages({ id, plan, request, send }) {
   if (!Array.isArray(plan?.pages) || !plan.pages.length || plan.pages.length > 40 ||
       Object.keys(plan).some(key => !['pages', 'key'].includes(key)) ||
       typeof plan.key !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/u.test(plan.key)) {
@@ -66,38 +117,21 @@ export async function collectLivePages({ id, plan, request }) {
     ...result, reason: session.next !== 'observe' ? session.next : 'LIVE_READ_REQUIRED', nextIndex: 0, needsDecision: true,
     ...(session.collectionBlocked && { recovery: session.collectionBlocked })
   };
-  const sessionGuard = { taskId: session.taskId, after: session.lastCommandId, collection: true };
-  const step = async (commandId, payload, page) => {
-    result.commandId = commandId;
-    const { command } = await request(`${route}/commands?waitMs=30000&detail=full`, 'POST', {
-      commandId, kind: 'batch', payload, sessionGuard,
-      ...(page ? { pageId: page.pageId, pageVersion: page.pageVersion } : {})
-    });
-    if (command.status !== 'confirmed' || command.operationStatus !== 'running' || command.needsDecision ||
-        command.unresolvedActionCount || command.manualLock || command.storageFailure || command.identityStatus?.warning) {
-      result.needsDecision = true;
-      result.reason = command.reason || command.identityStatus?.warning || (command.operationStatus !== 'running' ? command.operationStatus : command.status);
-      return null;
-    }
-    sessionGuard.after = commandId;
-    return command;
-  };
-  for (const [index, { url, selector }] of pages.entries()) {
+  const readPage = createPageReader({ operationId: id, taskId: session.taskId, after: session.lastCommandId,
+    send: async body => {
+      result.commandId = body.commandId;
+      const { command } = send ? await send(body) : await request(`${route}/commands?waitMs=30000&detail=full`, 'POST', body);
+      return command;
+    } });
+  for (const [index, page] of pages.entries()) {
     result.nextIndex = index;
-    const navId = `${prefix}-${index}-open`, readId = `${prefix}-${index}-read`;
     try {
-      const nav = await step(navId, { actions: [{ type: 'navigate', value: url, effect: false, expected: { url } }] });
-      if (!nav) return result;
-      if (nav.url !== url) return { ...result, reason: 'COLLECTION_DESTINATION_CHANGED', needsDecision: true };
-      const read = await step(readId, { preconditions: [{ url }], actions: [{ type: 'read', target: { selector } }] }, nav);
-      if (!read) return result;
-      const text = read.result?.actions?.[0]?.text;
-      if (read.url !== url || read.pageId !== nav.pageId || typeof text !== 'string' || !text.trim()) {
-        return { ...result, reason: 'COLLECTION_READ_UNVERIFIED', needsDecision: true };
-      }
-      result.records.push({ index, commandId: readId, text: text.slice(0, 512), truncated: text.length > 512 || Boolean(read.result.actions[0].textContinuation) });
+      const legacyNavigationId = session.collectionBatch === true ? undefined : `${prefix}-${index}-open`;
+      const record = await readPage(page, `${prefix}-${index}-read`, { legacyNavigationId });
+      result.records.push({ index, ...record });
     } catch (error) {
-      return { ...result, reason: error.code || 'COLLECTION_RECEIPT_UNAVAILABLE', needsDecision: true };
+      return { ...result, reason: error.code || 'COLLECTION_RECEIPT_UNAVAILABLE', needsDecision: true,
+        ...(error.details?.doNotReplay && {doNotReplay:true}) };
     }
   }
   return { ...result, status: 'completed', nextIndex: null };

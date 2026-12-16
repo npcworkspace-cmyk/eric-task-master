@@ -29,6 +29,11 @@ async function call(args, input) {
     ...(input ? ['--input', JSON.stringify(input)] : [])], { windowsHide: true, env, timeout });
   const result = JSON.parse(stdout);
   assert.equal(result.ok, true);
+  if (['open', 'see', 'do', 'close'].includes(args[0])) {
+    assert.equal(result.state, args[0] === 'close' ? 'closed' : 'ready', result.reason);
+    assert.ok(Array.isArray(result.items));
+    if (args[0] !== 'open') assert.equal(result.id, operationId);
+  }
   return result;
 }
 
@@ -38,7 +43,9 @@ const server = createServer((req, res) => {
   if (!routes.has(req.url)) return res.writeHead(404).end();
   hits.push(req.url);
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end('<!doctype html><main><h1>' + routes.get(req.url) + '</h1></main>');
+  const controls = req.url === '/' ?
+    `<button onclick="document.querySelector('output').textContent='Checked'">Check</button><output>Waiting</output>` : '';
+  res.end('<!doctype html><main><h1>' + routes.get(req.url) + '</h1>' + controls + '</main>');
 });
 
 try {
@@ -51,11 +58,12 @@ try {
   manager = (await call(['manager', 'start'])).manager;
   assert.equal(manager.scope, 'project');
   assert.equal(manager.version, VERSION);
+  for (const capability of ['agent.direct', 'agent.changed-read']) assert.ok(manager.capabilities.includes(capability), capability);
   assert.equal(await realpath(manager.stateDirEffective), await realpath(stateDir));
   assert.ok(isProcessAlive(manager.pid));
   profile = (await call(['profiles', 'create', 'Source smoke'])).profile;
-  const live = await call(['ops', 'open', origin + '/', '--profile', profile.id], {
-    goal: 'Read the local source fixture', authorization: { origins: [origin], allowedActions: ['navigate', 'read'] }
+  const live = await call(['open', origin + '/', '--profile', profile.id], {
+    goal: 'Check the local source fixture', authorization: { origins: [origin], allowedActions: ['navigate', 'read', 'click'] }
   });
   operationId = live.id;
   assert.equal(live.status, 'confirmed', live.reason);
@@ -63,14 +71,22 @@ try {
   assert.equal(live.browserSelection.provider, 'chrome');
   assert.equal(live.browserSelection.profileId, profile.id);
   assert.equal(live.url, origin + '/');
-  assert.ok(live.result.observation.items.some(item => item.name === 'Source ready' || item.text === 'Source ready'));
+  assert.ok(live.items.some(item => item.name === 'Source ready' || item.text === 'Source ready'));
   report.chrome = live.engineVersion;
   report.live = live.status;
-  assert.equal(live.map?.commandId,'open-page');
-  const graph = await call(['ops','map',operationId]);
-  assert.equal(graph.current.state,live.map.state);
-  assert.equal(graph.states.length,1);
+  const graph = await call(['ops', 'map', operationId]);
+  assert.equal(graph.current.commandId, 'open-page');
+  assert.equal(graph.states.length, 1);
+  assert.equal(graph.current.state, graph.states[0].id);
   report.operationMap = true;
+  const { items } = await call(['see', operationId]);
+  const ref = label => items.find(item => item.name === label || item.text === label).ref;
+  const action = await call(['do', operationId], [['click', ref('Check')], ['read', ref('Waiting'), 'changed']]);
+  const changed = action.result.actions.at(-1);
+  assert.equal(changed.text, 'Checked');
+  assert.equal(changed.changed, true);
+  assert.equal(changed.readProof.outcome, 'verified');
+  report.changedRead = changed.readProof.outcome;
   const pages = ['/one', '/two'].map(path => ({ url: origin + path, selector: 'h1' }));
   const result = await call(['ops', 'collect', operationId], { key: 'smoke', pages });
   assert.equal(result.status, 'completed', result.reason);
@@ -89,7 +105,7 @@ try {
         operationId = sessions[0].id;
       }
     }
-    if (operationId) assert.equal((await call(['ops', 'stop', operationId])).status, 'stopped');
+    if (operationId) assert.equal((await call(['close', operationId])).status, 'stopped');
     if (profile) {
       for (;;) {
         const current = (await call(['profiles', 'list'])).profiles.find(p => p.id === profile.id);

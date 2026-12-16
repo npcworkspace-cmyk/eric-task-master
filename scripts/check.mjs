@@ -66,7 +66,7 @@ async function staticChecks() {
 
   invariant(packageJson.version === VERSION, 'package.json and runtime versions differ');
   invariant(lock.version === VERSION && lock.packages?.['']?.version === VERSION, 'package-lock version differs');
-  invariant(/^6\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(VERSION), 'v6 must use a stable semantic version');
+  invariant(/^7\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u.test(VERSION), 'v7 must use a stable semantic version');
   invariant(packageJson.bin?.taskmaster === './src/cli.mjs', 'CLI binary contract changed');
   invariant(JSON.stringify(Object.keys(packageJson.dependencies || {})) === JSON.stringify(['playwright']),
     'Playwright must be the only production dependency');
@@ -97,7 +97,7 @@ async function staticChecks() {
   const references = ['references/deploy.md', 'references/live.md', 'references/scripts.md'];
   invariant(JSON.stringify(skillEntries) === JSON.stringify(['LICENSE', 'SKILL.md', ...references, 'scripts/find-launcher.ps1']),
     'portable Skill must contain its guide, three references, license and read-only Windows locator only');
-  invariant(skill.length <= 5200 && skill.split(/\r?\n/u).length <= 70, 'portable Skill entrypoint is no longer compact');
+  invariant(skill.length <= 1000 && skill.split(/\r?\n/u).length <= 25, 'portable Skill entrypoint is no longer compact');
   const guides = await Promise.all(references.map(file => readFile(path.join(skillRoot, file), 'utf8')));
   invariant(!/@modelcontextprotocol|surface-probe|full-human|journey|task type|task pack/iu.test([skill, ...guides].join('\n')),
     'portable Skill exposes a removed v2 concept');

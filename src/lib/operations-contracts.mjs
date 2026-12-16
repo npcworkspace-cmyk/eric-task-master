@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { AGENT_PAGE_COMMANDS } from './operations-actions.mjs';
+import { AGENT_PAGE_COMMANDS, sameDocument } from './operations-actions.mjs';
 
 export const MODES = Object.freeze(['auto', 'batch', 'operations']);
 export const scopeIncludes = (values, value) => Array.isArray(values) && (values.includes(value) || values.includes('*'));
@@ -12,6 +12,23 @@ export function canonical(value) {
   return JSON.stringify(value);
 }
 export const fingerprint = (value) => createHash('sha256').update(canonical(value)).digest('hex');
+
+// One page is one durable checkpoint. A completed navigation alone, or text
+// from a replaced document, must never advance the collection cursor.
+export function verifiedPageRead(reply, url) {
+  const rows = reply.result?.actions;
+  if (!Array.isArray(rows) || rows.length !== 2) return false;
+  const [navigation, read] = rows;
+  const proof = reply.readProof;
+  return reply.status === 'confirmed' && reply.url === url && !reply.needsDecision &&
+    !reply.identityStatus?.warning && reply.identityStatus?.verified !== false &&
+    !reply.result.observation?.accessBarrier && navigation?.status === 'confirmed' &&
+    proof?.outcome === 'verified' && Boolean(read?.actionId && proof.pageId && proof.pageVersion) &&
+    proof.actionId === read.actionId && proof.pageId === reply.pageId && sameDocument(proof.pageVersion, reply.pageVersion) &&
+    (proof.urlHash === undefined || proof.urlHash === fingerprint(url)) &&
+    proof.origin === new URL(url).origin && typeof read?.text === 'string' && read.text.trim().length > 0;
+}
+
 export function selectMode({ modePolicy = 'auto', mode, skillMode, intent, manualLock = false } = {}) {
   for (const value of [modePolicy, mode, skillMode].filter((value) => value !== undefined)) {
     if (!MODES.includes(value)) throw opsError('INVALID_MODE', 'Mode must be auto, batch or operations');

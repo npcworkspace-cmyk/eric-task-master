@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createOperationsService } from '../src/runtime/operations-service.mjs';
+import { directCommand, directReceipt } from '../src/lib/direct-command.mjs';
 import { OperationsStore } from '../src/lib/operations-store.mjs';
 import { operationsSchema } from '../src/lib/operations-schema.mjs';
 import { validateFastCommand } from '../src/runtime/fast-session.mjs';
@@ -26,6 +27,18 @@ async function setup(t, options = {}) {
     authorization: { accountId: 'account', resourceIds: ['resource'], origins: ['http://localhost:5555'], allowedActions: ['click', 'ads.adjust'], expiresAt: new Date(clock + 3600000).toISOString() } };
   return { service, stateDir, taskService, profileStore, tasks, resumes, controls, input, advance: (milliseconds) => { clock += milliseconds; } };
 }
+
+test('a dead direct session cannot recreate its Worker and reuse stale refs', async t => {
+  const {service,tasks,resumes} = await setup(t);
+  const op = await service.start({direct:true, mode:'operations'});
+  tasks.get(op.taskId).state = 'error';
+  await assert.rejects(service.command(op.id, {kind:'browse',payload:{direct:true,actions:[
+    { type:'click',target:{ref:'r7'} }
+  ]}}), {code:'LIVE_SESSION_CHANGED'});
+  await assert.rejects(service.action(op.id, {action:'resume'}), {code:'LIVE_SESSION_CHANGED'});
+  assert.equal(tasks.size, 1);
+  assert.equal(resumes.length, 0);
+});
 
 test('long natural language goals stay intact; only the task label is shortened', async t => {
   const {service,input,taskService} = await setup(t);
@@ -189,6 +202,23 @@ test('a worker ending before handoff releases only its undelivered command and w
   assert.equal((await service.command(op.id, command)).reply.reason, reply.reason);
   assert.equal(tasks.size, 1);
   assert.equal(resumes.length, 0);
+});
+
+test('closing a session with a delivered but unacknowledged click preserves the unknown command', async t => {
+  const { service, resumes } = await setup(t);
+  const op = await service.start({direct:true, mode:'operations'});
+  const body = { ...directCommand(['click','r2']), commandId:'sent-once' };
+  await assert.rejects(service.command(op.id,{...body,operationId:'op_different'}),{code:'OPERATION_MISMATCH'});
+  assert.equal(resumes.length,0);
+  await service.command(op.id,body);
+  const stopped = await service.action(op.id,{action:'stop'},{detail:'compact'});
+  const receipt = directReceipt(stopped,'compact',op.id,true);
+  assert.equal(receipt.status,'stopped');
+  assert.equal(receipt.state,'uncertain');
+  assert.equal(receipt.commandId,'sent-once');
+  assert.equal(receipt.doNotReplay,true);
+  assert.equal(receipt.commands[0].status,'unknown');
+  assert.equal(resumes.length,1);
 });
 
 test('a delivered command is never turned into a pre-dispatch failure or sent twice', async t => {

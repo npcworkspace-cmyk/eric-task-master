@@ -1,4 +1,5 @@
 import { redactSensitiveValue, sliceRedactedText } from './redaction.mjs';
+import { fingerprint } from './operations-contracts.mjs';
 
 const PAGE_FIELDS = ['pageId', 'pageVersion', 'url', 'title'];
 const NAMED_ROLES = new Set(['button', 'link', 'textbox', 'combobox', 'checkbox', 'radio', 'option', 'heading', 'slider', 'spinbutton']);
@@ -81,6 +82,7 @@ function fitCommandPreview(output, safe, maxChars, length, hasScene) {
     if (!action?.actionId || typeof text !== 'string' || text.length <= 256) continue;
     // A prefix must never satisfy the normal read/learning contract.
     delete action.text;
+    delete action.readProof;
     delete reply.readProof;
     action.textTruncated = true;
     action.textLength = text.length;
@@ -115,7 +117,7 @@ function integer(value, fallback, maximum, name, minimum = 1) {
   return result;
 }
 
-function compactItem(item, page) {
+function compactItem(item, page, direct) {
   const result = {};
   const privateItem = item.private === true || item.sensitive === true || item.dataPrivate === true || Object.hasOwn(item, 'data-private');
   const role = item.role || ROLE_BY_TAG[item.tag];
@@ -140,6 +142,15 @@ function compactItem(item, page) {
     }
   }
   if (item.nameExact === false) result.nameExact = false;
+  // A submit and an ordinary button can look identical. Only expose the
+  // browser's semantic kind and flags, never group ids, relations or values.
+  const control = item.control;
+  if (direct && typeof control?.kind === 'string' && !privateItem &&
+      ![item.name, item.text, item.value].some(v => typeof v === 'string' && /redacted/iu.test(v)) &&
+      /^(?:button|submit|reset|text|search|checkbox|radio|number|range|date|datetime-local|month|time|week|url|tel|color|image|select|textarea)$/u.test(control.kind)) {
+    result.kind = control.kind;
+    for (const flag of ['multiple', 'readonly', 'disabled']) if (control[flag] === true) result[flag] = true;
+  }
   if (!privateItem && item.region) result.region = item.region;
   if (!privateItem && role === 'link' && item.sameOriginLink === true) {
     result.sameOriginLink = true;
@@ -231,7 +242,7 @@ export function compactOperationsReply(fullReply, options = {}) {
       result[key] = walk(child, page);
     }
     if (sceneLike(value)) {
-      const candidates = value.items.map(item => compactItem(item, page));
+      const candidates = value.items.map(item => compactItem(item, page, options.direct === true));
       deduplicate(candidates, value.items);
       result.items = [];
       scenes.push({ output: result, original: value, candidates, page, consumed: 0, redundant: 0 });
@@ -253,10 +264,26 @@ export function compactOperationsReply(fullReply, options = {}) {
     compactSuccessReceipt(value);
   };
   receipts(result);
+  const command = result.command?.reply ?? result;
+  // Direct step receipts inherit the enclosing action and page. Never drop
+  // mismatching coordinates, or a revision sampled before a later mutation.
+  if (options.direct === true && command.status === 'confirmed' && Array.isArray(command.result?.actions) &&
+      command.result.actions.some(a => a?.readProof) && URL.canParse(command.url)) {
+    const origin = new URL(command.url).origin, urlHash = fingerprint(command.url);
+    for (const action of command.result.actions) {
+      const proof = action?.readProof;
+      if (proof?.outcome !== 'verified' || proof.actionId !== action.actionId ||
+          proof.pageId !== command.pageId || proof.origin !== origin || proof.urlHash !== urlHash) continue;
+      delete proof.actionId;
+      delete proof.pageId;
+      delete proof.origin;
+      delete proof.urlHash;
+      if (proof.pageVersion === command.pageVersion) delete proof.pageVersion;
+    }
+  }
   // Probe is not a full scene or a learning receipt. Shrink at the group
   // boundary only, never slicing a label or dropping a query. Keep counts,
   // ambiguity, blockers and coverage even when additional candidates don't fit.
-  const command = result.command?.reply ?? result;
   const entry = command.result?.observation?.matches ? command.result.observation : null;
   const probe = entry || command.result;
   if (Array.isArray(probe?.matches) && probe.search && (entry || !probe.items) &&

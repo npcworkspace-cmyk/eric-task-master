@@ -13,6 +13,7 @@ import { removeTestTree } from '../test-v3/test-fs.mjs';
 
 const seconds = Number(process.argv[2] ?? 0);
 const timing = process.argv.includes('--timing');
+const direct = process.argv.includes('--direct');
 assert.ok(Number.isInteger(seconds) && seconds >= 0 && seconds <= 3600);
 const dir = await mkdtemp(path.join(os.tmpdir(), 'etm-stream-bench-'));
 const cli = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
@@ -20,8 +21,8 @@ const http = createServer((req, res) => {
   if (!/^\/[0-2]-[0-2]$/.test(req.url)) return res.writeHead(404).end();
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end(`<!doctype html><h1>Lane ${req.url}</h1><input aria-label="Search">
-    <button onclick="document.querySelector('p').textContent=document.querySelector('input').value">Apply</button>
-    <p>Waiting</p>`);
+    <button onclick="document.querySelector('p').textContent=document.querySelector('input').value${direct ? '+String(++window.clicks)' : ''}">Apply</button>
+    <p>Waiting</p>${direct ? '<script>window.clicks=0</script>' : ''}`);
 });
 const stats = ms => {
   const ordered = [...ms].sort((a,b) => a-b);
@@ -55,7 +56,7 @@ async function call(args, input) {
   return JSON.parse(output);
 }
 function stream(id) {
-  const { child, closed } = start(['ops', 'stream', id]);
+  const { child, closed } = start(direct ? ['do', id, '--stream'] : ['ops', 'stream', id]);
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
   streams.push(async () => { child.stdin.end(); assert.equal((await closed)[0], 0); });
   return async body => {
@@ -67,7 +68,8 @@ function stream(id) {
       })]);
       assert.ok(!line.done, 'Stream closed');
       const r = JSON.parse(line.value);
-      assert.equal(r.commandId, body.commandId, line.value.slice(0, 300));
+      if (body.commandId) assert.equal(r.commandId, body.commandId, line.value.slice(0, 300));
+      else assert.ok(r.commandId);
       assert.equal(r.status, 'confirmed', line.value.slice(0, 300));
       return r;
     } finally { clearTimeout(timer); }
@@ -80,7 +82,7 @@ try {
   manager = await startManager({ dataDir: dir, port: 0, scope: 'project' });
   for (let i=0; i<(seconds ? 3 : 1); i++) {
     const { profile } = await call(['profiles','create','Bench'+i]);
-    const op = await call(['ops','open',origin+'/'+i+'-0','--profile',profile.id], {
+    const op = await call([...(direct ? [] : ['ops']),'open',origin+'/'+i+'-0','--profile',profile.id], {
       goal: 'Local CLI benchmark', authorization: { origins: [origin], allowedActions: ['navigate','new-tab','fill','click','read'] }
     });
     operations.push(op);
@@ -90,18 +92,43 @@ try {
   const cold = [], warm = [];
   for (let i=0; i<8; i++) {
     const t = performance.now();
-    const r = await call(['ops','command',operations[0].id], lookup('cli-'+i));
+    const r = await call([...(direct ? ['do'] : ['ops','command']),operations[0].id], lookup('cli-'+i));
     cold.push(performance.now()-t);
-    assert.equal(r.result.items[0].name, 'Apply');
+    assert.equal((direct ? r.items : r.result.items)[0].name, 'Apply');
   }
   const send = operations.map(op => stream(op.id));
   for (let i=0; i<31; i++) {
     const t = performance.now();
     const r = await send[0](lookup('stream-'+i));
     if (i) warm.push(performance.now()-t);
-    assert.equal(r.result.items[0].name, 'Apply');
+    assert.equal((direct ? r.items : r.result.items)[0].name, 'Apply');
   }
   console.log(JSON.stringify({cli:stats(cold),stream:stats(warm),version:operations[0].engineVersion}));
+  if (direct && !seconds) {
+    const {id} = operations[0];
+    const scene = await call(['see',id]);
+    const ref = name => scene.items.find(item => item.name === name || item.text === name).ref;
+    const city = ref('Search'), button = ref('Apply'), result = ref('Waiting');
+    const samples = { split:[], grouped:[], streamed:[] };
+    let clicks = 0;
+    for (let i=0; i<6; i++) {
+      const methods = Object.keys(samples);
+      for (let j=0; j<methods.length; j++) {
+        const method = methods[(i+j)%methods.length], value = method + '-' + i + ':';
+        const steps = [['fill',city,value],['click',button],['read',result]];
+        const start = performance.now();
+        let receipt;
+        if (method === 'split') for (const step of steps) {
+          receipt = await call(['do',id,...step]);
+          assert.equal(receipt.status, 'confirmed');
+        }
+        else receipt = await (method === 'grouped' ? call(['do',id],steps) : send[0](steps));
+        samples[method].push(performance.now() - start);
+        assert.equal(receipt.result.actions.at(-1).text, value + ++clicks);
+      }
+    }
+    console.log(JSON.stringify({clicks,...Object.fromEntries(Object.entries(samples).map(([k,v]) => [k,stats(v)]))}));
+  }
   if (seconds) {
     const tabs = operations.map(op => [op.pageId]);
     for (const [i, issue] of send.entries()) for (let j=1; j<=2; j++) {
@@ -116,16 +143,17 @@ try {
     while (performance.now()-started < seconds*1000) {
       const j = tick%3;
       const results = await Promise.allSettled(send.map(async (issue,i) => {
-        const pageId = tabs[i][j], value = i+'-'+j+'-'+tick;
+        const pageId = tabs[i][j], value = i+'-'+j+'-'+tick+(direct ? ':' : '');
+        const expectedText = direct ? value + (Math.floor(tick / 3) + 1) : value;
         const t = performance.now();
         const sample = timing && tick < 12;
         const r = await issue({commandId:'step-'+tick,kind:'browse',payload:{...(sample && {diagnostics:true}), actions:[
           {pageId,type:'fill',target:{selector:'input'},value},
-          {type:'click',target:{selector:'button'},expected:{selector:'p',text:value}}
+          {type:'click',target:{selector:'button'},expected:{selector:'p',text:expectedText}}
         ]}});
         assert.equal(r.pageId,pageId);
         assert.equal(r.url,origin+'/'+i+'-'+j);
-        assert.ok(r.result.observation.items.some(item=>item.text===value));
+        assert.ok((direct ? r.items : r.result.observation.items).some(item=>item.text===expectedText));
         samples[i].push(performance.now()-t);
         if (sample) traces.push({ lane:i, tab:j, tick, file:r.diagnostics.receiptTimingRef });
       }));
@@ -153,7 +181,7 @@ try {
 } finally {
   try {
     const closed = await Promise.allSettled(streams.map(end => end()));
-    const stopped = await Promise.allSettled(operations.map(op=>call(['ops','stop',op.id])));
+    const stopped = await Promise.allSettled(operations.map(op=>call(direct ? ['close',op.id] : ['ops','stop',op.id])));
     for (const r of [...closed,...stopped]) if (r.status==='rejected') throw r.reason;
     if (operations.length) assert.ok((await call(['profiles','list'])).profiles.every(p=>p.state==='idle'));
   } finally {

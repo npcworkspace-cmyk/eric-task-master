@@ -121,7 +121,40 @@ export function normalizeOperationsCommand(value = {}) {
       }
       return { ...action, actionId: action.actionId || `action_${prefix}_${index + 1}`, effect: command.payload.browse === true ? false : actionHasEffect(action) };
     });
+    if (Array.isArray(command.payload.actions)) validateChangedRead(command.payload);
     if (command.payload.outcome !== undefined) command.payload.outcome = normalizeBrowseOutcome(command.payload);
+    if (command.payload.collectPage !== undefined) {
+      const { collectPage, actions } = command.payload;
+      const [nav, read] = Array.isArray(actions) ? actions : [];
+      const url = typeof nav?.value === 'string' && nav.value.length <= 4096 && URL.canParse(nav.value) && new URL(nav.value);
+      if (collectPage !== true || actions?.length !== 2 || nav?.type !== 'navigate' || read?.type !== 'read' ||
+          !url || !/^https?:$/u.test(url.protocol) || url.username || url.password || url.href !== nav.value ||
+          typeof read.target?.selector !== 'string' || !read.target.selector.trim() ||
+          read.target.selector.length > 512 || Object.keys(read.target).length !== 1 ||
+          actions.some(a => a.effect || Object.keys(a).some(k => !['actionId', 'type', 'effect', a === nav ? 'value' : 'target'].includes(k))) ||
+          Object.keys(command.payload).some(k => !['collectPage', 'actions'].includes(k) &&
+            !(['preconditions', 'stopConditions', 'verify'].includes(k) && command.payload[k]?.length === 0))) {
+        throw Object.assign(new Error('Collect one explicit URL and one selector per batch.'), { code: 'INVALID_COLLECTION_PAGE', statusCode: 400 });
+      }
+    }
   }
   return command;
+}
+
+// A delta is meaningful only when sampled in the same command before the
+// specified gesture. Reject malformed pairs before any earlier step runs.
+export function validateChangedRead({ actions, direct, browse }) {
+  const refOnly = target => typeof target?.ref === 'string' && /^r[1-9]\d{0,15}$/u.test(target.ref) &&
+    Object.keys(target).length === 1;
+  for (const [i, step] of actions.entries()) {
+    if (step?.changed === undefined) continue;
+    const trigger = actions[i - 1];
+    if (direct !== true || browse !== true || step.changed !== true || step.type !== 'read' ||
+        i !== actions.length - 1 || !refOnly(step.target) || !['click','key'].includes(trigger?.type) ||
+        !refOnly(trigger.target) || step.pageId !== undefined || trigger.pageId !== undefined) {
+      throw Object.assign(new Error('End a direct group with click/key REF then read REF changed.'), {
+        code: 'INVALID_CHANGED_READ', statusCode: 400
+      });
+    }
+  }
 }

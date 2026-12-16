@@ -78,19 +78,24 @@ test('portable Skill keeps normal tasks in a compact entrypoint and links its th
   const links = [...skill.matchAll(/\[[^\]]+\]\((references\/[^)\s]+)\)/gu)].map(([, href]) => href).sort();
   assert.deepEqual(links, ['references/deploy.md', 'references/live.md', 'references/scripts.md']);
   const [deploy, live, scripts] = await Promise.all(links.map(file => readFile(new URL(file, skillRoot), 'utf8')));
-  assert.match(skill, /taskmaster ops open URL/u);
-  assert.match(skill, /ops handoff/u);
-  assert.match(skill, /ops stop OP_ID/u);
-  assert.match(skill, /taskmaster run \.\/job\.mjs/u);
-  assert.match(skill, /taskmaster follow TASK_ID/u);
-  assert.match(skill, /taskmaster stop TASK_ID/u);
-  assert.match(skill, /taskmaster resume TASK_ID/u);
-  assert.match(skill, /taskmaster delete TASK_ID/u);
-  assert.match(skill, /Do not add a preflight check to a normal task/u);
-  assert.match(skill, /For a new Agent or Skill update, locate the existing application/u);
-  assert.match(skill, /install\/update only this Skill/u);
-  assert.match(skill, /Never stop the shared Manager to install or update an Agent Skill/u);
-  assert.match(skill, /--state-dir ABSOLUTE_DIRECTORY/u);
+  for (const verb of ['open URL', 'see OP_ID', 'do OP_ID', 'close OP_ID']) assert.ok(skill.includes('taskmaster ' + verb));
+  assert.doesNotMatch(skill, /ops begin|ops explore|ops execute|run JOB/u);
+  assert.match(live, /taskmaster ops open URL/u);
+  assert.match(live, /ops handoff/u);
+  for (const token of ['id','items','result.actions','state=ready','blocked','uncertain','receipt COMMAND_ID','changed'])
+    assert.ok(skill.includes(token), token);
+  assert.doesNotMatch(skill, /result\.(observation\.)?items/u);
+  assert.match(live, /ops stop OP_ID/u);
+  assert.match(scripts, /taskmaster run \.\/job\.mjs/u);
+  assert.match(scripts, /taskmaster follow TASK_ID/u);
+  assert.match(scripts, /taskmaster stop TASK_ID/u);
+  assert.match(scripts, /taskmaster resume TASK_ID/u);
+  assert.match(scripts, /taskmaster delete TASK_ID/u);
+  assert.match(skill, /不预检/u);
+  assert.match(deploy, /For a new Agent or Skill update, locate the existing application/u);
+  assert.match(deploy, /install\/update only this Skill/u);
+  assert.match(deploy, /Never stop the shared Manager to install or update an Agent Skill/u);
+  assert.match(deploy, /--state-dir ABSOLUTE_DIRECTORY/u);
   assert.doesNotMatch(skill, /npm ci|scripts\/bootstrap\.mjs|find-launcher\.ps1/u);
   assert.match(deploy, /node scripts\/bootstrap\.mjs --skill-dir "ABSOLUTE_AGENT_SKILLS_PARENT"/u);
   assert.match(deploy, /taskmaster doctor --json/u);
@@ -105,7 +110,7 @@ test('portable Skill keeps normal tasks in a compact entrypoint and links its th
   assert.match(scripts, /manualResumeRequired/u);
   const guides = [skill, deploy, live, scripts].join('\n');
   assert.doesNotMatch(guides, /task type|surface-probe|full-human|journey|ephemeral|https?:\/\/example\.com\b/iu);
-  assert.ok(skill.length <= 5200 && skill.split(/\r?\n/u).length <= 70, 'Skill entrypoint should stay cheap to read');
+  assert.ok(skill.length <= 1000 && skill.split(/\r?\n/u).length <= 25, 'Skill entrypoint should stay cheap to read');
 });
 
 test('deployment guides reuse the Manager and leave Playwright version selection to the bundle', async () => {

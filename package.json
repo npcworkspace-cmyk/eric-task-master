@@ -1,6 +1,6 @@
 {
   "name": "eric-task-master",
-  "version": "6.0.0",
+  "version": "7.0.0",
   "description": "Source-first browser automation for desktop agents: live control, verified Site Skills, batch collection and BitBrowser.",
   "license": "MIT",
   "type": "module",

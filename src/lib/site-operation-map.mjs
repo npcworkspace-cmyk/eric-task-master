@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { cleanInformationURL } from './agent-public-url.mjs';
 import { siteSkillScene } from './agent-site-skills.mjs';
+import { fingerprint } from './operations-contracts.mjs';
 import { publicText } from './map-plan.mjs';
 
 const lifetime = 30 * 60000;
@@ -237,7 +238,9 @@ function proof({ command, reply, receipt, operationId, mapManaged }, previous, c
       return { evidence: 'verified-read', technique: 'read-exact-name', source: previous.source,
         target: target.key, outcome: hash(previous.page, target.key) };
     }
-    if (!action.target.name) return;
+    // A direct ref can only stand in for a name when we deliberately reused
+    // the last complete scene below. It must never complete a navigation.
+    if (!action.target.name && !(previous === current && payload.direct === true && action.target.ref)) return;
     if (pending && previous?.version === current.version && previous.page === current.page &&
         previous.shape === current.shape && target.role === 'heading' &&
         previous.rows[target.info.row]?.ref === target.ref) {
@@ -382,7 +385,7 @@ export function createSiteOperationMap({ siteSkills, now = Date.now } = {}) {
       const { operationId, profileId, command, reply, autoLearn, scope, goal } = input;
       if (!operationId || !profileId || !command?.commandId || command.commandId !== reply?.commandId ||
           command.operationId && command.operationId !== operationId) return null;
-      const at = prune(), owner = hash(profileId, scope, command.authorizationVersion, input.mapManaged, autoLearn, goal);
+      const at = prune(), owner = hash(profileId, scope, command.authorizationVersion, input.mapManaged, autoLearn, goal, input.direct);
       let graph = sessions.get(operationId);
       if (owner !== graph?.owner) {
         graph = { owner, tabs: new Map(), failures: new Map(), states: new Map(), edges: [], recent: new Map(), count: 0, sinceProof: 0,
@@ -396,7 +399,6 @@ export function createSiteOperationMap({ siteSkills, now = Date.now } = {}) {
       const tab = hash(reply.pageId), previous = graph.tabs.get(tab);
       const view = reply.observation || reply.result?.observation || reply.result;
       const blocker = blocked(reply, view);
-      const scene = snapshot(input, view, blocker);
       const action = payload.actions?.length === 1 && payload.actions[0];
       const verb = actions.has(action?.type) ? action.type : payload.actions?.length ? 'batch' : 'observe';
       const metrics = graph.metrics;
@@ -404,6 +406,36 @@ export function createSiteOperationMap({ siteSkills, now = Date.now } = {}) {
       metrics.actions += payload.actions?.length || 0;
       const elapsedMs = Math.min(120000, Math.max(0, Math.round(Number(reply.result?.elapsedMs) || 0)));
       metrics.elapsedMs += elapsedMs;
+      // A targeted read is not a new scene. Never teach an empty page or
+      // carry an old navigation edge across a collection boundary.
+      if (view?.metadataOnly && !blocker) {
+        graph.pending = null;
+        if (payload.collectPage) graph.tabs.delete(tab);
+        // Never manufacture a new scene from metadata. The same private owner
+        // must have observed the ref in the immediately preceding full scene;
+        // both the Worker proof and fresh metadata must still agree with it.
+        const linkedRead = input.direct === true && input.previousStep === graph.current?.commandId &&
+          payload.direct === true && !input.mapManaged && !payload.collectPage && !payload.followTab &&
+          action?.type === 'read' && action.target?.ref && previous?.source && previous.complete &&
+          graph.active === tab && graph.current?.state === previous.state && command.operationId === operationId &&
+          reply.identityStatus?.scope === 'profile' && !reply.siteWarnings?.length &&
+          reply.result?.completed === 1 && reply.result.total === 1 && !reply.result.doNotReplay &&
+          Array.isArray(view.items) && !view.items.length && ['pageId', 'pageVersion', 'url'].every(k => view[k] === reply[k]) &&
+          previous.page === hash(reply.url) && previous.version === hash(reply.pageVersion) &&
+          reply.readProof?.urlHash === fingerprint(reply.url) && proof(input, previous, previous, action);
+        const summary = { commandId, evidence: linkedRead?.evidence || 'candidate', metadataOnly: true,
+          next: linkedRead ? 'review-evidence' : 'observe' };
+        graph.current = summary;
+        keep(graph.recent, commandId, summary, 128);
+        if (linkedRead) {
+          metrics.verifiedReads++;
+          graph.sinceProof = 0;
+          if (previous.hint === linkedRead.target) metrics.reused++;
+          await advice(siteSkills?.mapLessons, previous, hash(operationId), summary, metrics, linkedRead, elapsedMs);
+        }
+        return structuredClone(summary);
+      }
+      const scene = snapshot(input, view, blocker);
       if (scene) {
         scene.state = stateFor(graph, scene, tab);
         if (scene.learnable && autoLearn === true && scope === 'private' && typeof goal === 'string' && goal.trim()) {

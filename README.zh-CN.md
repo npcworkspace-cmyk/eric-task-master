@@ -14,11 +14,28 @@
 
 适用于能运行本机命令并读取 JSON 的桌面 Agent，如 Codex、Claude Code、WorkBuddy、Hermes 和 Pi。需要仓库读取权限、Git、Node.js 22+（内置 WebSocket）、npm 和稳定版 Google Chrome。使用比特桥接还需启用比特本机 API。需要替换旧版时，请明确说「升级」；仅安装 Skill 不会切换运行中的后台。
 
-## 6.0 新特性
+## 一个浏览器会话，四条常用命令
 
-**页面打开时，先看清能做什么。** [Site Operation Map（站点操作地图）](docs/SITE-OPERATION-MAP.md) 把已访问页面、表单依赖、遮挡和已验证结果连起来。Agent 可以把同一页上能确定的几步一次交给任务大师，遇到同名选项再做决定。页面变了就重新核对；未验证的点击不算成功。
+**Agent 负责判断，任务大师负责看清页面、执行指定动作。** 把示例中的 URL 换成获准访问的网址，OP_ID 换成 `open` 返回的 `id`，REF 换成当前页面实际返回的元素 `ref`。打开时已返回页面信息，只有需要局部查看或重新观察时才用 `see`。
 
-例如「用公开票价计算器预览报价，不提交订单」：`ops begin` 边打开边探测，`ops execute` 按当前标签执行并返回逐步证据，`ops map` 查看进度。只在明确启用私有学习后积累跨任务提示。地图不会自动遍历全站、替你授权或代替真实回执。
+```sh
+taskmaster open URL
+taskmaster do OP_ID read REF
+taskmaster see OP_ID find TEXT
+taskmaster close OP_ID
+```
+
+先看顶层 `id`、`state` 和 `items`。`ready` 只表示可以继续，结果要核对 `result.actions`。用 `taskmaster do OP_ID read r2 r4` 一次读取最多 16 个当前字段。断线后用 `taskmaster see OP_ID receipt COMMAND_ID` 查原回执，不重复点击。
+
+**一次发完「填筛选词 → 点筛选 → 读新结果」。** 假设当前页的本地筛选框是 `r3`、按钮是 `r5`、可见的结果数量是 `r7`。先换成实际编号；找不到控件时，可用 `taskmaster see OP_ID probe 筛选 结果` 缩小范围。
+
+```sh
+echo '[["fill","r3","Desk"],["click","r5"],["read","r7","changed"]]' | taskmaster do OP_ID --input -
+```
+
+任务大师在点击前读取旧值，等同一节点的文字变化并稳定后返回。Agent 核对文字是否符合目标。若新旧数量可能相同，改验具体商品。一次可发 1–16 步已核实、可撤销的公开页面操作。结果不明就停下检查，不整组重跑。授权同意、提交和其他写入需要单独授权及受保护指令。同一会话可连续探索和批量读取，详见 `taskmaster do --help` 或[操作指南](docs/AGENT-RUNTIME.md)。
+
+[Site Operation Map（站点操作地图）](docs/SITE-OPERATION-MAP.md) 记录已访问的页面状态、控件依赖和变化，需要时用 `ops map` 查看。跨任务学习默认关闭。历史提示和点击回执都不能替代结果核验。
 
 **同一台电脑，只装一次。** 新 Agent 可以单独补 Skill，不必停任务或重启后台。明确要求升级时，任务大师从 GitHub `main` 获取新源码，先在独立 Chrome 里验证实时操作和批采，空闲时再切换。每一步有耗时，迁移有进度，旧数据保留。
 
@@ -35,7 +52,7 @@
 | 下周还要查，网站又换了菜单 | **Site Skill 自进化**：按需开启私有学习，审核 1–3 次点击的同源路线。能比较已验证路径、试验更短入口，或只修复改名的一步。下次仍要核对当前页面，失效的路线可以撤回。 |
 | 多个 Agent 同时工作 | **多 Profile 与比特桥接**：不同 Profile 可并行，同一 Profile 同时只允许一个任务写入。比特通过官方本机 API 打开指定的空闲环境，不改代理或指纹；停止时先清理任务标签，只关闭能确认归属且没有外来标签的窗口。 |
 
-长任务可以用 `ops open-stream` 保持连接，避免每一步都启动新的 CLI。用 `ops performance` 查看排队、写入和动作耗时。后台队列在持续高负载时会减少新任务并发，不打断已在运行的任务。
+长任务可以用 `open URL --stream` 或 `do OP_ID --stream` 复用 CLI 进程，每行发一条 JSON，收到回执再继续。断开管道不会结束浏览器会话。[命令参考](docs/AGENT-RUNTIME.md#getting-started)
 
 [公开网页探索](docs/AGENT-RUNTIME.md#fast-public-exploration) · [Site Skill 审核与回滚](docs/AGENT-RUNTIME.md#site-skills) · [比特窗口归属](docs/AGENT-RUNTIME.md#bitbrowser-window-ownership) · [长任务诊断](docs/AGENT-RUNTIME.md#long-sessions)
 
@@ -63,8 +80,8 @@ node scripts/bootstrap.mjs --skill-dir "/absolute/path/to/skills"
 
 | 告诉 Agent | 建议做法 |
 | --- | --- |
-| 「打开这份目录，找到售后条款并标明出处。」 | `ops open` 实时查看。已授权的本机 Chrome 公开页问题也可用 `ops explore` 从首页探索。 |
-| 「采集这些商品页，每页的型号和价格都要能复核。」 | 优先使用获准的原生导出。没有导出时，用 `ops collect` 读取已验证的稳定字段，保留来源和命令编号。 |
+| 「打开这份目录，找到售后条款并标明出处。」 | 从当前页面的链接中选择入口，读取对应章节，保留来源网址。 |
+| 「采集这些商品页，每页的型号和价格都要能复核。」 | 优先使用获准的原生导出。否则先核对样本，再用同一会话的 `do OP_ID --input '@pages.json'` 读取剩余页面。 |
 | 「接下来三天，每天看一次这几页有没有变化。」 | `ops queue-create` 安排有限次数的只读任务。后台保留各次结果，Agent 再进行比对。 |
 | 「接着上次没做完的任务。」 | `ops handoff` 查找现场，核对目标、Profile 和最后回执后再决定下一步。 |
 
@@ -80,51 +97,8 @@ node scripts/bootstrap.mjs --skill-dir "/absolute/path/to/skills"
 
 - **谁做判断？** 桌面 Agent 理解限制、挑选操作并复核结果。交互中遇到新分支，需要 Agent 在线。已提交的脚本和定时队列可在本机 Manager 运行期间继续工作，不依赖聊天窗口。
 - **谁保存状态？** 同一系统用户下的 Agent 默认共享一个 Manager 和 Profile 池。Manager 只监听 `127.0.0.1`，无需 MCP 注册、浏览器插件或配对码。独立项目在每条命令都指定相同的 `--state-dir 绝对目录`。
-- **谁负责收尾？** Agent 完成实时任务后发送 `ops stop`，检查清理结果和 Profile 是否释放。需要人工接管或状态不明时保留现场。已落盘的成果可以在任务停止后继续读取。
-- **何时写脚本？** 有成熟流程、复杂数据处理或自定义检查点时，仍可直接提交一份 `.mjs`，使用 Playwright、CDP、HTTP、本地文件和自定义并发逻辑。可把反复验证过的流程整理成专业 Skill。
-
-## 自定义脚本路径
-
-```bash
-taskmaster run ./job.mjs --input '@./input.json' --detach --json
-taskmaster panel --json
-taskmaster follow TASK_ID --wait-ms 60000 --json
-taskmaster files TASK_ID --json
-```
-
-第一次 `follow` 不需要游标；后续调用使用返回的 `after` 值继续读取：`taskmaster follow TASK_ID --after AFTER --wait-ms 60000 --json`。不指定 `--profile` 时使用面板中的默认 Profile。Manager 未启动时，`run` 会自动在后台启动。所有命令都支持 `--json`，便于不同 Agent 稳定解析。
-
-`panel --json` 只返回固定面板地址，不打开浏览器。多个任务复用同一链接；明确需要打开面板时才执行 `taskmaster panel`。任务使用的浏览器窗口在任务结束后关闭，手动打开的管理面板保留。
-
-最小任务：
-
-```js
-export async function run({ page, input, outputDir, progress, signal }) {
-  await page.goto(input.url, { waitUntil: 'domcontentloaded' });
-  const title = await page.title();
-  await progress({ current: 1, total: 1, message: '已读取标题' });
-  return { title, outputDir, aborted: signal.aborted };
-}
-```
-
-提交时只冻结入口 `.mjs`。请保持单文件自包含：可以使用 Node.js 内置模块、裸导入 `playwright`、任务 `input`、绝对路径和 `outputDir`；入口旁边的相对导入或资源不会被自动复制。
-
-## 核心命令
-
-```bash
-taskmaster status --json
-taskmaster profiles list --json
-taskmaster profiles create NAME --json
-taskmaster profiles default NAME_OR_ID --json
-taskmaster run ./job.mjs --input '@./input.json' --detach --json
-taskmaster follow TASK_ID --wait-ms 60000 --json
-taskmaster files TASK_ID --json
-taskmaster files TASK_ID --read RELATIVE_PATH --json
-taskmaster stop TASK_ID --json
-taskmaster resume TASK_ID --json
-taskmaster delete TASK_ID --json
-taskmaster panel
-```
+- **谁负责收尾？** Agent 完成任务后发送 `close OP_ID`，检查清理结果和 Profile 是否释放。需要人工接管或状态不明时保留现场。已保存的成果可以继续读取。
+- **已有脚本怎么办？** 本机 Chrome 仍支持用 `taskmaster run ./job.mjs` 运行可信的现成脚本。它会启动独立任务；不要为了处理页面上的阻挡而反复改写脚本。[脚本参考](skills/eric-task-master/references/scripts.md)
 
 ## 长任务、验证和结果
 

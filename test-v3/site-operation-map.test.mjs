@@ -56,6 +56,25 @@ async function fixture(t) {
   return { start, raw: () => readFile(file, 'utf8'), expire: () => { time += 7 * 86400000; } };
 }
 
+test('a targeted read never implies an empty page or a verified route', async () => {
+  const map = createSiteOperationMap();
+  await map.record(record('op','start',home,[link]));
+  const step = record('op','read',home,[],{type:'read',target:{ref:link.ref}});
+  step.reply.result.observation.metadataOnly = true;
+  step.reply.result.actions[0].text = link.name;
+  const receipt = await map.record(step);
+  assert.equal(receipt.metadataOnly,true);
+  assert.equal(receipt.evidence,'candidate');
+  assert.deepEqual(await map.record(step),receipt);
+  const graph = map.inspect('op');
+  assert.equal(graph.metrics.commands,2);
+  assert.equal(graph.metrics.verifiedReads,0);
+  assert.equal(graph.states.length,1);
+  assert.equal(graph.edges.length,0);
+  const next = await map.record(record('op','changed',{...home,pageVersion:'0:doc:2'},[link,heading]));
+  assert.deepEqual(next.delta,{kind:'spa',added:1,changed:0,removed:0});
+});
+
 test('form dependencies and same-document deltas are structural, tab-local and non-executable', async () => {
   const map = createSiteOperationMap();
   const items = [

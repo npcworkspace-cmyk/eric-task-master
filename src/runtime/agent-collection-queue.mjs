@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { JsonStore } from '../lib/json-store.mjs';
+import { createPageReader } from '../lib/live-workflow.mjs';
 import { fingerprint, opsError } from '../lib/operations-contracts.mjs';
 
 const ID = /^[A-Za-z0-9_-]{1,64}$/u;
@@ -127,24 +128,13 @@ export async function createAgentCollectionQueue({ stateDir, operations, profile
 
   async function execute(queue, job) {
     let operationId = null, status = 'completed', errorCode;
-    const send = async (commandId, actions, preconditions = []) => {
+    const send = async command => {
       await ensureActive(queue.id, job.key);
-      const started = performance.now();
-      await operations.command(operationId, { commandId, kind: 'batch', payload: { actions, preconditions } });
+      await operations.command(operationId, command);
       const deadline = Date.now() + 30000;
       do {
-        const reply = await operations.waitCommand(operationId, commandId, 750, { detail: 'full' });
-        // The scheduler may notice the exact run cap after the last read
-        // commits but before we receive it. Accept that final receipt only,
-        // never run another command or resume the paused operation.
-        const finalReceipt = commandId === `page-${job.pages.length}-read` && reply.operationStatus === 'paused' &&
-          reply.pauseReason?.code === 'OPERATION_BUDGET_EXCEEDED';
-        if (reply.status === 'confirmed' && (reply.operationStatus === 'running' || finalReceipt) &&
-            !reply.needsDecision && !reply.identityStatus?.warning && !reply.manualLock && !reply.storageFailure && !reply.unresolvedActionCount) {
-          runtimeMetrics?.record('collectionStep',performance.now()-started);
-          return reply;
-        }
-        if (reply.status !== 'pending' || reply.operationStatus !== 'running') throw opsError(reply.reason || 'COLLECTION_READ_FAILED', 'Inspect the original operation receipt', 409);
+        const reply = await operations.waitCommand(operationId, command.commandId, 750, { detail: 'full' });
+        if (reply.status !== 'pending' || reply.operationStatus !== 'running') return reply;
         await ensureActive(queue.id, job.key);
       } while (Date.now() < deadline);
       throw opsError('COLLECTION_COMMAND_TIMEOUT', 'Inspect the original operation receipt', 409);
@@ -154,19 +144,17 @@ export async function createAgentCollectionQueue({ stateDir, operations, profile
       const profile = await exactProfile(job.profileId);
       if (profile.id !== job.boundProfileId) throw opsError('EXACT_PROFILE_REQUIRED', 'The Profile binding changed since queue creation', 409);
       const operation = await operations.start({ profileId: profile.id, mode: 'operations', showCursor: false,
-        goal: `Scheduled read: ${queue.id}/${job.key}`, budgets: { maxRuns: job.pages.length * 2, maxDurationMs: 15 * 60000 },
+        goal: `Scheduled read: ${queue.id}/${job.key}`, budgets: { maxRuns: job.pages.length, maxDurationMs: 15 * 60000 },
         authorization: { origins: [...new Set(job.pages.map(({ url }) => new URL(url).origin))], allowedActions: ['navigate', 'read'], expiresAt: iso(job.expireAt) } }, { detail: 'compact' });
       operationId = operation.id;
       await changeJob(queue.id, job.key, (item) => { item.operationId = operationId; item.taskId = operation.taskId; });
+      const readPage = createPageReader({ operationId, taskId: operation.taskId, send });
       for (const [index, page] of job.pages.entries()) {
-        const navigateId = `page-${index + 1}-navigate`, commandId = `page-${index + 1}-read`;
-        await send(navigateId, [{ type: 'navigate', value: page.url, effect: false, expected: { url: page.url } }]);
-        const reply = await send(commandId, [{ type: 'read', target: { selector: page.selector } }], [{ url: page.url }]);
-        const result = reply.result?.actions?.[0];
-        if (typeof result?.text !== 'string' || !result.text.trim()) throw opsError('COLLECTION_READ_UNVERIFIED', 'No verified text; inspect the original receipt', 409);
-        const text = result.text;
+        const started = performance.now();
+        const { commandId, text, truncated } = await readPage(page, `page-${index + 1}-read`, { final: index + 1 === job.pages.length });
+        runtimeMetrics?.record('collectionStep', performance.now() - started);
         await changeJob(queue.id, job.key, (item) => {
-          item.receipts.push({ url: page.url, navigateId, commandId, textPreview: text.slice(0, 512), truncated: text.length > 512 || Boolean(result.textContinuation), completedAt: iso(now()) });
+          item.receipts.push({ url: page.url, navigateId: commandId, commandId, textPreview: text, truncated, completedAt: iso(now()) });
         });
       }
     } catch (error) {

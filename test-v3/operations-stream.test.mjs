@@ -26,7 +26,7 @@ test('oversized JSON line fails before decoding/parsing and never yields its rem
   await assert.rejects(collect(input, 8), { code: 'COMMAND_TOO_LARGE' });
 });
 
-async function fixture(t, respond, { streamSessionId, open = false } = {}) {
+async function fixture(t, respond, { streamSessionId, open = false, direct = false } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-stream-'));
   const instance = 'stream-test-instance-00000001';
   const token = 's'.repeat(48);
@@ -39,7 +39,7 @@ async function fixture(t, respond, { streamSessionId, open = false } = {}) {
     requests.push(item);
     if (req.url === '/v1/health') {
       res.end(JSON.stringify({ service: 'eric-task-master', version: VERSION, apiVersion: 3, pid: generation.pid,
-        stateId: managerStateId(instance, directory), stateChanged: false, capabilities: ['operations.durable', 'agent.live-workflow'],
+        stateId: managerStateId(instance, directory), stateChanged: false, capabilities: ['operations.durable', 'agent.live-workflow', ...(direct ? ['agent.direct'] : [])],
         streamSessionId: generation.streamSessionId })); return;
     }
     let body = ''; for await (const chunk of req) body += chunk;
@@ -48,8 +48,8 @@ async function fixture(t, respond, { streamSessionId, open = false } = {}) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await removeTestTree(directory); });
-  const args = open ? ['open-stream', 'https://example.com/'] : ['stream', 'op_stream'];
-  const child = spawn(process.execPath, [path.join(ROOT, 'src', 'cli.mjs'), 'ops', ...args, '--state-dir', directory, '--port', String(server.address().port), '--json'], {
+  const args = direct ? ['do','op_stream','--stream'] : open ? ['ops','open-stream', 'https://example.com/'] : ['ops','stream', 'op_stream'];
+  const child = spawn(process.execPath, [path.join(ROOT, 'src', 'cli.mjs'), ...args, '--state-dir', directory, '--port', String(server.address().port), '--json'], {
     cwd: ROOT, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, NODE_OPTIONS: '',
       ERIC_TASK_MASTER_HOME: directory, ERIC_TASK_MASTER_PORT: String(server.address().port),
       ERIC_TASK_MASTER_AGENT_ID: 'operations-stream-test', ERIC_TASK_MASTER_AGENT_SKILL_VERSION: VERSION,
@@ -63,6 +63,55 @@ async function fixture(t, respond, { streamSessionId, open = false } = {}) {
   return { child, requests, completed, generation };
 }
 const confirmed = (item, res) => res.end(JSON.stringify({ ok: true, result: { commandId: item.body.commandId, status: 'confirmed', result: { echoed: item.body.kind } } }));
+
+test('a blocked peer scene stops buffered clicks even when the first scene is still loading', {timeout:15000}, async t => {
+  const result = [{loading:true,items:[]},{accessBarrier:{next:'stop'},items:[]}];
+  const f = await fixture(t, (item,res) => res.end(JSON.stringify({ok:true,command:{
+    commandId:item.body.commandId,status:'confirmed',result
+  }})), {direct:true,streamSessionId:'a'.repeat(32)});
+  f.child.stdin.end('{"kind":"observe","payload":{"scopes":["main","aside"]}}\n["click","r3"]\n');
+  const {code,replies} = await f.completed;
+  assert.equal(code,0);
+  assert.equal(f.requests.filter(r => r.method === 'POST').length,1);
+  assert.equal(replies[0].state,'blocked');
+  assert.deepEqual(replies[0].result,result);
+});
+
+test('an operation mismatch is rejected locally before sending any buffered command', async t => {
+  const f = await fixture(t, confirmed, {direct:true,streamSessionId:'a'.repeat(32)});
+  f.child.stdin.end('{"kind":"observe","operationId":"op_other"}\n["click","r3"]\n');
+  const {code,replies} = await f.completed;
+  assert.equal(code,1);
+  assert.equal(replies[0].error.code,'OPERATION_MISMATCH');
+  assert.equal(f.requests.filter(r=>r.method==='POST').length,0);
+});
+
+test('an older Manager cannot silently drop the change check and dispatch its trigger', {timeout:15000}, async t => {
+  const f = await fixture(t, confirmed, {direct:true, streamSessionId:'a'.repeat(32)});
+  f.child.stdin.end('[["click","r1"],["read","r2","changed"]]\n["click","r3"]\n');
+  const {code,replies} = await f.completed;
+  assert.equal(code,1);
+  assert.equal(replies[0].error.code,'AGENT_RUNTIME_REQUIRED');
+  assert.equal(f.requests.filter(r => r.method === 'POST').length,0);
+});
+
+test('a dropped stream reply returns the original receipt ID and discards queued clicks', {timeout:15000}, async t => {
+  const f = await fixture(t, (_, res) => res.destroy(), {direct:true, streamSessionId:'a'.repeat(32)});
+  f.child.stdin.end('["click","r12"]\n["click","r13"]\n');
+  const {code, replies} = await f.completed;
+  assert.equal(code, 1);
+  const sent = f.requests.filter(r => r.method === 'POST');
+  assert.equal(sent.length, 1);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].doNotReplay, true);
+  assert.equal(replies[0].id, 'op_stream');
+  assert.equal(replies[0].state, 'uncertain');
+  assert.deepEqual(replies[0].items, []);
+  assert.ok(replies[0].nextAction.includes('see op_stream receipt ' + sent[0].body.commandId));
+  assert.equal(replies[0].operationId, 'op_stream');
+  assert.equal(replies[0].commandId, sent[0].body.commandId);
+  assert.equal(replies[0].error.code, 'MANAGER_UNREACHABLE');
+});
 
 for (const stopAt of ['open-page', 'lookup', 'none']) {
   test('open-stream keeps the initial receipt and halts buffered commands at ' + stopAt, { timeout: 15000 }, async t => {

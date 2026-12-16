@@ -1,5 +1,12 @@
 # Changelog
 
+## 7.0.0 - 2026-12-16
+
+- Default to open, do, see and close. Compact replies share id, state and items. Inspect an original receipt without repeating the gesture. Detailed replies and the ops interface retain their shapes.
+- Group up to 16 local actions, read multiple refs together, or stream commands. Verify in-place text changes after one trigger; loading placeholders are not results.
+- Reuse the same browser session for collection, with bounded page reads and explicit partial results. Preserve free .mjs jobs, guarded actions, Site Skills and BitBrowser bindings.
+- Shorten the portable Skill, include a runnable offline script and recognize official 6.0 Skills during upgrades.
+
 ## 6.0.0 - 2026-12-15
 
 - [Site Operation Map](docs/SITE-OPERATION-MAP.md) links live page states, form relationships, blockers and evidence across committed receipts. Bounded session memory, optional private Site Skill learning, no extra browser service.

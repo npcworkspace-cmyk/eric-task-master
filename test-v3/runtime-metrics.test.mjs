@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createRuntimeMetrics } from '../src/runtime/runtime-metrics.mjs';
 import { createAgentCollectionQueue } from '../src/runtime/agent-collection-queue.mjs';
+import { pageReceipt } from './fixtures/collection-receipt.mjs';
 import { startManager } from '../src/manager.mjs';
 import { removeTestTree } from './test-fs.mjs';
 
@@ -43,7 +44,7 @@ test('dispatch narrows under pressure and fills vacant lanes after recovery with
   const operations={
     start:async ({profileId})=>{ started.push(profileId); return { id:profileId, taskId:profileId }; },
     command:async ()=>release,
-    waitCommand:async ()=>({status:'confirmed',operationStatus:'running',result:{actions:[{text:'ok'}]}}),
+    waitCommand:async (id, commandId)=>pageReceipt(commandId, 'http://localhost/read'),
     action:async id=>{ stopped.push(id); return { status:'stopped',task:{state:'stopped'} }; }
   };
   const queue=await createAgentCollectionQueue({ stateDir, runtimeMetrics:m, operations,
@@ -65,11 +66,12 @@ test('dispatch narrows under pressure and fills vacant lanes after recovery with
   for(let i=0;i<6;i++) m.record('collectionStep',2);
   await waitCount(4);
   assert.equal(new Set(started).size,4);
+  const before = m.snapshot().samples.collectionStep.total;
   unlock();
   for(let i=0;i<200 && (await queue.get('pressure')).counts.completed!==4;i++) await delay(10);
   assert.equal((await queue.get('pressure')).counts.completed,4);
   assert.deepEqual(stopped.sort(),started.sort());
-  assert.equal(m.snapshot().samples.collectionStep.total,17);
+  assert.equal(m.snapshot().samples.collectionStep.total, before + jobs.length);
 });
 
 test('performance CLI is authenticated and returns only counters, not history',async t=>{

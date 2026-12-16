@@ -119,8 +119,19 @@ export class OperationsStore {
     const { thresholdBytes = 2048, ...evidenceStoreOptions } = evidenceOptions;
     if (!Number.isSafeInteger(thresholdBytes) || thresholdBytes < 1) throw new TypeError('Invalid command reply evidence threshold');
     this.replyThresholdBytes = thresholdBytes;
+    this.localReplyThresholdBytes = evidenceOptions.thresholdBytes ?? 4096;
     this.evidence = new OperationsEvidenceStore(path.join(stateDir, 'evidence'), { ...evidenceStoreOptions, maxBytes });
     this.store = new OperationsJournalStore(path.join(stateDir, 'operations.json'), { version: 1, operations: [], actions: [], commands: [], events: [], records: [] }, { maxBytes, normalizeInitial: safeOperationsValue, ...journalOptions });
+  }
+  #threshold(command) {
+    const { kind, payload } = command.envelope || {};
+    // Keep small, successful, local-only receipts in the existing journal.
+    // Guarded writes, uncertainty, larger replies and explicit limits retain
+    // the cold-evidence policy. Restart migration must make the same decision.
+    return command.status === 'confirmed' && kind === 'batch' && !command.reply?.needsDecision &&
+      (payload?.browse === true || payload?.collectPage === true) && Array.isArray(payload.actions) &&
+      payload.actions.length && payload.actions.every(action => action?.effect === false)
+      ? this.localReplyThresholdBytes : this.replyThresholdBytes;
   }
   async init() {
     if (this.#initialized) return this;
@@ -162,7 +173,7 @@ export class OperationsStore {
     } catch (error) { this.store.fence(); throw error; }
     const migrationNeeded = await this.store.project((data) => data.commands.some((command) =>
       TERMINAL_COMMANDS.has(command.status) && Object.hasOwn(command, 'reply') &&
-      Buffer.byteLength(JSON.stringify(command.reply) ?? '') >= this.replyThresholdBytes));
+      Buffer.byteLength(JSON.stringify(command.reply) ?? '') >= this.#threshold(command)));
     // Migration retains every logical record; normal retention still runs on
     // subsequent domain updates. Blobs are durable before this reference patch.
     if (migrationNeeded) {
@@ -332,11 +343,11 @@ export class OperationsStore {
               i => tail[i - saved.length], saved, saved.length) : saved;
           }
           if (name === 'commands' && TERMINAL_COMMANDS.has(stored?.status) && Object.hasOwn(stored, 'reply')) {
-            const prepared = this.evidence.prepare(stored.reply);
+            const prepared = this.evidence.prepare(stored.reply, this.#threshold(stored));
             // A replacement reply supersedes its old reference. The old blob
             // remains immutable evidence and is not automatically deleted.
             delete stored.replyRef;
-            if (prepared.reference.bytes >= this.replyThresholdBytes) {
+            if (prepared) {
               delete stored.reply; stored.replyRef = prepared.reference;
               evidenceWrites.set(referenceKey(prepared.reference), prepared);
             }

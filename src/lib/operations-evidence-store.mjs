@@ -38,9 +38,10 @@ export class OperationsEvidenceStore {
     if (failure) throw failure.error;
   }
   filePath(reference) { validateReplyReference(reference, this.maxBytes); return path.join(this.directory, `${reference.sha256}.json`); }
-  prepare(value) {
+  prepare(value, threshold = 0) {
     const canonical = JSON.stringify(value);
     if (typeof canonical !== 'string') throw invalid('Command reply evidence must be JSON');
+    if (Buffer.byteLength(canonical) < threshold) return null;
     const bytes = Buffer.from(canonical);
     if (bytes.length > this.maxBytes) throw Object.assign(new Error('Command reply exceeds the logical operation storage limit'), { code: 'OPERATIONS_STORAGE_LIMIT', statusCode: 409 });
     const reference = { version: 1, sha256: digest(bytes), bytes: bytes.length };

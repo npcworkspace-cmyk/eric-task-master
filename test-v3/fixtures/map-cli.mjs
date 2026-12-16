@@ -25,8 +25,8 @@ export async function startMapFixture(t, fixture) {
     const options = [cli, ...args, '--json', '--state-dir', state, ...(input ? ['--input', JSON.stringify(input)] : [])];
     const result = await launch(process.execPath, options, { windowsHide: true, env, timeout: 45000 }).catch(e => e);
     const data = JSON.parse(result.stdout || result.stderr);
-    if (args[0] === 'ops' && args[1] === 'begin' && data.id) { id = data.id; stopped = false; }
-    if (args[0] === 'ops' && args[1] === 'stop' && args[2] === id && data.status === 'stopped') stopped = true;
+    if ((args[0] === 'open' || args[0] === 'ops' && args[1] === 'begin') && data.id) { id = data.id; stopped = false; }
+    if ((args[0] === 'close' && args[1] === id || args[0] === 'ops' && args[1] === 'stop' && args[2] === id) && data.status === 'stopped') stopped = true;
     if (expected !== null) assert.equal(data.error?.code, expected, JSON.stringify(data).slice(0, 900));
     return data;
   }
@@ -42,5 +42,5 @@ export async function startMapFixture(t, fixture) {
   await call(['manager', 'start']);
   started = true;
   await call(['profiles', 'create', 'Map lab']);
-  return { url: 'http://127.0.0.1:' + server.address().port + '/', records, call, ops };
+  return { url: 'http://127.0.0.1:' + server.address().port + '/', records, call, ops, state };
 }
