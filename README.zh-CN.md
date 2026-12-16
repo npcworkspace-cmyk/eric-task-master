@@ -4,28 +4,30 @@
 
 # Eric Task Master · 任务大师
 
-**把网页任务交给桌面 Agent。** 说清目标和限制，Agent 就能在本机 Chrome 或指定的比特浏览器环境里操作，带回页面证据和结果文件。无需打开面板，也不用先决定写脚本还是实时操作。
+**Agent 负责判断，任务大师是它在浏览器里的眼睛和手。** 告诉 Agent 目标和限制，它就能在本机 Chrome 或指定的比特 Profile 里查看页面、操作控件、核对结果。无需打开面板，也不用先选实时或脚本模式。
 
-[English](README.md) · 简体中文 · [源码部署](docs/SOURCE-DEPLOY.md) · [交互与采集指南](docs/AGENT-RUNTIME.md) · [Skill 社区](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill/blob/main/README.zh-CN.md) · **[NPC 官网 ↗](https://www.npctech.site/)**
+[English](README.md) · 简体中文 · [源码部署](docs/SOURCE-DEPLOY.md) · [交互与采集指南](docs/AGENT-RUNTIME.md) · [Agent Skill](skills/eric-task-master/SKILL.md) · [Skill 社区](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill/blob/main/README.zh-CN.md) · **[NPC 官网 ↗](https://www.npctech.site/)**
 
 ## 直接把这句话发给 Agent
 
 > 请从 https://github.com/npcworkspace-cmyk/eric-task-master 的 main 分支按 docs/SOURCE-DEPLOY.md 用纯源码部署 Eric 任务大师，给当前 Agent 安装同一提交的 Skill，验收后告诉我提交号和启动器路径。不下载 Release，不打包，保留现有任务和 Profile。
 
-适用于能运行本机命令并读取 JSON 的桌面 Agent，如 Codex、Claude Code、WorkBuddy、Hermes 和 Pi。需要仓库读取权限、Git、Node.js 22+（内置 WebSocket）、npm 和稳定版 Google Chrome。使用比特桥接还需启用比特本机 API。需要替换旧版时，请明确说「升级」；仅安装 Skill 不会切换运行中的后台。
+适用于能运行本机命令并读取 JSON 的桌面 Agent，如 Codex、Antigravity、Claude Code、WorkBuddy、Hermes 和 Pi。需要仓库读取权限、Git、Node.js 22+（内置 WebSocket）、npm 和稳定版 Google Chrome。使用比特桥接还需启用比特本机 API。需要替换旧版时，请明确说「升级」；仅安装 Skill 不会切换运行中的后台。
 
 ## 一个浏览器会话，四条常用命令
 
-**Agent 负责判断，任务大师负责看清页面、执行指定动作。** 把示例中的 URL 换成获准访问的网址，OP_ID 换成 `open` 返回的 `id`，REF 换成当前页面实际返回的元素 `ref`。打开时已返回页面信息，只有需要局部查看或重新观察时才用 `see`。
+**[7.0 更新要点](CHANGELOG.md)** · 打开页面就能看到可用控件。几个字段可以一起读，确定的操作可以在一条 `do` 里完成。长任务能复用连接，批采也能沿用当前会话。已有脚本照常运行，见[可直接跑的离线 .mjs 样例](skills/eric-task-master/references/scripts.md)。
+
+把 URL 换成获准访问的网址，OP_ID 换成 `open` 返回的 `id`，REF 换成当前 `items` 里的元素编号 `ref`。只有缺少信息或页面发生变化时，才需要 `see`。
 
 ```sh
 taskmaster open URL
 taskmaster do OP_ID read REF
-taskmaster see OP_ID find TEXT
+taskmaster see OP_ID find "价格"
 taskmaster close OP_ID
 ```
 
-先看顶层 `id`、`state` 和 `items`。`ready` 只表示可以继续，结果要核对 `result.actions`。用 `taskmaster do OP_ID read r2 r4` 一次读取最多 16 个当前字段。断线后用 `taskmaster see OP_ID receipt COMMAND_ID` 查原回执，不重复点击。
+查看 `state`，再核对 `result.actions` 里的文字。**`ready` 只表示能继续，不代表目标已完成。** 用 `taskmaster do OP_ID read r2 r4` 一次最多读 16 个字段。断线后用 `taskmaster see OP_ID receipt COMMAND_ID` 查原回执，不重复点击。
 
 **一次发完「填筛选词 → 点筛选 → 读新结果」。** 假设当前页的本地筛选框是 `r3`、按钮是 `r5`、可见的结果数量是 `r7`。先换成实际编号；找不到控件时，可用 `taskmaster see OP_ID probe 筛选 结果` 缩小范围。
 

@@ -1,8 +1,10 @@
 # Site Operation Map · 站点操作地图
 
-6.0 的地图是**已观察到的页面状态及其变化**。Agent 提供目标，浏览器报告实际控件和结果，Manager 根据已确认的回执推进。不预爬全站，不从 HTML 猜测后台接口，不在用户未访问的页面试点按钮。自然语言由调用方 Agent 理解，命令行不会在本机另跑模型。
+站点操作地图记录的是**已观察到的页面状态及其变化**。Agent 提供目标，浏览器报告实际控件和结果，Manager 根据已确认的回执推进。不预爬全站，不从 HTML 猜测后台接口，不在用户未访问的页面试点按钮。自然语言由调用方 Agent 理解，命令行不会在本机另跑模型。
 
-## 什么时候使用
+日常任务从 `taskmaster open URL` 开始，用 `do` 操作，缺信息时用 `see`，完成后用 `close` 释放会话。需要回顾已访问的页面和控件关系时，再用 `taskmaster ops map OP_ID --json`。参见[四条命令入门](AGENT-RUNTIME.md#getting-started)。
+
+## 什么时候使用进阶接口
 
 | 用户要做什么 | 入口 | 结束标准 |
 | --- | --- | --- |
@@ -54,7 +56,7 @@ A plan uses 1–12 exact public labels, not selectors, scripts, arbitrary keys o
 
 The CLI starts a guarded live session. The local Manager takes one plan per operation at a time. Each action passes through the normal Worker authority and receipt journal. No ordinary raw action batch can advance a managed session. The Manager checks the latest command ID and task at admission; the Worker checks the document, target, native control kind and actionability. Mapped clicks revalidate after hover. Suggestions may load asynchronously; unrelated options, changed buttons and unresolved outcomes stop the plan. The Manager stops issuing steps after a 30-second plan budget; it cannot cancel a gesture already sent. Inspect uncertain delivery before doing anything else.
 
-On authenticated sessions the graph derives from committed general Profile receipts, not from Agent claims. Compact command responses include a summary when space permits. `ops map` returns observed states, controls, edges, recent same-site routes, evidence, blockers, changes and counters. A row is a position in the corresponding observation, not a reusable ref. Partial search is not complete site coverage. Isolated DOM diagnostics can report bounded category counts when a scan fails; those counts never become clickable elements.
+On authenticated sessions the graph derives from committed general Profile receipts, not from Agent claims. Compact ops responses can include a summary; use `ops map` for the graph when working with the four direct commands. `ops map` returns observed states, controls, edges, recent same-site routes, evidence, blockers, changes and counters. A row is a position in the corresponding observation, not a reusable ref. Partial search is not complete site coverage. Isolated DOM diagnostics can report bounded category counts when a scan fails; those counts never become clickable elements.
 
 The Manager keeps up to 32 session maps (30 minutes idle), 8 tab contexts, 32 states, 64 edges and 128 recent command IDs per operation. A repeated blocker can advise changing route. This does not remove ledger evidence. Private `autoLearn:true` can save bounded, hashed, non-executable Site Skill advice for eligible public pages, never localhost. Two independent operations must corroborate a technique. Advice expires after seven days, is capped at 64 entries and requires a fresh exact match for the same Profile, goal, site, page and structure. Neither a stored hint nor an observed transition grants authority.
 

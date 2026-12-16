@@ -4,28 +4,30 @@
 
 # Eric Task Master
 
-**Give your desktop Agent a browser task, a goal and a few limits.** It can work in local Chrome or an authorized BitBrowser Profile, then bring back the evidence and files. No dashboard or manual mode selection required.
+**Your Agent decides what to do. Task Master gives it eyes and hands in the browser.** Open a page, inspect its controls, act and check the result in one session. Use local Chrome or an authorized BitBrowser Profile. No dashboard or mode selection required.
 
-English · [简体中文](README.zh-CN.md) · [Deploy from source](docs/SOURCE-DEPLOY.md) · [Agent guide](docs/AGENT-RUNTIME.md) · [Task Master Skills](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill) · **[NPC Website ↗](https://www.npctech.site/)**
+English · [简体中文](README.zh-CN.md) · [Deploy from source](docs/SOURCE-DEPLOY.md) · [Agent guide](docs/AGENT-RUNTIME.md) · [Agent Skill](skills/eric-task-master/SKILL.md) · [Task Master Skills](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill) · **[NPC Website ↗](https://www.npctech.site/)**
 
 ## Paste this into your desktop Agent
 
 > Deploy Eric Task Master from the main branch of https://github.com/npcworkspace-cmyk/eric-task-master following docs/SOURCE-DEPLOY.md. Use source only, install the Skill from the same commit for this Agent, run the checks and report the commit and launcher path. Don't download a Release, build packages or disturb existing tasks and Profiles.
 
-Use a desktop Agent that can run local commands and read JSON, such as Codex, Claude Code, WorkBuddy, Hermes or Pi. It needs read access to the repository, Git, Node.js 22+ with built-in WebSocket, npm and stable Google Chrome. For BitBrowser, enable its local API. Request an upgrade explicitly if you want to replace an older runtime. Installing a Skill alone won’t switch the running service.
+Use a desktop Agent that can run local commands and read JSON, such as Codex, Antigravity, Claude Code, WorkBuddy, Hermes or Pi. It needs read access to the repository, Git, Node.js 22+ with built-in WebSocket, npm and stable Google Chrome. For BitBrowser, enable its local API. Request an upgrade explicitly if you want to replace an older runtime. Installing a Skill alone won’t switch the running service.
 
-## One browser session
+## One browser session, four commands
 
-**The Agent decides. Task Master shows the page and performs the requested actions.** Use the authorized URL, the `id` returned by `open` and an actual element `ref` from the current page. The first receipt already includes the page; use `see` only for a closer look or a refresh.
+**[What changed in 7.0](CHANGELOG.md)** · Start with `open`. Read several fields at once, group known steps in `do` or keep a stream open for longer work. The same session can collect a list of pages. Existing scripts still run unchanged: [try the offline .mjs example](skills/eric-task-master/references/scripts.md).
+
+Replace URL with an authorized address and OP_ID with the returned `id`. Pick a `ref` from the current `items`. The opening reply already shows the page, so use `see` only if something is missing or has changed.
 
 ```sh
 taskmaster open URL
 taskmaster do OP_ID read REF
-taskmaster see OP_ID find TEXT
+taskmaster see OP_ID find "Price"
 taskmaster close OP_ID
 ```
 
-Read `id`, `state` and `items` at the top level. `ready` is not proof of success: check `result.actions`. Read up to 16 visible fields together with `taskmaster do OP_ID read r2 r4`. On a lost response, `taskmaster see OP_ID receipt COMMAND_ID` retrieves the original receipt without repeating the action.
+Check the current `state` and the text in `result.actions`. **`ready` means you can continue, not that the goal was met.** Read up to 16 fields with `taskmaster do OP_ID read r2 r4`. If a reply is lost, use `taskmaster see OP_ID receipt COMMAND_ID` to inspect it without repeating the action.
 
 **Filter a catalog in one request.** Suppose a local filter is `r3`, its apply button `r5` and a visible result count `r7`. Use the actual refs. Narrow the view with `taskmaster see OP_ID probe Filter Results` if needed.
 
