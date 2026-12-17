@@ -35,7 +35,7 @@ Use **local Google Chrome** or an explicitly selected **BitBrowser profile**. Ta
 
 > Install Eric Task Master on this computer from the latest `main` at [npcworkspace-cmyk/eric-task-master](https://github.com/npcworkspace-cmyk/eric-task-master). Follow [docs/SOURCE-DEPLOY.md](docs/SOURCE-DEPLOY.md). Install from source, update the Task Master Skill for the supported local assistants you detect, and run the smoke test. Tell me which commit is installed and how to launch it. Preserve my browser profiles and active tasks.
 
-Task Master is installed **directly from source**. There is no installer to download or package to build. On a computer where it isn't installed, you can also install it from a terminal:
+Task Master is installed **directly from the latest `main` source**. Don't use an installer from an older GitHub Release. On a computer where it isn't installed, you can also install it from a terminal:
 
 ```sh
 git clone --depth 1 --branch main https://github.com/npcworkspace-cmyk/eric-task-master.git
@@ -43,7 +43,7 @@ cd eric-task-master
 node scripts/bootstrap.mjs
 ```
 
-Follow the [source installation guide](docs/SOURCE-DEPLOY.md) to verify the installation or upgrade an existing copy. Updating a Skill alone doesn't replace the running app; upgrade it when it is idle.
+Already installed? Reuse the existing installation. For another Agent, only add or update its Task Master Skill. To get the latest app version, follow the [source installation guide](docs/SOURCE-DEPLOY.md) and upgrade after active tasks finish.
 
 ## Try your first task
 

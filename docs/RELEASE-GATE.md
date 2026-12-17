@@ -49,7 +49,7 @@ gh workflow run release.yml \
   -f confirm_immutable=true
 ```
 
-The workflow downloads `release-*` from the verified manual run. It does not rebuild the native Manager packages. It checks every manifest against the requested version and SHA, creates the small Agent Skill archive, regenerates `SHA256SUMS`, and revalidates current `main`, all three exact workflow runs, release immutability, and tag absence immediately before publication. A `RELEASE_ADMIN_TOKEN` secret with read-only repository Administration access is required to verify the immutable-release policy. Published versions and assets are never replaced.
+The workflow downloads `release-*` from the verified manual run. It does not rebuild the native Manager packages. It checks every manifest against the requested version and SHA, creates the small Agent Skill archive, regenerates `SHA256SUMS`, and revalidates current `main`, all three exact workflow runs, release immutability, and tag absence immediately before publication. It marks the verified Release as Latest and checks that GitHub's Latest endpoint returns that tag. A `RELEASE_ADMIN_TOKEN` secret with read-only repository Administration access is required to verify the immutable-release policy. Published versions and assets are never replaced.
 
 ## Read-only verification of an existing Release
 

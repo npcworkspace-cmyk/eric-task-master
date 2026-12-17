@@ -161,13 +161,21 @@ jobs:
             --draft \
             --target "${RELEASE_SHA}" \
             --title "Eric Task Master ${TAG}" \
-            --generate-notes \
-            --notes "Native packages are unsigned; verify SHA256SUMS and read UNSIGNED-BUILD.txt before installation." \
+            --notes "$(printf '%s\n' \
+              'Eric Task Master is a local browser tool by NPC. Ask your desktop Agent to find information, operate pages, or collect records in Chrome or BitBrowser.' \
+              '' \
+              '## Install' \
+              'Use the package for your operating system and architecture below, or [install the latest source from main](https://github.com/npcworkspace-cmyk/eric-task-master/blob/main/docs/SOURCE-DEPLOY.md).' \
+              'Native packages are unsigned. Verify SHA256SUMS and read UNSIGNED-BUILD.txt before installation.' \
+              '' \
+              '## Built by NPC' \
+              '[NPC · Team and services](https://www.npctech.site/) · [Press Bridge · Media sourcing and publishing](https://npcpressbridge.com/)')" \
             --repo "${GITHUB_REPOSITORY}"
-          gh release edit "${TAG}" --draft=false --repo "${GITHUB_REPOSITORY}"
+          gh release edit "${TAG}" --draft=false --latest --repo "${GITHUB_REPOSITORY}"
           test "$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG}" --jq .sha)" = "${RELEASE_SHA}"
           test "$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
             "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq .immutable)" = true
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)" = "${TAG}"
 
   verify-existing:
     if: ${{ inputs.verify_existing }}
