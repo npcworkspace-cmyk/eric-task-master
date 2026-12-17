@@ -1,14 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { sendToParent as send, sendCleanupWithAck } from './worker-channel.mjs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createOutputBudget } from '../lib/output-budget.mjs';
 import { redactSensitiveText, redactSensitiveValue } from '../lib/redaction.mjs';
-import { launchChromeProfile } from './browser-engine.mjs';
+import { launchChromeProfile, registerBrowserSelectors } from './browser-engine.mjs';
 
 const notWaiting = () => ({ accepted: false, waitId: null, reason: 'TASK_NOT_WAITING' });
 let externalResume = notWaiting;
-let activeCleanupAck = null;
 const durableRequests = new Map();
 const operationControlListeners = new Set();
 
@@ -55,39 +55,6 @@ class TaskStoppedError extends Error {
   }
 }
 
-function send(message) {
-  if (!process.connected || typeof process.send !== 'function') return;
-  try {
-    process.send(message, undefined, undefined, () => {});
-  } catch {
-    // Parent process exit is also observed through disconnect.
-  }
-}
-
-function sendCleanupWithAck(message, timeoutMs = 2_000) {
-  return new Promise((resolve) => {
-    if (!process.connected || typeof process.send !== 'function') return resolve(false);
-    const cleanupId = `cleanup_${randomUUID().replaceAll('-', '')}`;
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (activeCleanupAck?.id === cleanupId) activeCleanupAck = null;
-      resolve(value);
-    };
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    timer.unref?.();
-    activeCleanupAck = { id: cleanupId, finish };
-    try {
-      process.send({ ...message, cleanupId }, undefined, undefined, (error) => {
-        if (error) finish(false);
-      });
-    } catch {
-      finish(false);
-    }
-  });
-}
 
 function safeJson(value, { maximumBytes = 1024 * 1024 } = {}) {
   if (value === undefined) return null;
@@ -253,10 +220,6 @@ async function captureSnapshot(context, outputDir, relativePath = 'failure.png',
   return null;
 }
 
-export function resumeTaskWorker(value = null, match = {}) {
-  return externalResume(value, match).accepted;
-}
-
 export function acknowledgeTaskWorkerResume(message, sendMessage = send) {
   const result = externalResume(message.value ?? null, {
     waitId: message.waitId, probeId: message.probeId
@@ -266,6 +229,30 @@ export function acknowledgeTaskWorkerResume(message, sendMessage = send) {
     ...(message.probeId === undefined ? {} : { probeId: message.probeId })
   });
   return result.accepted;
+}
+
+// One consumable slot, no queue. Only the registered operation can fill it.
+// Register before advertising: the Manager may already hold a reserved command.
+export function nextOperationCommand(operationId, slot, signal, sendMessage, channel = process) {
+  return new Promise((resolve, reject) => {
+    const clear = () => {
+      channel.off('message', receive);
+      signal.removeEventListener('abort', abort);
+    };
+    const abort = () => { clear(); reject(signal.reason || new TaskStoppedError()); };
+    const receive = message => {
+      if (message?.type !== 'operations-command' || message.slot !== slot) return;
+      const command = message.command;
+      if (!operationId || command?.operationId !== operationId || !command.commandId) return;
+      clear();
+      sendMessage({ type: 'operations-accepted', slot, commandId: command.commandId });
+      resolve(command);
+    };
+    if (signal.aborted) return abort();
+    signal.addEventListener('abort', abort, { once: true });
+    channel.on('message', receive);
+    sendMessage({ type: 'operations-ready', slot });
+  });
 }
 
 export async function runTaskWorker(config, {
@@ -302,7 +289,6 @@ export async function runTaskWorker(config, {
     ? config.timeoutMs
     : null;
   let stopBudget = () => {};
-  let activeWait = null;
   const startedAt = new Date().toISOString();
 
   const assertActive = () => {
@@ -374,89 +360,61 @@ export async function runTaskWorker(config, {
     timeout.unref?.();
   };
 
-  const pauseTimeout = () => {
-    if (timeoutRemainingMs === null || timeoutStartedAt === null) return;
-    timeoutRemainingMs = Math.max(1, timeoutRemainingMs - (Date.now() - timeoutStartedAt));
-    timeoutStartedAt = null;
-    clearTimeout(timeout);
-    timeout = null;
-  };
-
-  const resumeWait = (value = null, { waitId, probeId } = {}) => {
-    if (!activeWait) return notWaiting();
-    const rejected = (reason) => ({ accepted: false, waitId: activeWait.id, reason });
-    if (waitId !== undefined && activeWait.id !== waitId) return rejected('TASK_WAIT_MISMATCH');
-    if (probeId !== undefined && activeWait.automaticPaused) return rejected('TASK_VERIFICATION_PAUSED');
-    if (probeId !== undefined && activeWait.probeId !== probeId) return rejected('TASK_PROBE_MISMATCH');
-    const waiter = activeWait;
-    activeWait = null;
-    waiter.resolve(value);
-    return { accepted: true, waitId: waiter.id };
-  };
-  externalResume = resumeWait;
-
-  const abortWait = () => {
-    if (!activeWait) return;
-    const waiter = activeWait;
-    activeWait = null;
-    waiter.reject(controller.signal.reason instanceof Error ? controller.signal.reason : new TaskStoppedError());
-  };
-  controller.signal.addEventListener('abort', abortWait, { once: true });
-
-  try {
-    armTimeout();
-    await abortable(() => mkdir(config.outputDir, { recursive: true, mode: 0o700 }));
-    const outputBudget = await abortable(() => createOutputBudget({ root: config.outputDir, limits: config.outputBudget }));
-    await abortable(() => outputBudget.assertWithinBudget());
-    stopBudget = outputBudget.startPeriodic((error) => {
-      if (!controller.signal.aborted) controller.abort(error);
-    });
-
-    sendMessage({ type: 'state', state: 'running', at: startedAt });
-    heartbeat = setInterval(() => sendMessage({ type: 'heartbeat', at: new Date().toISOString() }), heartbeatIntervalMs);
-    heartbeat.unref?.();
-    sendMessage({ type: 'heartbeat', at: new Date().toISOString() });
-    const playwright = await abortable(loadPlaywright);
-    // Some portable hosts can write the task directory but not OS temp.
-    // Allocate before opening a vendor window; never expose scratch as output.
-    artifactsDir = await mkdtemp(path.join(path.dirname(config.outputDir), '.browser-'));
-    context = await abortable(() => {
-      launchPromise = config.profile.bitProfileId ? (async () => {
-        if (config.builtin !== 'fast-operations') throw Object.assign(new Error('BitBrowser is Agent-operations only'), { code: 'BIT_AGENT_ONLY' });
-        const [{ openBitBrowserTask }, { registerFastReferenceSelector }, { registerAgentFrameSelector }] = await Promise.all([
-          loadBitBrowser(), import('./fast-reference-selector.mjs'), import('./agent-frame-tools.mjs')
-        ]);
-        assertActive();
-        bitBrowserLaunchAttempted = true;
-        const handle = await openBitBrowserTask(playwright, {
-          profileId: config.profile.bitProfileId, artifactsDir,
-          baseUrl: config.bitBrowser?.baseUrl,
-          apiKey: config.bitBrowser?.apiKey
-        });
-        // CDP attachment does not inherit engines registered before its default
-        // context exists. Register on this worker's Playwright after attaching.
-        try {
-          await Promise.all([registerFastReferenceSelector(playwright), registerAgentFrameSelector(playwright)]);
-        } catch {
-          const bitBrowserTabCleanupConfirmed = await handle.context.close().then(() => true, () => false);
-          throw Object.assign(new Error('Could not register exact target selectors for the attached BitBrowser window'),
-            { code: 'BITBROWSER_SELECTOR_SETUP_FAILED', bitBrowserTabCleanupConfirmed });
-        }
-        return handle.context;
-      })() : launchChromeProfile(playwright, config.profile, {
-        artifactsDir,
-        headless: !(config.builtin === 'fast-operations' ? config.input?.showWindow === true : config.showWindow === true),
-        ...(config.builtin === 'fast-operations' && config.input?.singleSendTransport === true && { serviceWorkers: 'block' })
-      });
-      return launchPromise;
-    });
-    if (config.profile.bitProfileId) {
-      context.on?.('disconnected', bitBrowserDisconnected);
-      if (context.isConnected?.() === false) bitBrowserDisconnected();
-    }
-    assertActive();
+  const live = config.builtin === 'fast-operations';
+  const execute = async (playwright, outputBudget) => {
     const page = context.pages()[0] || await abortable(() => context.newPage());
-    const browser = context.browser?.() || null;
+    const runtime = {
+      playwright, browser: context.browser?.() || null, context, page,
+      input: config.input ?? {}, outputDir: config.outputDir, signal: controller.signal
+    };
+    if (live) {
+      const { runFastSession } = await abortable(() => import('./fast-session.mjs'));
+      let slot = 0;
+      return abortable(() => runFastSession({
+        ...runtime,
+        nextCommand: () => nextOperationCommand(runtime.input.operationId, ++slot, runtime.signal, sendMessage),
+        durable: (type, payload) => durableRecord(type, payload, { sendMessage, signal: runtime.signal }),
+        onControl: listener => {
+          operationControlListeners.add(listener);
+          return () => operationControlListeners.delete(listener);
+        },
+        singleSendPolicyReady: runtime.input.singleSendTransport === true
+      }));
+    }
+    return runScript(runtime, outputBudget);
+  };
+
+  async function runScript(runtime, outputBudget) {
+    const { page } = runtime;
+    let activeWait = null;
+    const pauseTimeout = () => {
+      if (timeoutRemainingMs === null || timeoutStartedAt === null) return;
+      timeoutRemainingMs = Math.max(1, timeoutRemainingMs - (Date.now() - timeoutStartedAt));
+      timeoutStartedAt = null;
+      clearTimeout(timeout);
+      timeout = null;
+    };
+
+    const resumeWait = (value = null, { waitId, probeId } = {}) => {
+      if (!activeWait) return notWaiting();
+      const rejected = (reason) => ({ accepted: false, waitId: activeWait.id, reason });
+      if (waitId !== undefined && activeWait.id !== waitId) return rejected('TASK_WAIT_MISMATCH');
+      if (probeId !== undefined && activeWait.automaticPaused) return rejected('TASK_VERIFICATION_PAUSED');
+      if (probeId !== undefined && activeWait.probeId !== probeId) return rejected('TASK_PROBE_MISMATCH');
+      const waiter = activeWait;
+      activeWait = null;
+      waiter.resolve(value);
+      return { accepted: true, waitId: waiter.id };
+    };
+    externalResume = resumeWait;
+
+    const abortWait = () => {
+      if (!activeWait) return;
+      const waiter = activeWait;
+      activeWait = null;
+      waiter.reject(controller.signal.reason instanceof Error ? controller.signal.reason : new TaskStoppedError());
+    };
+    controller.signal.addEventListener('abort', abortWait, { once: true });
 
     const progress = async (update) => {
       if (controller.signal.aborted) throw controller.signal.reason;
@@ -588,35 +546,74 @@ export async function runTaskWorker(config, {
       }
     };
 
-    const sourceUrl = config.builtin === 'fast-operations' ? new URL('./fast-session.mjs', import.meta.url).href : `${pathToFileURL(config.modulePath).href}?task=${encodeURIComponent(config.taskId)}`;
-    const taskModule = await abortable(() => import(sourceUrl));
-    assertActive();
-    const run = config.builtin === 'fast-operations' ? taskModule.runFastSession : typeof taskModule.run === 'function'
-      ? taskModule.run
-      : typeof taskModule.default === 'function'
-        ? taskModule.default
-        : null;
-    if (!run) {
-      throw Object.assign(new TypeError('Task module must export function run(runtime) or a default function'), {
-        code: 'TASK_MODULE_INVALID'
-      });
+    try {
+      const url = pathToFileURL(config.modulePath);
+      url.searchParams.set('task', config.taskId);
+      const task = await abortable(() => import(url.href));
+      const run = typeof task.run === 'function' ? task.run : task.default;
+      if (typeof run !== 'function') {
+        throw Object.assign(new TypeError('Task module must export function run(runtime) or a default function'), {
+          code: 'TASK_MODULE_INVALID'
+        });
+      }
+      return await abortable(() => run({ ...runtime, progress, emit, wait: waitForResume }));
+    } finally {
+      controller.signal.removeEventListener('abort', abortWait);
+      externalResume = notWaiting;
     }
+  }
 
-    const result = await abortable(() => run({
-      playwright,
-      browser,
-      context,
-      page,
-      input: config.input ?? {},
-      outputDir: config.outputDir,
-      progress,
-      emit,
-      wait: waitForResume,
-      durable: (type, payload) => durableRecord(type, payload, { sendMessage, signal: controller.signal }),
-      onControl: (listener) => { operationControlListeners.add(listener); return () => operationControlListeners.delete(listener); },
-      singleSendPolicyReady: config.builtin === 'fast-operations' && config.input?.singleSendTransport === true,
-      signal: controller.signal
-    }));
+  try {
+    armTimeout();
+    await abortable(() => mkdir(config.outputDir, { recursive: true, mode: 0o700 }));
+    const outputBudget = await abortable(() => createOutputBudget({ root: config.outputDir, limits: config.outputBudget }));
+    await abortable(() => outputBudget.assertWithinBudget());
+    stopBudget = outputBudget.startPeriodic((error) => {
+      if (!controller.signal.aborted) controller.abort(error);
+    });
+
+    sendMessage({ type: 'state', state: 'running', at: startedAt });
+    heartbeat = setInterval(() => sendMessage({ type: 'heartbeat', at: new Date().toISOString() }), heartbeatIntervalMs);
+    heartbeat.unref?.();
+    sendMessage({ type: 'heartbeat', at: new Date().toISOString() });
+    const playwright = await abortable(loadPlaywright);
+    // Some portable hosts can write the task directory but not OS temp.
+    // Allocate before opening a vendor window; never expose scratch as output.
+    artifactsDir = await mkdtemp(path.join(path.dirname(config.outputDir), '.browser-'));
+    context = await abortable(() => {
+      launchPromise = config.profile.bitProfileId ? (async () => {
+        if (!live) throw Object.assign(new Error('BitBrowser is Agent-operations only'), { code: 'BIT_AGENT_ONLY' });
+        const { openBitBrowserTask } = await loadBitBrowser();
+        assertActive();
+        bitBrowserLaunchAttempted = true;
+        const handle = await openBitBrowserTask(playwright, {
+          profileId: config.profile.bitProfileId, artifactsDir,
+          baseUrl: config.bitBrowser?.baseUrl,
+          apiKey: config.bitBrowser?.apiKey
+        });
+        // CDP attachment does not inherit engines registered before its default
+        // context exists. Register on this worker's Playwright after attaching.
+        try {
+          await registerBrowserSelectors(playwright);
+        } catch {
+          const bitBrowserTabCleanupConfirmed = await handle.context.close().then(() => true, () => false);
+          throw Object.assign(new Error('Could not register exact target selectors for the attached BitBrowser window'),
+            { code: 'BITBROWSER_SELECTOR_SETUP_FAILED', bitBrowserTabCleanupConfirmed });
+        }
+        return handle.context;
+      })() : launchChromeProfile(playwright, config.profile, {
+        artifactsDir,
+        headless: !(live ? config.input?.showWindow === true : config.showWindow === true),
+        ...(live && config.input?.singleSendTransport === true && { serviceWorkers: 'block' })
+      });
+      return launchPromise;
+    });
+    if (config.profile.bitProfileId) {
+      context.on?.('disconnected', bitBrowserDisconnected);
+      if (context.isConnected?.() === false) bitBrowserDisconnected();
+    }
+    assertActive();
+    const result = await execute(playwright, outputBudget);
     await abortable(() => outputBudget.assertWithinBudget());
     assertActive();
     const normalized = safeJson(result);
@@ -634,9 +631,7 @@ export async function runTaskWorker(config, {
     stopBudget();
     clearInterval(heartbeat);
     clearTimeout(timeout);
-    controller.signal.removeEventListener('abort', abortWait);
     signal?.removeEventListener('abort', stop);
-    externalResume = notWaiting;
     operationControlListeners.clear();
     if (config.profile?.bitProfileId) context?.off?.('disconnected', bitBrowserDisconnected);
     if (!controller.signal.aborted) controller.abort(new TaskStoppedError());
@@ -690,9 +685,6 @@ if (typeof process.send === 'function') {
     if (message?.type === 'operations-durable-ack') acknowledgeOperationDurable(message);
     if (message?.type === 'operations-control') {
       void acknowledgeOperationControl(message);
-    }
-    if (message?.type === 'cleanup_ack' && activeCleanupAck?.id === message.cleanupId) {
-      activeCleanupAck.finish(true);
     }
   });
   process.on('disconnect', () => controller.abort(new TaskStoppedError()));

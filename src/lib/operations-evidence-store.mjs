@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { link, lstat, mkdir, open, readFile, rm } from 'node:fs/promises';
+import { link, lstat, mkdir, open, rm } from 'node:fs/promises';
 import path from 'node:path';
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -41,25 +41,40 @@ export class OperationsEvidenceStore {
   prepare(value, threshold = 0) {
     const canonical = JSON.stringify(value);
     if (typeof canonical !== 'string') throw invalid('Command reply evidence must be JSON');
-    if (Buffer.byteLength(canonical) < threshold) return null;
+    const length = Buffer.byteLength(canonical);
+    if (length < threshold) return null;
+    if (length > this.maxBytes) throw Object.assign(new Error('Command reply exceeds the logical operation storage limit'), { code: 'OPERATIONS_STORAGE_LIMIT', statusCode: 409 });
     const bytes = Buffer.from(canonical);
-    if (bytes.length > this.maxBytes) throw Object.assign(new Error('Command reply exceeds the logical operation storage limit'), { code: 'OPERATIONS_STORAGE_LIMIT', statusCode: 409 });
     const reference = { version: 1, sha256: digest(bytes), bytes: bytes.length };
     validateReplyReference(reference, this.maxBytes);
     return { reference, bytes };
   }
-  async read(reference) {
+  read(reference) { return this.#verified(reference, false); }
+  async #verified(reference, commit) {
     const file = this.filePath(reference);
+    let handle;
     try {
       const before = await lstat(file, { bigint: true });
       if (!before.isFile() || before.isSymbolicLink() || before.size !== BigInt(reference.bytes)) throw invalid('Command reply evidence length or file type is invalid');
-      const bytes = await readFile(file), after = await lstat(file, { bigint: true });
-      if (revision(before) !== revision(after) || bytes.length !== reference.bytes || digest(bytes) !== reference.sha256) throw invalid('Command reply evidence changed or failed its content hash');
-      return JSON.parse(bytes.toString('utf8'));
+      // A commit must sync the same descriptor whose contents were verified.
+      // Read exactly the declared size, never a growing replacement file.
+      handle = await open(file, commit ? 'r+' : 'r');
+      if (revision(before) !== revision(await handle.stat({ bigint: true }))) throw invalid('Command reply evidence changed during open');
+      const bytes = Buffer.allocUnsafe(reference.bytes);
+      for (let offset = 0; offset < bytes.length;) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (!bytesRead) throw invalid('Command reply evidence is incomplete');
+        offset += bytesRead;
+      }
+      if (digest(bytes) !== reference.sha256) throw invalid('Command reply evidence failed its content hash');
+      const value = JSON.parse(bytes.toString('utf8'));
+      if (commit) await handle.sync();
+      if (revision(before) !== revision(await lstat(file, { bigint: true }))) throw invalid('Command reply evidence changed during verification');
+      return value;
     } catch (error) {
       if (error.code === 'OPERATIONS_EVIDENCE_INVALID') throw error;
       throw invalid('Command reply evidence is missing or unreadable', error);
-    }
+    } finally { await handle?.close(); }
   }
   async put(prepared) {
     const { reference, bytes } = prepared;
@@ -77,8 +92,7 @@ export class OperationsEvidenceStore {
       catch (error) { if (error.code !== 'EEXIST') throw error; }
       // Existing content-addressed files are never overwritten or trusted by
       // their filename alone. Reopen and sync the final name before any WAL ref.
-      await this.read(reference);
-      handle = await open(destination, 'r+'); await handle.sync(); await handle.close(); handle = null;
+      await this.#verified(reference, true);
       await this.fault('afterEvidenceCommit');
       return reference;
     } finally {

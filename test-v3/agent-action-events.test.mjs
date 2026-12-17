@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { armAgentActionEvidence } from '../src/runtime/agent-action-events.mjs';
@@ -7,6 +8,23 @@ import { armAgentActionEvidence } from '../src/runtime/agent-action-events.mjs';
 const markup = `<!doctype html><button id="post" onclick="fetch('/receipt?scope=local', {method:'POST'})">Send fixture</button>
   <button id="popup" onclick="const pop=window.open('about:blank');setTimeout(()=>pop.location.href='/popup',40)">Open fixture</button>
   <a href="/download">Download fixture</a><iframe src="/frame"></iframe>`;
+
+test('a navigation immediately releases pending blank-popup listeners without a delivery',async()=>{
+  const url=()=> 'https://fixture.test/';
+  const frame={url,page:()=>page,isDetached:()=>false,parentFrame:()=>null};
+  const page=Object.assign(new EventEmitter(),{url,mainFrame:()=>frame,isClosed:()=>false});
+  const popup=Object.assign(new EventEmitter(),{opener:async()=>page,isClosed:()=>false,url:()=> 'about:blank'});
+  const watcher=armAgentActionEvidence(page,{type:'popup',url:url()+'next'});
+  try {
+    page.emit('popup',popup);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(popup.listenerCount('close'),1);
+    page.emit('framenavigated',frame);
+    assert.equal(popup.listenerCount('close'),0);
+    assert.equal(popup.listenerCount('framenavigated'),0);
+  } finally {watcher.dispose();}
+  await assert.rejects(watcher.awaitEvidence(),{code:'ACTION_EVIDENCE_DISPOSED'});
+});
 
 async function fixture(t) {
   let slowResponse;

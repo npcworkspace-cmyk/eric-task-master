@@ -84,23 +84,24 @@ export async function armBeforeUnloadWitness(page, spec, { valid = () => true } 
     if (nativeDecision !== undefined || typeof event.result !== 'boolean') { conflicting = true; return; }
     nativeDecision = event.result;
   };
+  const listeners = [
+    ['Page.frameStartedNavigating', onStarted],
+    ['Page.javascriptDialogOpening', onOpening],
+    ['Page.javascriptDialogClosed', onClosed],
+    ['Page.frameNavigated', onNavigated],
+    ['Page.navigatedWithinDocument', onUrlChange]
+  ];
   const close = async () => {
-    expired = true; complete(false);
+    if (expired) return;
+    expired = true;
+    complete(false);
     if (!cdp) return;
-    cdp.off('Page.frameStartedNavigating', onStarted);
-    cdp.off('Page.javascriptDialogOpening', onOpening);
-    cdp.off('Page.javascriptDialogClosed', onClosed);
-    cdp.off('Page.frameNavigated', onNavigated);
-    cdp.off('Page.navigatedWithinDocument', onUrlChange);
+    for (const [name, handler] of listeners) cdp.off(name, handler);
     await cdp.detach().catch(() => {});
   };
   try {
     cdp = await page.context().newCDPSession(page);
-    cdp.on('Page.frameStartedNavigating', onStarted);
-    cdp.on('Page.javascriptDialogOpening', onOpening);
-    cdp.on('Page.javascriptDialogClosed', onClosed);
-    cdp.on('Page.frameNavigated', onNavigated);
-    cdp.on('Page.navigatedWithinDocument', onUrlChange);
+    for (const [name, handler] of listeners) cdp.on(name, handler);
     await cdp.send('Page.enable');
     const { frameTree } = await cdp.send('Page.getFrameTree');
     root = frameTree?.frame;

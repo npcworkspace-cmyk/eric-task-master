@@ -34,7 +34,10 @@ test('one-file worker can bare-import Playwright and use raw runtime helpers', a
     import { chromium } from 'playwright';
     import { writeFile } from 'node:fs/promises';
     import path from 'node:path';
-    export async function run({ input, outputDir, progress, wait, page }) {
+    export async function run({ input, outputDir, progress, wait, page, ...rest }) {
+      for (const key of ['durable', 'nextCommand', 'onControl', 'singleSendPolicyReady']) {
+        if (key in rest) throw new Error('Script received a private live-session hook: ' + key);
+      }
       await progress({ current: 1, total: 2, message: 'working' });
       await wait({ reason: 'bounded delay', resumeAfterMs: 5 });
       await writeFile(path.join(outputDir, 'result.json'), JSON.stringify({ value: input.value }));

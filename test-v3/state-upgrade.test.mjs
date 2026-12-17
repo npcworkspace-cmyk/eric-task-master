@@ -52,12 +52,26 @@ async function fixture(t) {
     stateDir: selected, identityDir: source, port: 49147 } };
 }
 
+test('one migration inventory includes all physical and logical Profile directories', async t => {
+  const item = await fixture(t);
+  const ids = [id,'profile_' + 'b'.repeat(32)];
+  await writeFile(path.join(item.selected,'profiles.json'),JSON.stringify({profiles:ids.map(id=>({id,state:'idle'}))}));
+  let scans = 0;
+  await assert.rejects(consolidateLegacySharedState(item.config, { inventory: async dirs => {
+    scans++;
+    assert.deepEqual(new Set(dirs),new Set(ids.flatMap(id => [item.source,item.selected].map(root => path.join(root,'profiles',id)))));
+    return 'unknown';
+  }}), /occupied/);
+  assert.equal(scans,1);
+  await assert.rejects(lstat(item.environment.sharedRoot), {code:'ENOENT'});
+});
+
 test('an occupied physical Profile blocks a copy even when Chrome is absent from the logical path', async t => {
   const item = await fixture(t);
   const physical = path.join(item.selected, 'profiles', id);
   for (const state of ['active', 'unknown']) {
     await assert.rejects(consolidateLegacySharedState(item.config, {
-      profileUsageProbe: async dir => dir === physical ? state : 'inactive'
+      inventory: async dirs => dirs.includes(physical) ? state : 'inactive'
     }), /occupied/);
   }
   await assert.rejects(lstat(item.environment.sharedRoot), { code: 'ENOENT' });
@@ -65,7 +79,7 @@ test('an occupied physical Profile blocks a copy even when Chrome is absent from
 
 test('explicit Windows Owner upgrade materializes and verifies data without replacing identities or deleting its source', async (t) => {
   const item = await fixture(t);
-  await consolidateLegacySharedState(item.config, { profileUsageProbe: async () => 'inactive' });
+  await consolidateLegacySharedState(item.config, { inventory: async () => 'inactive' });
   assert.equal(item.config.stateDir, item.environment.sharedRoot);
   assert.equal(item.config.identityDir, item.source);
   const target = item.config.stateDir;
@@ -93,7 +107,7 @@ test('isolated AppData project upgrades retain their requested key without chang
   item.config.shared = false;
   item.config.projectEnvironment = projectStateEnvironment(item.source, item.environment);
   item.config.port = 0;
-  await consolidateLegacySharedState(item.config, { profileUsageProbe: async () => 'inactive' });
+  await consolidateLegacySharedState(item.config, { inventory: async () => 'inactive' });
   const location = await readDefaultStateLocation(item.config.projectEnvironment);
   assert.equal(location.stateDir, item.config.stateDir);
   assert.equal(location.identityDir, item.source);
@@ -136,7 +150,7 @@ test('upgrade skips only exact cache directories of registered idle Chrome Profi
     await mkdir(path.dirname(file), { recursive: true });
     await writeFile(file, name);
   }
-  await consolidateLegacySharedState(item.config, { profileUsageProbe: async () => 'inactive' });
+  await consolidateLegacySharedState(item.config, { inventory: async () => 'inactive' });
   const target = item.config.stateDir;
   for (const name of files) assert.equal(await readFile(path.join(item.selected, name), 'utf8'), name);
   for (const name of kept) assert.equal(await readFile(path.join(target, name), 'utf8'), name);
@@ -166,7 +180,7 @@ test('a junction at an allowed cache path or a retained path blocks the switch w
     await symlink(outside, path.join(item.selected, relative), 'junction');
     const launcher = path.join(item.root, 'original', 'taskmaster.cmd');
     await rememberDefaultStateLocation({ ...item.config, launcher }, item.environment);
-    await assert.rejects(consolidateLegacySharedState(item.config, { profileUsageProbe: async () => 'inactive' }), error => {
+    await assert.rejects(consolidateLegacySharedState(item.config, { inventory: async () => 'inactive' }), error => {
       assert.equal(error.code, 'MANAGER_STATE_UPGRADE_REQUIRED');
       assert.match(error.message, /link/);
       return true;
@@ -189,7 +203,7 @@ test('same-size source changes after copying still fail SHA-256 verification bef
       writeFileSync(file, 'modified');
     }
   });
-  await assert.rejects(consolidateLegacySharedState(item.config, { profileUsageProbe: async () => 'inactive' }),
+  await assert.rejects(consolidateLegacySharedState(item.config, { inventory: async () => 'inactive' }),
     { code: 'MANAGER_STATE_UPGRADE_REQUIRED', message: /did not match/ });
   assert.ok(changed);
   assert.equal(await readFile(file, 'utf8'), 'modified');
@@ -202,7 +216,7 @@ test('a redirected migration destination cannot stage inside the retained source
   const parent = path.dirname(item.environment.sharedRoot);
   await mkdir(path.dirname(parent), { recursive: true });
   await symlink(item.selected, parent, 'junction');
-  await assert.rejects(consolidateLegacySharedState(item.config, { profileUsageProbe: async () => 'inactive' }),
+  await assert.rejects(consolidateLegacySharedState(item.config, { inventory: async () => 'inactive' }),
     { code: 'MANAGER_STATE_UPGRADE_REQUIRED', message: /outside the retained state/ });
   assert.equal(await readDefaultStateLocation(item.environment), null);
   await assert.rejects(lstat(item.environment.sharedRoot), { code: 'ENOENT' });
@@ -215,7 +229,7 @@ test('upgrade never overwrites an existing shared destination or copies occupied
   await assert.rejects(consolidateLegacySharedState(item.config), { code: 'MANAGER_STATE_UPGRADE_REQUIRED' });
   assert.equal(await readFile(path.join(item.environment.sharedRoot, 'preserve'), 'utf8'), 'unrelated-state');
   const other = await fixture(t);
-  await assert.rejects(consolidateLegacySharedState(other.config, { profileUsageProbe: async () => 'active' }),
+  await assert.rejects(consolidateLegacySharedState(other.config, { inventory: async () => 'active' }),
     { code: 'MANAGER_STATE_UPGRADE_REQUIRED' });
   assert.equal(await readDefaultStateLocation(other.environment), null);
 });
@@ -251,7 +265,7 @@ test('normal state admission refuses rebasing a missing directory or a missing b
 test('ordinary non-Windows or non-AppData state does not invoke the legacy copy path', async (t) => {
   const item = await fixture(t);
   item.config.environment = { ...item.environment, platform: 'linux' };
-  await consolidateLegacySharedState(item.config, { profileUsageProbe: () => { throw new Error('unexpected scan'); } });
+  await consolidateLegacySharedState(item.config, { inventory: () => { throw new Error('unexpected scan'); } });
   assert.equal(item.config.stateDir, item.selected);
   assert.equal(await readDefaultStateLocation(item.environment), null);
 });

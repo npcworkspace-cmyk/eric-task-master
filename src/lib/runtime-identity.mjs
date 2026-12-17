@@ -8,6 +8,10 @@ export const runtimeLocation = createHash('sha256').update(
   process.platform === 'win32' ? root.toLowerCase() : root
 ).digest('hex');
 
+export async function matchesRuntime(current) {
+  return current.runtimeLocation === runtimeLocation && current.runtimeHash === await runtimeDigest();
+}
+
 // Read once at Manager boot and on explicit deployment, never per gesture.
 // A running process must not start claiming a newer checkout after a git pull.
 export async function runtimeDigest() {
@@ -19,8 +23,13 @@ export async function runtimeDigest() {
     }
   }
   const hash = createHash('sha256');
-  const sums = await Promise.all(files.sort().map(async name =>
-    createHash('sha256').update(await readFile(path.join(root, name))).digest('hex')));
-  files.forEach((name, i) => hash.update(name.split(path.sep).join('/')).update('\0').update(sums[i]));
+  files.sort();
+  // Bound simultaneous open descriptors and buffers; fold in path order.
+  for (let i = 0; i < files.length; i += 16) {
+    const names = files.slice(i, i + 16);
+    const sums = await Promise.all(names.map(async name =>
+      createHash('sha256').update(await readFile(path.join(root, name))).digest('hex')));
+    names.forEach((name, j) => hash.update(name.split(path.sep).join('/')).update('\0').update(sums[j]));
+  }
   return hash.digest('hex');
 }

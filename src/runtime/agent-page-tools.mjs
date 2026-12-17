@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { isSensitiveKey, sensitiveTextRules } from '../lib/redaction.mjs';
+import { isSensitiveKey } from '../lib/redaction.mjs';
+import { pageReader } from './page-snapshot.mjs';
 
-const TEXT_RULES = sensitiveTextRules();
 const ATTRIBUTES = new Set(['href', 'src', 'alt', 'title', 'aria-label']);
 const PRIVATE_ELEMENTS = 'input,textarea,select,[contenteditable],[data-sensitive],[data-private]';
 const EMBEDDED_ELEMENTS = 'iframe,frame,object,embed,fencedframe';
@@ -125,34 +125,37 @@ async function within(promise, ms) {
 }
 
 // Runs in Chromium. Return only bounded, sanitized plain data from the selected DOM.
-function collect(elements, { mode, fields, offset, maxRows, maxChars, rules, privateElements, address, publicOnly }) {
+const extractRows = pageReader(collect, { many: true });
+function collect(elements, { mode, fields, offset, maxRows, maxChars, privateElements, address, publicOnly }, dom) {
   if (location.href !== address) return { error: 'STALE_EXTRACTION' };
-  const redact = rules.map(({ source, flags, replacement }) => [new RegExp(source, flags), replacement]);
+  const { closest, element, readText, attr, redact } = dom;
   const excluded = `${privateElements},script,style,template,noscript,[hidden],[aria-hidden="true"]` +
     (publicOnly?',dialog,[role=dialog],[aria-modal=true],[role=alertdialog]':'');
   let truncated = false;
-  const visible = node => !node.closest(excluded) && node.getClientRects().length > 0 && getComputedStyle(node).visibility === 'visible';
+  const visible = node => {
+    if (closest(node, excluded) || !element.getClientRects.call(node).length) return false;
+    const style = getComputedStyle(node);
+    return style.visibility === 'visible' && style.display !== 'none';
+  };
   const clean = (text, bound = 700) => {
     if (!text) return '';
     if (text.length > 32_768) { truncated = true; return '[text omitted: too large]'; }
-    for (const [pattern, replacement] of redact) text = text.replace(pattern, replacement);
-    text = text.replace(/\s+/gu, ' ').trim();
+    text = redact(text).replace(/\s+/gu, ' ').trim();
     if (text.length > bound) { truncated = true; return text.slice(0, bound); }
     return text;
   };
+  // Heading metadata, rows and section labels can share the same node.
+  const texts = new WeakMap();
   const textOf = node => {
-    if (!node || !visible(node)) return null;
-    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
-    const pieces = [];
-    let length = 0, visits = 0;
-    for (let part; (part = walker.nextNode());) {
-      if (++visits > 400 || length + part.length > 32_768) { truncated = true; return '[text omitted: too large]'; }
-      const owner = part.parentElement;
-      if (!owner || owner.closest(excluded) || getComputedStyle(owner).display === 'none' || getComputedStyle(owner).visibility !== 'visible' || !owner.getClientRects().length) continue;
-      length += part.length;
-      pieces.push(part.nodeValue);
-    }
-    const text=clean(pieces.join(''));
+    if (!node) return null;
+    if (!texts.has(node)) texts.set(node, readNode(node));
+    return texts.get(node);
+  };
+  function readNode(node) {
+    if (!visible(node)) return null;
+    const raw = readText(node, excluded, visible);
+    if (raw === null) { truncated = true; return '[text omitted: too large]'; }
+    const text = clean(raw);
     // A verified heading read uses rendered text. Only adopt a provable CSS
     // transform of the already-filtered heading, never arbitrary descendant text.
     if(publicOnly && mode==='article' && /^H[1-6]$/u.test(node.tagName) && text && text.length<=160 &&
@@ -162,10 +165,10 @@ function collect(elements, { mode, fields, offset, maxRows, maxChars, rules, pri
       if(expected && clean(node.innerText)===expected)return expected;
     }
     return text;
-  };
+  }
   const attributeOf = (node, attribute) => {
     if (!node || !visible(node)) return null;
-    const value = node.getAttribute(attribute);
+    const value = attr(node, attribute);
     if (value === null) return null;
     if (attribute !== 'href' && attribute !== 'src') return clean(value);
     try {
@@ -182,7 +185,7 @@ function collect(elements, { mode, fields, offset, maxRows, maxChars, rules, pri
     ...(cell.id ? { id: clean(cell.id, 100) } : {}), ...(cell.headers ? { headers: clean(cell.headers, 250) } : {}) });
   let source = elements;
   let describe = node => Object.fromEntries(fields.map(({ name, selector, attribute }) => {
-    const target = selector ? node.querySelector(selector) : node;
+    const target = selector ? element.querySelector.call(node, selector) : node;
     return [name, attribute ? attributeOf(target, attribute) : textOf(target)];
   }));
   const metadata = { mode, offset };
@@ -238,7 +241,7 @@ function collect(elements, { mode, fields, offset, maxRows, maxChars, rules, pri
       if (!source.length && !(publicOnly && root.querySelector('h1,h2,h3,h4,h5,h6,p,blockquote,li,pre,dt,dd'))) source = [root];
       // Bind evidence to the preceding section *within* its card/section,
       // before pagination. Never borrow a title from the preceding card.
-      const sections=new WeakMap(), titles=new WeakMap();
+      const sections = new WeakMap();
       if(publicOnly && source.length<=5000) {
         const recent=new WeakMap();
         for(const node of source) {
@@ -262,8 +265,7 @@ function collect(elements, { mode, fields, offset, maxRows, maxChars, rules, pri
           ...(heading && {level:Number(node.tagName[1])}),text:textOf(node)};
         const label=sections.get(node);
         if(label) {
-          if(!titles.has(label))titles.set(label,textOf(label));
-          const title=titles.get(label);
+          const title = textOf(label);
           if(title && title.length<=120 && !/redacted|text omitted|[@<>]/iu.test(title) &&
             (label.tagName!=='P' || /[:：]$/u.test(title))) record.section=title;
         }
@@ -712,8 +714,8 @@ export function createAgentPageTools({ isPageAllowed = () => true, cursorKey, re
         const address = page.url();
         const watcher = watch(page), epoch = watcher.epoch;
         if (!selector && mode === 'article') selector = await page.locator('css=article:visible').count() ? 'article' : 'main,[role="main"]';
-        const result = await page.locator(`css=${selector ?? 'table,[role="table"],[role="grid"]'}`).evaluateAll(collect,
-          { mode, fields, ...limits, privateElements: PRIVATE_ELEMENTS, rules: TEXT_RULES, address, publicOnly });
+        const result = await page.locator(`css=${selector ?? 'table,[role="table"],[role="grid"]'}`).evaluateAll(extractRows,
+          { mode, fields, ...limits, privateElements: PRIVATE_ELEMENTS, address, publicOnly });
         active(page);
         if (address !== page.url() || epoch !== watcher.epoch) throw toolError('STALE_EXTRACTION', 'The page changed during extraction');
         if (result.error) throw toolError(result.error, 'Extraction could not return an unambiguous bounded result');

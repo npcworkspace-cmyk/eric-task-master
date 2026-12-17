@@ -132,14 +132,15 @@ export async function cleanManagedPath({ root, relativePath, preview = true, lin
       // Dirent types only schedule work; visit still rechecks every path before
       // deleting it. Finish bounded leaf batches before sequential recursion so
       // nested directories cannot multiply the concurrent filesystem work.
-      const leaves = children.filter((child) => !child.isDirectory());
-      for (let offset = 0; offset < leaves.length; offset += 4) {
-        const removed = await Promise.all(leaves.slice(offset, offset + 4)
-          .map((child) => visit(path.join(file, child.name), false)));
-        if (removed.some((value) => !value)) empty = false;
+      const leaves = [], directories = [];
+      for (const child of children) {
+        if (child.isDirectory()) directories.push(child.name);
+        else leaves.push(visit(path.join(file, child.name), false));
+        if (leaves.length === 4 && !(await Promise.all(leaves.splice(0))).every(Boolean)) empty = false;
       }
-      for (const child of children.filter((child) => child.isDirectory())) {
-        if (!await visit(path.join(file, child.name), true)) empty = false;
+      if (leaves.length && !(await Promise.all(leaves)).every(Boolean)) empty = false;
+      for (const name of directories) {
+        if (!await visit(path.join(file, name), true)) empty = false;
       }
       if (empty && !preview && await recheck(file, entry)) await rmdir(file);
       return empty;

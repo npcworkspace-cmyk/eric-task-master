@@ -4,13 +4,14 @@ import { chromium, selectors } from 'playwright';
 import { createFastSession } from '../src/runtime/fast-session.mjs';
 import { registerFastReferenceSelector } from '../src/runtime/fast-reference-selector.mjs';
 
-async function fixture(t, provider = 'chrome') {
+async function fixture(t, provider = 'chrome', owned = false) {
   await registerFastReferenceSelector({ selectors });
   const browser = await chromium.launch({ channel:'chrome', headless:true });
   t.after(() => browser.close());
   const origin = 'http://safe.test';
   const context = await browser.newContext();
   const page = await context.newPage();
+  if (owned) context.isTaskCreatedPage = candidate => candidate === page;
   await context.route('**/*', route => route.fulfill({ contentType:'text/html', body:
     '<!doctype html><div><button>Apply</button></div><div></div><p>Before</p>' }));
   await page.goto(origin);
@@ -120,6 +121,91 @@ for (const change of ['panel','selected','role','list','cover','motion']) {
     assert.deepEqual(await page.evaluate(() => hits),[]);
   });
 }
+
+test('BitBrowser slow frame needs a task-created tab and an exact new result', async t => {
+  const {page,click} = await fixture(t, 'bitbrowser', true);
+  const locator = page.locator.bind(page);
+  let evals = 0;
+  page.locator = (selector, options) => {
+    const target = locator(selector, options);
+    if (selector === 'button') {
+      const evaluate = target.evaluate.bind(target);
+      target.evaluate = (...args) => { evals++; return evaluate(...args); };
+    }
+    return target;
+  };
+  await page.evaluate(() => {
+    window.frameRequests = 0;
+    window.requestAnimationFrame = () => { ++frameRequests; return 0; };
+  });
+  const result = await click();
+  assert.equal(result.result.actions[0].result?.method, 'verified-button-point');
+  assert.equal(result.result.actions[0].expectedMatched, true);
+  assert.deepEqual(await page.evaluate(() => hits), [['BUTTON',true]]);
+  assert.equal(await page.evaluate(() => frameRequests), 0, 'owned background hit checks must not wait for page frames');
+  // Inspect the surface, then recheck after the pointer move. The initial
+  // node binding uses evaluateHandle and does not need the portal probe.
+  assert.equal(evals, 2);
+});
+
+test('a portal option still uses its own hit check when the verified button path declines', async t => {
+  const {page,send} = await fixture(t, 'bitbrowser', true);
+  await page.evaluate(() => {
+    document.querySelector('button').outerHTML = '<div id="choice" role="option" style="width:100px;padding:20px">Apply</div>';
+  });
+  const result = await send('browse',{actions:[{
+    type:'click',target:{selector:'#choice'},expected:{selector:'p',text:'After'}
+  }]});
+  assert.equal(result.status,'confirmed',result.reason);
+  assert.equal(result.result.actions[0].result?.method,'verified-option-point');
+  assert.equal(result.result.actions[0].expectedMatched,true);
+  assert.deepEqual(await page.evaluate(() => hits),[['DIV',true]]);
+});
+
+test('verified slow frame follows an open shadow host and still refuses an outside overlay', async t => {
+  const {page,send} = await fixture(t, 'bitbrowser', true);
+  await page.evaluate(() => {
+    const b = document.querySelector('button');
+    const root = b.parentElement.attachShadow({mode:'open'});
+    root.append(b);
+    b.onpointerover = () => {
+      if (window.coverOnMove) document.body.insertAdjacentHTML('beforeend',
+        '<div style="position:fixed;inset:0;opacity:0"></div>');
+    };
+  });
+  const click = () => send('browse',{actions:[{type:'click',target:{selector:'button'},expected:{selector:'p',text:'After'}}]});
+  const first = await click();
+  assert.equal(first.result.actions[0].result?.method,'verified-button-point',first.reason);
+  assert.deepEqual(await page.evaluate(() => hits),[['DIV',true]]);
+  await page.mouse.move(300,300);
+  await page.evaluate(() => { document.querySelector('p').textContent='Before'; window.coverOnMove=true; });
+  assert.equal((await click()).reason,'STALE_OBSERVATION');
+  assert.deepEqual(await page.evaluate(() => hits),[['DIV',true]]);
+});
+
+test('slow modal open and plain action each dispatch once with independently verified results', async t => {
+  const {page,send} = await fixture(t, 'bitbrowser', true);
+  await page.evaluate(() => {
+    const open = document.querySelector('button');
+    open.id = 'show';
+    document.body.insertAdjacentHTML('beforeend','<dialog><button id="apply">Apply filter</button></dialog>');
+    const dialog = document.querySelector('dialog');
+    open.onclick = () => dialog.showModal();
+    document.querySelector('#apply').onclick = () => {
+      dialog.close();
+      setTimeout(() => { document.querySelector('p').textContent = 'After modal'; }, 0);
+    };
+  });
+  const r = await send('browse',{actions:[
+    {type:'click',target:{selector:'#show'},expected:{selector:'dialog',state:'visible'}},
+    {type:'click',target:{selector:'#apply'},expected:{selector:'p',text:'After modal'}}
+  ]});
+  assert.equal(r.status,'confirmed',r.reason);
+  assert.equal(r.result.actions[0].expectedMatched,true);
+  assert.equal(r.result.actions[0].result?.method,'verified-button-point');
+  assert.equal(r.result.actions[1].result?.method,'verified-button-point');
+  assert.deepEqual(await page.evaluate(() => hits),[['BUTTON',true],['BUTTON',true]]);
+});
 
 test('slow-frame public button: one trusted click with exact readback, never business proof', async t => {
   const {page,click} = await fixture(t);

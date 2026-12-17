@@ -27,27 +27,34 @@ export function createMapService(graph, now = Date.now) {
       const plan = resume ? saved.plan : validateMapPlan(body.plan);
       const readHead = () => service.store.project(data => {
         const op = data.operations.find(row => row.id === id);
-        if (!op?.mapManaged || op.currentStep !== after || op.status !== 'running' || op.pending ||
+        const auth = op?.authorization;
+        if (!op?.mapManaged || !op.taskId || op.currentStep !== after || op.status !== 'running' || op.pending ||
+            auth?.scope !== 'profile' || auth.revokedAt || !Number.isSafeInteger(auth.version) || auth.version < 1 ||
+            !Array.isArray(auth.origins) || auth.origins.length !== 1 || !auth.origins[0] ||
+            auth.expiresAt != null && !(Date.parse(auth.expiresAt) > now()) ||
             op.manualLock || op.verificationLock || data.storageFailure || op.storageFailure ||
             data.commands.findLast(c => c.operationId === id)?.commandId !== after) stale();
-        return {taskId:op.taskId,origin:op.authorization.origins[0],version:op.authorization.version};
+        return {taskId:op.taskId,origin:auth.origins[0],version:auth.version};
       });
       const head = await readHead();
       const initial = await service.waitCommand(id,after,0);
       let latest = initial;
       const current = () => graph.current(id);
-      if (current()?.commandId !== after || !cleanInformationURL(initial.url,head.origin) ||
+      const owns = reply => reply?.operationId === id && reply.taskId === head.taskId && reply.commandId === after;
+      if (!owns(initial) || current()?.commandId !== after || !cleanInformationURL(initial.url,head.origin) ||
           resume && (initial.pageVersion !== saved.pageVersion || initial.pageId !== saved.pageId ||
           head.taskId !== saved.taskId || head.version !== saved.version)) stale();
       choices.delete(id);
       const send = async command => {
         if (signal?.aborted || now()-start >= 30000) throw opsError('MAP_INTERRUPTED','Inspect latest receipt; do not replay',409);
         if (current()?.commandId !== after) stale();
-        const record = await service.mapCommand(id,{...command,commandId:'map-'+randomUUID(),
+        const commandId = 'map-'+randomUUID();
+        const record = await service.mapCommand(id,{...command,commandId,
           authorizationVersion:head.version,sessionGuard:{taskId:head.taskId,after}});
-        after = record.commandId;
+        if (record?.commandId !== commandId) stale();
+        after = commandId;
         const reply = await service.commandReply(id,record,{waitMs:Math.max(1,Math.min(10000,start+30000-now())),detail:'full'});
-        if (reply.status === 'confirmed' && current()?.commandId !== after) stale();
+        if (!owns(reply) || reply.status === 'confirmed' && current()?.commandId !== after) stale();
         latest = reply;
         return reply;
       };
@@ -60,7 +67,7 @@ export function createMapService(graph, now = Date.now) {
             result.after !== after || current()?.commandId !== after || signal?.aborted) stale();
         const {pageId,pageVersion} = latest;
         if (choices.size >= 32) choices.delete(choices.keys().next().value);
-        choices.set(id,{...head,after,plan,pageId,pageVersion,steps:result.steps,index:result.nextIndex,
+        choices.set(id,{...head,after,plan,pageId,pageVersion,steps:structuredClone(result.steps),index:result.nextIndex,
           refs:result.choices.map(c=>c.ref),expires:now()+120000});
       }
       return {id,taskId:head.taskId,...result,after,elapsedMs:now()-start,

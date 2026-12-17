@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -9,6 +9,7 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { JsonStore } from '../src/lib/json-store.mjs';
 import { ProfileStore } from '../src/lib/profile-store.mjs';
 import { createTaskService } from '../src/runtime/task-service.mjs';
+import { nextOperationCommand } from '../src/runtime/task-worker.mjs';
 import { removeTestTree } from './test-fs.mjs';
 
 class ContractWorker extends EventEmitter {
@@ -29,6 +30,9 @@ class ContractWorker extends EventEmitter {
     if (message.type === 'resume' && this.resumeMode === 'stalled-send') return;
     callback?.(null);
     if (message.type === 'start') this.config = message.config;
+    if (message.type === 'operations-command' && !this.dropCommandAck) {
+      this.emit('message', { type: 'operations-accepted', slot:message.slot, commandId:message.command.commandId });
+    }
     if (message.type === 'open') queueMicrotask(() => this.emit('message', { type: 'ready' }));
     if (message.type === 'stop' || message.type === 'close') {
       queueMicrotask(() => this.finish('stopped'));
@@ -102,17 +106,72 @@ async function waitingTask(env) {
   return { task, worker };
 }
 
+test('invalid requests never create disposable directories; a transient Profile read cannot erase the job', async t => {
+  const env = await fixture(t, { reaperIntervalMs: 40 });
+  const files = () => readdir(path.join(env.root, 'tasks'));
+  const initial = await files();
+  await assert.rejects(env.service.create({ ...env.body, label: '\n' }), { code: 'INVALID_TASK_LABEL' });
+  const cyclic = {};
+  cyclic.self = cyclic;
+  await assert.rejects(env.service.create({ ...env.body, input: cyclic }), { code: 'INVALID_JSON_VALUE' });
+  assert.deepEqual(await files(), initial);
+  const get = env.profileStore.get.bind(env.profileStore);
+  let calls = 0;
+  t.mock.method(env.profileStore, 'get', async id => {
+    if (++calls === 2) throw Object.assign(new Error('sharing conflict'), { code: 'EBUSY' });
+    return get(id);
+  });
+  const { id } = await env.service.create(env.body);
+  const deadline = Date.now() + 4_000;
+  while ((await env.service.get(id)).state === 'queued' && Date.now() < deadline) await nextTurn();
+  assert.equal((await env.service.get(id)).state, 'running');
+  assert.equal(env.workers.length, 1);
+});
+
+test('worker lifecycle chatter never writes task snapshots; the final result is durable', async t => {
+  let writes = 0;
+  const env = await fixture(t, { runtimeMetrics: { record(key) { if (key === 'snapshot') writes++; } } });
+  const { id } = await env.service.create(env.body);
+  await env.service.get(id);
+  const [worker] = env.workers;
+  writes = 0;
+  for (let i = 0; i < 20; i++) worker.emit('message', { type: 'state', state: 'running' });
+  await env.service.get(id);
+  assert.equal(writes, 0);
+  worker.emit('message', { type: 'result', result: { count: 7 } });
+  worker.finish();
+  assert.equal((await env.service.get(id)).state, 'finished');
+  assert.equal(writes, 2, 'one result + one finalized snapshot');
+  const file = await readFile(path.join(env.root, 'tasks', 'tasks.json'), 'utf8');
+  assert.deepEqual(JSON.parse(file).tasks[0].result, { count: 7 });
+});
+
+test('cursor confirmations match a single in-flight request and only the final setting is persisted', async t => {
+  let writes = 0;
+  const env = await fixture(t, { runtimeMetrics: { record(key) { if (key === 'snapshot') writes++; } } });
+  const { id } = await env.service.createOperation({ profileId: env.profile.id });
+  await env.service.get(id);
+  const [worker] = env.workers;
+  const setting = { action: 'cursor', visible: false };
+  writes = 0;
+  const applied = env.service.operationControl(id, setting);
+  await assert.rejects(env.service.operationControl(id, setting), { code: 'CURSOR_UPDATE_PENDING' });
+  const { requestId } = worker.messages.find(message => message.type === 'operations-control');
+  worker.emit('message', { type: 'operations-control-ack', requestId: 'stale', accepted: false });
+  worker.emit('message', { type: 'operations-control-ack', requestId, accepted: true, result: { cursorEnabled: false } });
+  assert.deepEqual(await applied, { applied: true, cursorEnabled: false });
+  assert.equal(writes, 1);
+  assert.equal((await env.service.get(id)).cursorEnabled, false);
+});
+
 test('live diagnostics retain a contiguous tail and expose cursor gaps, preserving verification waits', async t => {
   const samples = [];
   const env = await fixture(t, { runtimeMetrics: { record: (key, ms) => samples.push({ key, ms }) } });
   const task = await env.service.createOperation({ profileId: env.profile.id });
   await env.service.get(task.id);
   const worker = env.workers[0];
-  for (let i = 0; i < 44; i++) {
-    const id = 'waiting-' + i;
-    worker.emit('message', { type: 'waiting', waiting: { id, reason:'operations-command' } });
-    await env.service.resume(task.id, null, { waitId:id });
-  }
+  // Real diagnostic events are still durable; transport is no longer a task event.
+  for (let i = 0; i < 132; i++) worker.emit('message', { type:'event', event:{ type:'test', i } });
   const tail = await env.service.events(task.id);
   assert.equal(tail.truncated, true);
   assert.equal(tail.events.length, 128);
@@ -132,6 +191,107 @@ test('live diagnostics retain a contiguous tail and expose cursor gaps, preservi
   assert.equal(waiting.truncated, false);
   assert.equal(waiting.task.waiting.probeId, 'p1');
   assert.equal(waiting.events.at(-1).data.type,'verification.probe');
+});
+
+async function liveFixture(t, options = {}) {
+  const env = await fixture(t, options);
+  const { service } = env;
+  const operationId = 'op_contract';
+  const { id } = await service.createOperation({profileId:env.profile.id, input:{ operationId }});
+  await service.get(id);
+  const worker = env.workers[0];
+  service.setOperationDurableHandler(async (_task, _type, value) => value);
+  worker.emit('message', { type:'operations-durable', requestId:'start', recordType:'event', payload:{ type:'session.ready' } });
+  await nextTurn();
+  const offer = async slot => {
+    worker.emit('message', { type:'operations-ready', slot });
+    return (await service.get(id, { internal:true })).commandSlot;
+  };
+  const deliver = slot => service.sendOperation(id, {operationId, commandId:'read-' + slot, kind:'observe'}, slot);
+  assert.equal(await offer(1), 1);
+  return { ...env, worker, id, deliver, offer };
+}
+
+test('live command handoff never stages a script, invents a pause, or rewrites task history', async t => {
+  const writes = [];
+  const { root, service, id, deliver, offer, worker } = await liveFixture(t, {
+    runtimeMetrics:{record(key, ms) { if (key === 'snapshot') writes.push(ms); }}
+  });
+  assert.deepEqual(await readdir(path.join(root, 'tasks', id)), ['output']);
+  const file = path.join(root, 'tasks', 'tasks.json');
+  const before = await readFile(file, 'utf8');
+  const start = (await service.events(id)).nextAfter;
+  const task = await service.get(id);
+  assert.equal(task.canResume, false);
+  assert.equal(task.commandSlot, undefined);
+  await assert.rejects(service.resume(id), {code:'TASK_NOT_WAITING'});
+  await assert.rejects(service.sendOperation(id, {operationId:'wrong',commandId:'read'}, 1), {code:'OPERATION_SLOT_CHANGED'});
+  writes.length = 0;
+  for (let i = 1; i <= 100; i++) {
+    await deliver(i);
+    assert.equal(await offer(i + 1), i + 1);
+  }
+  assert.equal(writes.length, 0);
+  assert.equal(await readFile(file, 'utf8'), before);
+  assert.equal((await service.events(id)).nextAfter, start);
+  assert.equal(worker.messages.filter(m => m.type === 'operations-command').length, 100);
+  worker.finish();
+  const end = await service.events(id, {after:start});
+  assert.equal(end.task.state, 'finished');
+  assert.equal(end.events.at(-1).type, 'task.finished');
+  assert.equal(JSON.parse(await readFile(file)).tasks[0].eventSequence, end.nextAfter);
+});
+
+test('lost ACK consumes exactly one slot; out-of-order and duplicate readiness cannot rearm it', async t => {
+  const {service, id, worker, deliver, offer} = await liveFixture(t, {resumeWaitMs:40});
+  worker.dropCommandAck = true;
+  await assert.rejects(deliver(1), {code:'OPERATION_DELIVERY_UNCONFIRMED'});
+  assert.equal((await service.get(id, {internal:true})).channelUnavailable, true);
+  assert.equal(await offer(1), undefined);
+  assert.equal(await offer(3), undefined);
+  assert.equal(await offer(2), 2);
+  assert.equal((await service.get(id, {internal:true})).channelUnavailable, undefined);
+  assert.equal(await offer(3), 2);
+  await assert.rejects(deliver(1), {code:'OPERATION_SLOT_CHANGED'});
+  worker.dropCommandAck = false;
+  await deliver(2);
+  assert.deepEqual(worker.messages.filter(m=>m.type === 'operations-command').map(m=>m.slot), [1,2]);
+});
+
+test('a restored Manager preserves the last real event and never resurrects a command slot', async t => {
+  const {root,service,id} = await liveFixture(t);
+  const after = (await service.events(id)).nextAfter;
+  const stateDir = path.join(root,'restored');
+  const snapshot = JSON.parse(await readFile(path.join(root,'tasks','tasks.json')));
+  await new JsonStore(path.join(stateDir,'tasks.json'),snapshot).init();
+  const profileStore = new ProfileStore({filePath:path.join(stateDir,'profiles.json'), profilesRoot:path.join(stateDir,'profiles')});
+  await profileStore.init();
+  const recovered = createTaskService({stateDir,profileStore});
+  try {
+    const tail = await recovered.events(id,{after});
+    assert.equal(tail.task.error.code,'MANAGER_RESTARTED');
+    assert.deepEqual(tail.events.map(e=>e.type),['task.error']);
+    assert.equal((await recovered.get(id,{internal:true})).commandSlot, undefined);
+    await assert.rejects(recovered.sendOperation(id,{operationId:'op_contract',commandId:'read'},1),{code:'OPERATION_SLOT_CHANGED'});
+  } finally { await recovered.close(); }
+});
+
+test('Worker accepts only one matching command per slot and unregisters on abort', async () => {
+  const channel = new EventEmitter(), controller = new AbortController(), sent = [];
+  const next = slot => nextOperationCommand('op_a', slot, controller.signal, m=>sent.push(m), channel);
+  const input = next(1);
+  const command = {operationId:'op_a', commandId:'c'};
+  const send = (slot, body=command) => channel.emit('message',{type:'operations-command',slot,command:body});
+  send(2); send(1,{...command, operationId:'op_b'});
+  assert.equal(sent.length,1);
+  send(1); send(1);
+  assert.deepEqual(await input,command);
+  assert.deepEqual(sent.map(m=>m.type),['operations-ready','operations-accepted']);
+  assert.equal(channel.listenerCount('message'),0);
+  const interrupted = next(2);
+  controller.abort();
+  await assert.rejects(interrupted, {name:'AbortError'});
+  assert.equal(channel.listenerCount('message'),0);
 });
 
 test('script history and recovered fast operations retain the original event window', async t => {

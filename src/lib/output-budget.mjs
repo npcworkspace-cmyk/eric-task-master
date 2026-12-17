@@ -120,6 +120,7 @@ export async function createOutputBudget({ root, limits: suppliedLimits } = {}) 
   const canonicalRoot = await realpath(resolvedRoot);
   const diagnosticPaths = new Set();
   let pendingScan = null;
+  let queuedScan = null;
   let lastSnapshot = null;
   let lastScanAt = 0;
   let terminalError = null;
@@ -152,30 +153,16 @@ export async function createOutputBudget({ root, limits: suppliedLimits } = {}) 
           'Task output directory depth exceeded the bounded scanner limit'
         );
       }
-      let directoryStats;
-      try {
-        directoryStats = await lstat(directory);
-      } catch (error) {
-        if (directory !== resolvedRoot && ['ENOENT', 'ENOTDIR'].includes(error.code)) continue;
-        throw error;
-      }
-      if (!directoryStats.isDirectory() || directoryStats.isSymbolicLink()) continue;
-      let canonicalDirectory;
-      try {
-        canonicalDirectory = await realpath(directory);
-      } catch (error) {
-        if (directory !== resolvedRoot && ['ENOENT', 'ENOTDIR'].includes(error.code)) continue;
-        throw error;
-      }
-      if (outsideRoot(canonicalRoot, canonicalDirectory)) {
-        throw new OutputBudgetError('TASK_OUTPUT_PATH_ESCAPE', 'Task output attempted to escape its output root');
-      }
-
       let handle;
       try {
+        const directoryStats = await lstat(directory);
+        if (!directoryStats.isDirectory() || directoryStats.isSymbolicLink()) continue;
+        if (outsideRoot(canonicalRoot, await realpath(directory))) {
+          throw new OutputBudgetError('TASK_OUTPUT_PATH_ESCAPE', 'Task output attempted to escape its output root');
+        }
         const current = await lstat(directory);
-        if (!current.isDirectory() || current.isSymbolicLink() ||
-            String(current.dev) !== String(directoryStats.dev) || String(current.ino) !== String(directoryStats.ino)) {
+        if (!current.isDirectory() || current.isSymbolicLink() || !sameFile(current, directoryStats) ||
+            directory === resolvedRoot && !sameFile(current, rootStats)) {
           if (directory === resolvedRoot) {
             throw new OutputBudgetError('TASK_OUTPUT_ROOT_CHANGED', 'Task output root changed during execution');
           }
@@ -186,48 +173,45 @@ export async function createOutputBudget({ root, limits: suppliedLimits } = {}) 
         if (directory !== resolvedRoot && ['ENOENT', 'ENOTDIR'].includes(error.code)) continue;
         throw error;
       }
-      try {
-        for await (const entry of handle) {
-          snapshot.entries += 1;
-          if (snapshot.entries > limits.maxEntries) {
-            throw new OutputBudgetError(
-              'TASK_OUTPUT_SCAN_LIMIT_EXCEEDED',
-              'Task output contained too many entries for bounded resource accounting'
-            );
-          }
-          const candidate = path.resolve(directory, entry.name);
-          if (outsideRoot(resolvedRoot, candidate)) {
-            throw new OutputBudgetError('TASK_OUTPUT_PATH_ESCAPE', 'Task output attempted to escape its output root');
-          }
-          let stats;
-          try {
-            stats = await lstat(candidate);
-          } catch (error) {
-            if (['ENOENT', 'ENOTDIR'].includes(error.code)) continue;
-            throw error;
-          }
-          if (stats.isDirectory() && !stats.isSymbolicLink()) {
-            pending.push({ directory: candidate, depth: depth + 1 });
-            continue;
-          }
-
-          // The bounded filename convention lets a later resume recognize
-          // screenshots from a prior attempt. Even if trusted task code adopts
-          // the convention, the exemption remains capped by the small reserve.
-          const isDiagnostic = stats.isFile() && stats.nlink === 1 &&
-            (diagnosticPaths.has(candidate) || isDiagnosticFile(resolvedRoot, candidate));
-          if (isDiagnostic) {
-            snapshot.diagnosticFiles += 1;
-            snapshot.diagnosticBytes += stats.size;
-          } else {
-            snapshot.files += 1;
-            snapshot.bytes += stats.size;
-          }
-          const exceeded = budgetExceeded(snapshot, limits);
-          if (exceeded) throw exceeded;
+      // The async iterator closes the directory on completion or early exit.
+      for await (const entry of handle) {
+        snapshot.entries += 1;
+        if (snapshot.entries > limits.maxEntries) {
+          throw new OutputBudgetError(
+            'TASK_OUTPUT_SCAN_LIMIT_EXCEEDED',
+            'Task output contained too many entries for bounded resource accounting'
+          );
         }
-      } finally {
-        await handle.close().catch(() => {});
+        const candidate = path.resolve(directory, entry.name);
+        if (outsideRoot(resolvedRoot, candidate)) {
+          throw new OutputBudgetError('TASK_OUTPUT_PATH_ESCAPE', 'Task output attempted to escape its output root');
+        }
+        let stats;
+        try {
+          stats = await lstat(candidate);
+        } catch (error) {
+          if (['ENOENT', 'ENOTDIR'].includes(error.code)) continue;
+          throw error;
+        }
+        if (stats.isDirectory() && !stats.isSymbolicLink()) {
+          pending.push({ directory: candidate, depth: depth + 1 });
+          continue;
+        }
+
+        // The bounded filename convention lets a later resume recognize
+        // screenshots from a prior attempt. Even if trusted task code adopts
+        // the convention, the exemption remains capped by the small reserve.
+        const isDiagnostic = stats.isFile() && stats.nlink === 1 &&
+          (diagnosticPaths.has(candidate) || isDiagnosticFile(resolvedRoot, candidate));
+        if (isDiagnostic) {
+          snapshot.diagnosticFiles += 1;
+          snapshot.diagnosticBytes += stats.size;
+        } else {
+          snapshot.files += 1;
+          snapshot.bytes += stats.size;
+        }
+        const exceeded = budgetExceeded(snapshot, limits);
+        if (exceeded) throw exceeded;
       }
     }
     await verifyRoot();
@@ -236,11 +220,16 @@ export async function createOutputBudget({ root, limits: suppliedLimits } = {}) 
 
   async function assertWithinBudget({ allowCached = false } = {}) {
     if (terminalError) throw terminalError;
-    // Progress is observational: share an ongoing scan or a recent result.
-    // Explicit safety boundaries still request a scan started after the call.
+    // A forced boundary may only share a scan that has not started yet.
+    // At most one scan is active and one is waiting, regardless of burst size.
+    if (queuedScan) return queuedScan;
     if (allowCached && pendingScan) return pendingScan;
-    if (allowCached && lastSnapshot && Date.now() - lastScanAt < limits.checkIntervalMs) return lastSnapshot;
-    const operation = (pendingScan ?? Promise.resolve()).then(scan).then((snapshot) => {
+    const age = Date.now() - lastScanAt;
+    if (allowCached && lastSnapshot && age >= 0 && age < limits.checkIntervalMs) return lastSnapshot;
+    const operation = (pendingScan ?? Promise.resolve()).then(() => {
+      queuedScan = null;
+      return scan();
+    }).then((snapshot) => {
       lastSnapshot = snapshot;
       lastScanAt = Date.now();
       return snapshot;
@@ -250,10 +239,11 @@ export async function createOutputBudget({ root, limits: suppliedLimits } = {}) 
         : new OutputBudgetError('TASK_OUTPUT_SCAN_FAILED', 'Task output resource accounting failed safely');
       throw terminalError;
     });
-    pendingScan = operation;
+    queuedScan = pendingScan = operation;
     try {
       return await operation;
     } finally {
+      if (queuedScan === operation) queuedScan = null;
       if (pendingScan === operation) pendingScan = null;
     }
   }

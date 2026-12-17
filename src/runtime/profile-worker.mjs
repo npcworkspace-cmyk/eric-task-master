@@ -1,45 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { sendToParent as send, sendCleanupWithAck } from './worker-channel.mjs';
 import { PROFILE_LAUNCH_TIMEOUT_MS } from '../contracts.mjs';
 import { createNativeChrome } from './native-chrome.mjs';
 import { probeChromeProfileUsage } from '../lib/process-tree.mjs';
 import { redactSensitiveText } from '../lib/redaction.mjs';
 
 let processCleanupConfirmed = true;
-let activeCleanupAck = null;
-
-function send(message) {
-  if (!process.connected || typeof process.send !== 'function') return;
-  try {
-    process.send(message, undefined, undefined, () => {});
-  } catch {
-    // Parent exit is also observed through disconnect.
-  }
-}
-
-function sendCleanupWithAck(message, timeoutMs = 2_000) {
-  return new Promise((resolve) => {
-    if (!process.connected || typeof process.send !== 'function') return resolve(false);
-    const cleanupId = `cleanup_${randomUUID().replaceAll('-', '')}`;
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (activeCleanupAck?.id === cleanupId) activeCleanupAck = null;
-      resolve(value);
-    };
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    timer.unref?.();
-    activeCleanupAck = { id: cleanupId, finish };
-    try {
-      process.send({ ...message, cleanupId }, undefined, undefined, (error) => {
-        if (error) finish(false);
-      });
-    } catch {
-      finish(false);
-    }
-  });
-}
 
 async function closeBrowser(browser, profile, probeProfile, timeoutMs = 10_000) {
   if (!browser) return await probeProfile(profile.userDataDir).catch(() => 'unknown') === 'inactive';
@@ -121,9 +86,6 @@ if (typeof process.send === 'function') {
       });
     }
     if (message?.type === 'close') controller.abort();
-    if (message?.type === 'closed_ack' && activeCleanupAck?.id === message.cleanupId) {
-      activeCleanupAck.finish(true);
-    }
   });
   process.on('disconnect', () => controller.abort());
 }

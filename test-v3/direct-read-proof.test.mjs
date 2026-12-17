@@ -134,10 +134,10 @@ test('private direct ref learns only the immediately observed read, not an empty
 
 test('Manager links only consecutive committed receipts in an opted-in direct operation', async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'etm-direct-proof-'));
-  const task = { id: 'worker', state: 'waiting', waiting: { id: 'wait', reason: 'operations-command' } };
+  const task = { id: 'worker', state:'running', commandSlot:1 };
   const operationMap = createSiteOperationMap();
   const ops = await createOperationsService({ stateDir, operationMap, profileStore: { getDefault: async () => ({ id: 'test' }) },
-    taskService: { createOperation: async () => task, get: async () => task, resume: async () => {}, setOperationDurableHandler() {} } });
+    taskService: { createOperation: async () => task, get: async () => task, sendOperation: async () => {}, setOperationDurableHandler() {} } });
   t.after(async () => { await ops.close(); await removeTestTree(stateDir); });
   const { id } = await ops.start({ direct: true, goal: 'schedule', autoLearn: true });
   for (const { command, reply } of [event('see'), event('read', true)]) {

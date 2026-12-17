@@ -6,6 +6,7 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { VERSION } from '../src/contracts.mjs';
 import { managerStateId } from '../src/lib/manager-state.mjs';
@@ -26,7 +27,7 @@ test('oversized JSON line fails before decoding/parsing and never yields its rem
   await assert.rejects(collect(input, 8), { code: 'COMMAND_TOO_LARGE' });
 });
 
-async function fixture(t, respond, { streamSessionId, open = false, direct = false } = {}) {
+async function fixture(t, respond, { streamSessionId, open = false, direct = false, detail = 'compact' } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-stream-'));
   const instance = 'stream-test-instance-00000001';
   const token = 's'.repeat(48);
@@ -48,8 +49,9 @@ async function fixture(t, respond, { streamSessionId, open = false, direct = fal
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await removeTestTree(directory); });
-  const args = direct ? ['do','op_stream','--stream'] : open ? ['ops','open-stream', 'https://example.com/'] : ['ops','stream', 'op_stream'];
-  const child = spawn(process.execPath, [path.join(ROOT, 'src', 'cli.mjs'), ...args, '--state-dir', directory, '--port', String(server.address().port), '--json'], {
+  const target = open ? 'https://example.com/' : 'op_stream';
+  const args = direct ? [open ? 'open' : 'do', target, '--stream'] : ['ops', open ? 'open-stream' : 'stream', target];
+  const child = spawn(process.execPath, [path.join(ROOT, 'src', 'cli.mjs'), ...args, '--detail', detail, '--state-dir', directory, '--port', String(server.address().port), '--json'], {
     cwd: ROOT, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, NODE_OPTIONS: '',
       ERIC_TASK_MASTER_HOME: directory, ERIC_TASK_MASTER_PORT: String(server.address().port),
       ERIC_TASK_MASTER_AGENT_ID: 'operations-stream-test', ERIC_TASK_MASTER_AGENT_SKILL_VERSION: VERSION,
@@ -63,6 +65,87 @@ async function fixture(t, respond, { streamSessionId, open = false, direct = fal
   return { child, requests, completed, generation };
 }
 const confirmed = (item, res) => res.end(JSON.stringify({ ok: true, result: { commandId: item.body.commandId, status: 'confirmed', result: { echoed: item.body.kind } } }));
+
+for (const open of [true, false]) {
+  test(`direct ${open ? 'open --stream reads first' : 'do --stream sends first'} with one reply per command`, { timeout: 10000 }, async t => {
+    const { child, completed } = await fixture(t, (item, res) => {
+      if (item.url.startsWith('/v1/operations?'))
+        return res.end(JSON.stringify({ ok: true, operation: { id: 'op_stream', taskId: 'task_stream' } }));
+      if (item.body.commandId === 'open-page')
+        return res.end(JSON.stringify({ ok: true, command: { commandId: 'open-page', status: 'confirmed' } }));
+      confirmed(item, res);
+    }, { direct: true, open, streamSessionId: 'a'.repeat(32) });
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+    const read = async () => {
+      const line = await lines.next();
+      assert.equal(line.done, false, 'stream closed before the expected reply');
+      const reply = JSON.parse(line.value);
+      assert.equal(reply.state, 'ready');
+      assert.equal(reply.id, 'op_stream');
+      return reply;
+    };
+    if (open) assert.equal((await read()).commandId, 'open-page');
+    child.stdin.write('["see"]\n');
+    assert.equal((await read()).result.echoed, 'observe');
+    child.stdin.write('["see","tabs"]\n');
+    assert.equal((await read()).result.echoed, 'tabs');
+    child.stdin.end();
+    assert.equal((await lines.next()).done, true, 'unexpected extra output');
+    const { code, stderr } = await completed;
+    assert.equal(code, 0, stderr);
+  });
+}
+
+for (const [name, stop, options] of [
+  ['ops stopped', {status:'stopped'}, {}],
+  ['ops pending', {status:'pending'}, {}],
+  ['ops unknown', {status:'unknown'}, {}],
+  ['ops decision', {status:'confirmed', needsDecision:true}, {}],
+  ['ops blocked', {status:'confirmed', result:{readiness:{state:'blocked'}}}, {detail:'full'}],
+  ['ops opening', {status:'confirmed', result:{observation:{loading:true}}}, {open:true}],
+  ['direct full', {status:'confirmed', result:{observation:{loading:true}}}, {direct:true,detail:'full'}]
+]) {
+  test(name + ': discard buffered commands and preserve the raw response shape', {timeout:15000}, async t => {
+    const f = await fixture(t, (item,res) => {
+      if (item.url.startsWith('/v1/operations?'))
+        return res.end(JSON.stringify({ ok:true, operation:{ id:'op_stream', taskId:'task_stream' } }));
+      res.end(JSON.stringify({ok:true, command:{commandId:item.body.commandId, ...stop}}));
+    }, {streamSessionId:'a'.repeat(32), ...options});
+    f.child.stdin.end('{"kind":"observe"}\n{"kind":"batch","payload":{"actions":[{"type":"click"}]}}\n');
+    const {code, replies, stderr} = await f.completed;
+    assert.equal(code, 0, stderr);
+    const sent = f.requests.filter(r => r.method === 'POST' && r.body.kind);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0].body.commandId, options.open ? /^open-page$/u : /^cmd_[a-f0-9]{32}$/u);
+    assert.deepEqual(replies, [{ok:true, commandId:sent[0].body.commandId, ...stop,
+      ...(options.open && {id:'op_stream', taskId:'task_stream'})}]);
+  });
+}
+
+test('ops stream preserves an addressable ID on response loss and never sends another command', async t => {
+  const f = await fixture(t, (_, res) => res.destroy(), {streamSessionId:'a'.repeat(32)});
+  f.child.stdin.end('{"kind":"observe"}\n{"kind":"tabs"}\n');
+  const {code, replies} = await f.completed;
+  const sent = f.requests.filter(r => r.method === 'POST');
+  assert.equal(code, 1);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].body.commandId, /^cmd_[a-f0-9]{32}$/u);
+  assert.equal(replies[0].commandId, sent[0].body.commandId);
+  assert.equal(replies[0].doNotReplay, true);
+  assert.equal(replies[0].operationId, 'op_stream');
+});
+
+test('ops stream cannot send a second write after a reconciliation rejection', async t => {
+  const f = await fixture(t, (_,res) => {
+    res.statusCode = 409;
+    res.end(JSON.stringify({ok:false, error:{code:'RECONCILIATION_REQUIRED'}}));
+  }, {streamSessionId:'a'.repeat(32)});
+  f.child.stdin.end('{"kind":"batch"}\n{"kind":"browse"}\n');
+  const { code, replies } = await f.completed;
+  assert.equal(code, 1);
+  assert.equal(replies[0].error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(f.requests.filter(r => r.method === 'POST').length, 1);
+});
 
 test('a blocked peer scene stops buffered clicks even when the first scene is still loading', {timeout:15000}, async t => {
   const result = [{loading:true,items:[]},{accessBarrier:{next:'stop'},items:[]}];

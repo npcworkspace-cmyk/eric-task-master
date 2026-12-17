@@ -2,9 +2,10 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { OperationsJournalStore, prepareOperationsJournalValue, replyByteDelta, sealedRows } from './operations-journal-store.mjs';
 import { OperationsEvidenceStore } from './operations-evidence-store.mjs';
+import { OperationsArchive, isArchivableCommand } from './operations-archive.mjs';
 import { redactSensitiveValue } from './redaction.mjs';
 import { opsError } from './operations-contracts.mjs';
-import { AGENT_PAGE_COMMANDS } from './operations-actions.mjs';
+import { isReadCommand, MAX_BATCH_ACTIONS } from './operations-actions.mjs';
 
 export const operationId = (prefix = 'op') => `${prefix}_${randomUUID().replaceAll('-', '')}`;
 // Domain authorization is a permission envelope, never an HTTP Authorization header.
@@ -23,7 +24,7 @@ export function safeOperationsValue(value, { depth = 0 } = {}) {
 }
 const RECORD_COLLECTIONS = ['operations', 'actions', 'commands', 'events', 'records'];
 const TERMINAL_COMMANDS = new Set(['confirmed', 'failed', 'stopped']);
-const READ_KINDS = new Set(['observe', 'wait', 'screenshot', 'tabs', 'select-tab', 'reconcile', ...AGENT_PAGE_COMMANDS]);
+const recordKey = (operationId, id) => `${operationId}/${id}`;
 const referenceKey = (reference) => `${reference.sha256}:${reference.bytes}`;
 const assertStructure = (serialized) => {
   if (serialized?.includes('[truncated]') || serialized?.includes('__taskMasterTruncated')) throw opsError('RECORD_TOO_DEEP', 'Record exceeds storage structural limits');
@@ -32,6 +33,31 @@ const assertStructure = (serialized) => {
 // receipts. Count cold evidence too; reserve each pending Worker's 128 KiB
 // IPC envelope plus space for Manager-added timestamps and action metadata.
 const RESULT_HEADROOM = 160 * 1024;
+
+// An ACK can be lost while the original Worker still has a result to commit.
+// A sealed unknown is already a receipt, not a future write.
+const owesReceipt = row => row.status === 'pending' ||
+  row.status === 'unknown' && row.delivered === true && !Object.hasOwn(row, 'reply') && !Object.hasOwn(row, 'replyRef');
+const writesActionRow = action => !['read', 'read-selection', 'locate', 'wait'].includes(action?.type);
+const writesRecord = ({ envelope }) => Boolean(envelope?.kind === 'batch' && envelope.payload?.businessRecord ||
+  envelope?.kind === 'control' && envelope.payload?.action === 'acknowledge-dialog');
+
+function receiptRowsFit(data, inFlight, limit) {
+  if (data.commands.length > limit) return false; // A reservation itself is a row.
+  // Only near capacity: avoid a full ledger scan for ordinary appends.
+  if (data.actions.length + inFlight * MAX_BATCH_ACTIONS <= limit && data.records.length + inFlight <= limit) return true;
+  const staged = new Set(data.actions.map(({operationId, commandId, actionId}) => JSON.stringify([operationId,commandId,actionId])));
+  let actions = data.actions.length, records = data.records.length;
+  for (const row of data.commands) if (owesReceipt(row)) {
+    if (writesRecord(row)) records++;
+    const batch = row.envelope?.kind === 'batch' && row.envelope.payload?.actions;
+    if (Array.isArray(batch)) for (const action of batch) {
+      if (writesActionRow(action) && !staged.has(JSON.stringify([row.operationId,row.commandId,action?.actionId]))) actions++;
+    }
+    if (actions > limit || records > limit) return false;
+  }
+  return true;
+}
 
 // This index owns positions only. Never retain command rows, hydrated replies
 // or authorization results, and preserve Array.find's first-match semantics.
@@ -86,6 +112,43 @@ function retainedIds(record, prior) {
   return { saved, tail: Array.prototype.slice.call(ids, saved.length) };
 }
 
+function archiveCandidates(prior, draft, activeCommandId, keepRecent) {
+  const pinned = new Set(), recent = new Map(), confirmed = new Set();
+  for (const op of draft.operations) {
+    for (const id of [op.pending, op.currentStep, op.collectionBlocked?.commandId]) {
+      if (id) pinned.add(recordKey(op.id, id));
+    }
+  }
+  for (let i = prior.commands.length - 1; i >= 0; i--) {
+    const c = prior.commands[i], n = recent.get(c.operationId) ?? 0;
+    if (n < keepRecent || c.status === 'confirmed' && !confirmed.has(c.operationId)) {
+      pinned.add(recordKey(c.operationId, c.commandId));
+      recent.set(c.operationId, n + 1);
+    }
+    if (c.status === 'confirmed') confirmed.add(c.operationId);
+  }
+  const eligible = new Set(draft.operations.filter(op => !op.autoLearn && !op.localExploration &&
+    !op.mapManaged && Array.isArray(op.completedActionIds)).map(op => op.id));
+  const unsettled = new Set();
+  for (const a of prior.actions) {
+    if (a.status !== 'confirmed' || a.effect !== false || a.localReceipt !== true) {
+      unsettled.add(recordKey(a.operationId, a.commandId));
+    }
+  }
+  const keys = new Set(), commands = [];
+  for (const c of prior.commands) {
+    if (commands.length >= 2000) break;
+    if (c.commandId === activeCommandId || !eligible.has(c.operationId) || !isArchivableCommand(c)) continue;
+    const key = recordKey(c.operationId, c.commandId);
+    if (!pinned.has(key) && !unsettled.has(key)) { keys.add(key); commands.push(c); }
+  }
+  if (!commands.length) return;
+  const matches = row => keys.has(recordKey(row.operationId, row.commandId));
+  const actions = prior.actions.filter(matches);
+  const moved = new Set(actions.map(a => recordKey(a.operationId, a.actionId)));
+  return { commands, actions, matches, moved };
+}
+
 export class OperationsStore {
   #history = new WeakMap();
   // A WeakMap of serialized copies still keeps every string alive while its
@@ -114,6 +177,7 @@ export class OperationsStore {
   }
   #retainedAt = new WeakMap();
   #initialized = false; #initializing;
+  #archive;
   constructor({ stateDir, now = Date.now, maxBytes = 64 * 1024 * 1024, maxRecords = 10000, retentionMs = 30 * 86400000, journalOptions = {}, evidenceOptions = {} }) {
     this.now = now; this.maxBytes = maxBytes; this.maxRecords = maxRecords; this.retentionMs = retentionMs;
     const { thresholdBytes = 2048, ...evidenceStoreOptions } = evidenceOptions;
@@ -121,6 +185,7 @@ export class OperationsStore {
     this.replyThresholdBytes = thresholdBytes;
     this.localReplyThresholdBytes = evidenceOptions.thresholdBytes ?? 4096;
     this.evidence = new OperationsEvidenceStore(path.join(stateDir, 'evidence'), { ...evidenceStoreOptions, maxBytes });
+    this.#archive = new OperationsArchive(path.join(stateDir, 'archive'), { ...evidenceStoreOptions, maxBytes, readReply: ref => this.evidence.read(ref) });
     this.store = new OperationsJournalStore(path.join(stateDir, 'operations.json'), { version: 1, operations: [], actions: [], commands: [], events: [], records: [] }, { maxBytes, normalizeInitial: safeOperationsValue, ...journalOptions });
   }
   #threshold(command) {
@@ -159,6 +224,10 @@ export class OperationsStore {
   }
   async #load() {
     await this.evidence.init(); await this.store.init();
+    try {
+      const manifests = await this.store.project(data => data.archive ?? []);
+      await this.#archive.load(manifests);
+    } catch (error) { this.store.fence(); throw error; }
     const { references, logicalBytes } = await this.store.project((data) => {
       const { references, delta } = this.#references(data);
       return { references, logicalBytes: Buffer.byteLength(JSON.stringify(data)) + delta };
@@ -182,9 +251,9 @@ export class OperationsStore {
     }
   }
   async #hydrateCommand(command) {
-    const hydrated = structuredClone(command);
-    if (!hydrated || typeof hydrated !== 'object' || !Object.hasOwn(hydrated, 'replyRef')) return hydrated;
     try {
+      const hydrated = command?.archiveRef ? await this.#archive.readCommand(command) : structuredClone(command);
+      if (!hydrated || typeof hydrated !== 'object' || !Object.hasOwn(hydrated, 'replyRef')) return hydrated;
       this.#references({ commands: [hydrated] });
       hydrated.reply = await this.evidence.read(hydrated.replyRef);
       delete hydrated.replyRef; return hydrated;
@@ -221,16 +290,20 @@ export class OperationsStore {
       const utilization = Math.max(Math.max(hotBytes,logicalBytes) / this.maxBytes,
         Math.max(...Object.values(records)) / this.maxRecords);
       return { hotBytes, logicalBytes, maxBytes:this.maxBytes, records, maxRecords:this.maxRecords,
+        archivedSegments:this.#archive.segments, archivedBytes:this.#archive.bytes,
         nearLimit:utilization >= .8 };
     });
   }
-  findCommand(data, operationId, commandId) {
+  hasArchivedAction(operationId, actionId) { return this.#archive.action(operationId, actionId); }
+  hasArchivedHistory(operationId) { return this.#archive.hasHistory(operationId); }
+  findCommand(data, operationId, commandId, { hotOnly = false } = {}) {
     const rows = data.commands;
     const history = this.#history.get(rows);
     // Only this store's recursively sealed commands have pending metadata.
     // A mutable draft, initial replay or a caller-frozen array is not trusted.
     if (history?.pending === undefined || typeof operationId !== 'string' || typeof commandId !== 'string') {
-      return rows.find(item => item.operationId === operationId && item.commandId === commandId);
+      return rows.find(item => item.operationId === operationId && item.commandId === commandId) ??
+        (hotOnly ? undefined : this.#archive.command(operationId, commandId));
     }
     if (!history.positions) {
       const positions = new Map();
@@ -238,21 +311,26 @@ export class OperationsStore {
       history.positions = positions;
     }
     const at = history.positions.get(operationId)?.get(commandId);
-    return at === undefined ? undefined : rows[at];
+    return at === undefined ? (hotOnly ? undefined : this.#archive.command(operationId, commandId)) : rows[at];
   }
   async readAuthorizationContext(taskId, commandId, payload = null) {
     return this.project((data) => {
       const operation = data.operations.find((item) => item.taskId === taskId);
-      const command = operation && this.findCommand(data, operation.id, commandId);
+      const command = operation && this.findCommand(data, operation.id, commandId, { hotOnly:true });
       const readOnlyControl = payload?.kind === 'control' && payload.effect === false && !payload.actionId && command?.envelope.kind === 'control' && command.envelope.payload?.action === 'acknowledge-dialog';
       // A local primitive still checks the exact ID for replay. Only effects,
       // ads and social replies need other records for limits or deduplication.
       const local = payload?.localReceipt === true && payload.effect === false &&
         typeof payload.actionId === 'string' && !['social.reply','ads.adjust'].includes(payload.kind);
-      const actions = payload && (READ_KINDS.has(payload.kind) || readOnlyControl) ? [] :
+      const actions = payload && (isReadCommand(payload.kind) || readOnlyControl) ? [] :
         local ? data.actions.filter(item => item.operationId === operation?.id && item.actionId === payload.actionId) :
         payload && payload.kind !== 'social.reply' ? data.actions.filter((item) => item.operationId === operation?.id) : data.actions;
-      return { version: data.version, operations: operation ? [operation] : [],
+      // Limits inspect only membership of this exact local action ID. Keep
+      // a missing/invalid guard invalid; never turn corruption into permission.
+      const saved = operation?.completedActionIds;
+      const completedActionIds = !Array.isArray(saved) ? saved :
+        payload?.localReceipt === true && saved.includes(payload.actionId) ? [payload.actionId] : [];
+      return { version: data.version, operations: operation ? [{ ...operation, completedActionIds }] : [],
         commands: command ? [{ operationId: command.operationId, commandId: command.commandId, status: command.status, delivered: command.delivered, envelope: command.envelope }] : [],
         // Cross-operation social duplicates and frequency limits still require
         // the current action evidence, not only this command's local records.
@@ -261,7 +339,7 @@ export class OperationsStore {
   }
   async update(change, options = {}) { await this.init(); return this.#update(change, options); }
   async #update(change, { emergency = false, retainAll = false, activeCommandId, shareConfirmedActions = false } = {}) {
-    let result;
+    let result, archived;
     try { await this.store.update(async (data, previous) => {
       const old = this.#history.get(previous?.commands);
       const previousReferences = old?.keys ?? new Set(this.#references(data).references.map(referenceKey));
@@ -277,6 +355,24 @@ export class OperationsStore {
         }
         data = Object.defineProperties({}, fields);
       } else result = await change(data);
+      // Only the admission transaction can reclaim space. Archive previously
+      // sealed data, never a Worker reply or an unresolved/late delivery.
+      if (!emergency && !retainAll && typeof activeCommandId === 'string' && previous && old &&
+          result?.status === 'pending' && data.commands.length > previous.commands.length &&
+          (Math.max(previous.actions.length, previous.commands.length) >= Math.ceil(this.maxRecords * .6) ||
+           prepareOperationsJournalValue(previous).bytes + old.delta >= this.maxBytes * .6)) {
+        const batch = archiveCandidates(previous, data, activeCommandId, Math.min(32, Math.floor(this.maxRecords / 4)));
+        if (batch) {
+          archived = await this.#archive.write(batch.commands, batch.actions);
+          data.version = 2;
+          data.archive = [...(previous.archive ?? []), archived];
+          data.commands = data.commands.filter(row => !batch.matches(row));
+          data.actions = data.actions.filter(row => !batch.matches(row));
+          for (const op of data.operations) if (Array.isArray(op.completedActionIds)) {
+            op.completedActionIds = op.completedActionIds.filter(id => !batch.moved.has(recordKey(op.id, id)));
+          }
+        }
+      }
       const now = this.now();
       const unchanged = new Set();
       const prefixes = {};
@@ -341,6 +437,9 @@ export class OperationsStore {
             const { saved } = ids, tail = stored.completedActionIds;
             stored.completedActionIds = tail.length ? sealedRows(saved.length + tail.length,
               i => tail[i - saved.length], saved, saved.length) : saved;
+          } else if (name === 'operations' && Array.isArray(stored?.completedActionIds)) {
+            const initial = stored.completedActionIds;
+            stored.completedActionIds = sealedRows(initial.length, i => initial[i]);
           }
           if (name === 'commands' && TERMINAL_COMMANDS.has(stored?.status) && Object.hasOwn(stored, 'reply')) {
             const prepared = this.evidence.prepare(stored.reply, this.#threshold(stored));
@@ -379,14 +478,25 @@ export class OperationsStore {
       }
       const reserve = emergency ? 0 : Math.min(4096, Math.floor(this.maxBytes / 8));
       const logicalBytes = bytes + delta;
-      const pending = sameCommands ? old.pending : safe.commands.filter(command => command.status === 'pending').length;
+      let pending = old?.pending ?? 0;
+      let inFlight = old?.inFlight ?? 0;
       if (!sameCommands) {
+        const start = prefixes.commands ?? 0;
+        for (let i = start; i < (previous?.commands.length ?? 0); i++) {
+          if (previous.commands[i].status === 'pending') pending--;
+          if (owesReceipt(previous.commands[i])) inFlight--;
+        }
+        for (let i = start; i < safe.commands.length; i++) {
+          if (safe.commands[i].status === 'pending') pending++;
+          if (owesReceipt(safe.commands[i])) inFlight++;
+        }
         const keys = append && !references.length ? old.keys : new Set(append ? old.keys : []);
         for (const ref of references) keys.add(referenceKey(ref));
         const positions = transferPositions(old, previous?.commands, safe.commands, prefixes.commands);
-        Object.assign(this.#history.get(safe.commands), { delta, pending, keys, positions });
+        Object.assign(this.#history.get(safe.commands), { delta, pending, inFlight, keys, positions });
       }
-      if (!emergency && pending > previousPending && logicalBytes + pending * RESULT_HEADROOM > this.maxBytes - reserve) {
+      if (!emergency && pending > previousPending && (logicalBytes + inFlight * RESULT_HEADROOM > this.maxBytes - reserve ||
+          !receiptRowsFit(safe, inFlight, this.maxRecords))) {
         // Reject only the new reservation, before dispatch. In-flight Workers
         // must remain able to finish, and stop and inspection must still work.
         throw opsError('COMMAND_CAPACITY_REQUIRED', 'Insufficient space for another command receipt; command was not dispatched. Finish pending commands or archive confirmed records.', 409);
@@ -402,7 +512,8 @@ export class OperationsStore {
       // from the updater's draft. The journal need not clone this private tree
       // a second time; the caller's retained draft/result cannot mutate it.
       return safe;
-    }, { returnValue: false, detachedResult: true, activeCommandId, shareConfirmedActions }); } catch (error) {
+    }, { returnValue: false, detachedResult: true, activeCommandId, shareConfirmedActions,
+      checkpoint: () => Boolean(archived), onCommit: () => this.#archive.commit(archived) }); } catch (error) {
       if (error.code === 'OPERATIONS_STORAGE_LIMIT' && !emergency) {
         const paused = await this.pauseForCapacity();
         await this.onCapacity?.(paused);
@@ -423,10 +534,14 @@ export class OperationsStore {
   }
   async recover() {
     return this.update((data) => {
-      for (const action of data.actions) if (action.status === 'initiated') action.status = action.effect === false ? 'failed' : 'unknown';
+      const blocked = new Set();
+      for (const action of data.actions) {
+        if (action.status === 'initiated') action.status = action.effect === false ? 'failed' : 'unknown';
+        if (action.status === 'unknown' && action.effect !== false) blocked.add(action.operationId);
+      }
       for (const command of data.commands) if (command.status === 'pending') command.status = 'unknown';
       for (const operation of data.operations) if (!['stopped', 'revoked', 'failed'].includes(operation.status)) {
-        if (operation.status !== 'paused') operation.status = data.actions.some((action) => action.operationId === operation.id && action.effect !== false && ['initiated', 'unknown'].includes(action.status)) ? 'reconcile-required' : 'running';
+        if (operation.status !== 'paused') operation.status = blocked.has(operation.id) ? 'reconcile-required' : 'running';
         operation.pending = null;
       }
     });

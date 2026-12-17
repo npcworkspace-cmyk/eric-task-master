@@ -129,7 +129,9 @@ function checkCapacity(hotBytes, delta, maxBytes) {
 }
 
 function validateValue(value, maxBytes) {
-  if (!value || typeof value !== 'object' || value.version !== 1 || !COLLECTIONS.every((name) => Array.isArray(value[name]) && value[name].length <= 10001)) throw invalid('Operation state has an unsupported schema');
+  if (!value || typeof value !== 'object' || ![1, 2].includes(value.version) ||
+      (value.version === 2 ? !Array.isArray(value.archive) || !value.archive.length : Object.hasOwn(value, 'archive')) ||
+      !COLLECTIONS.every((name) => Array.isArray(value[name]) && value[name].length <= 10001)) throw invalid('Operation state has an unsupported schema');
   const proof = preparedValues.get(value);
   const hotBytes = proof?.bytes ?? Buffer.byteLength(JSON.stringify(value));
   const known = proof && deltaByCommands.get(value.commands);
@@ -154,7 +156,20 @@ function diff(previous, next) {
     const set = [];
     const prefix = sealedHistory.get(next[name]);
     const start = prefix?.parent && prefix.parent === sealedHistory.get(previous[name])?.id ? prefix.length : 0;
-    for (let index = start; index < next[name].length; index++) if (next[name][index] !== previous[name][index] && JSON.stringify(next[name][index]) !== JSON.stringify(previous[name][index])) set.push([index, next[name][index]]);
+    for (let index = start; index < next[name].length; index++) {
+      const row = next[name][index], old = previous[name][index];
+      if (row === old) continue;
+      // A three-item tuple carries only the tail of the replay guard. Old
+      // readers reject this tuple rather than silently losing the prefix.
+      const ids = old?.completedActionIds, current = row?.completedActionIds;
+      if (name === 'operations' && typeof old?.id === 'string' && old.id === row?.id &&
+          Array.isArray(ids) && ids.length >= 64 && immutableValues.has(ids) &&
+          (ids === current || sealedHistory.has(ids) && sealedHistory.get(current)?.parent === sealedHistory.get(ids).id)) {
+        const tail = { ...row, completedActionIds: current.slice(ids.length) };
+        if (current !== ids || JSON.stringify(tail) !== JSON.stringify({ ...old, completedActionIds: [] }))
+          set.push([index, tail, ids.length]);
+      } else if (JSON.stringify(row) !== JSON.stringify(old)) set.push([index, row]);
+    }
     if (set.length || previous[name].length !== next[name].length) patch.collections[name] = { length: next[name].length, set };
   }
   return patch;
@@ -174,7 +189,7 @@ function apply(value, patch, sizes, limit) {
     if (!Array.isArray(entry) || entry.length !== 2 || !keyAllowed(entry[0]) || COLLECTIONS.includes(entry[0])) throw invalid('Journal field assignment is invalid');
     Object.defineProperty(value, entry[0], { value: entry[1], enumerable: true, configurable: true, writable: true });
   }
-  if (value.version !== 1) throw invalid('Operation state has an unsupported schema');
+  if (![1, 2].includes(value.version)) throw invalid('Operation state has an unsupported schema');
   if (oldShell) sizes.hotBytes += shellBytes(value) - oldShell;
   for (const [name, change] of Object.entries(patch.collections)) {
     if (!COLLECTIONS.includes(name) || !change || !integer(change.length) || change.length > 10001 || !Array.isArray(change.set) || Object.keys(change).some((key) => !['length', 'set'].includes(key))) throw invalid('Journal record patch is invalid');
@@ -187,7 +202,15 @@ function apply(value, patch, sizes, limit) {
     sizes.hotBytes += Math.max(0, change.length - 1) - Math.max(0, length - 1);
     for (let i = change.length; i < length; i++) adjust(rows[i], -1);
     for (const entry of change.set) {
-      if (!Array.isArray(entry) || entry.length !== 2 || !integer(entry[0]) || entry[0] >= change.length || seen.has(entry[0])) throw invalid('Journal record index is invalid');
+      if (!Array.isArray(entry) || ![2, 3].includes(entry.length) || !integer(entry[0]) || entry[0] >= change.length || seen.has(entry[0])) throw invalid('Journal record index is invalid');
+      if (entry.length === 3) {
+        const [index, row, count] = entry, old = rows[index], ids = old?.completedActionIds;
+        if (name !== 'operations' || typeof old?.id !== 'string' || old.id !== row?.id ||
+            !Array.isArray(ids) || ids.length !== count || count < 64 ||
+            !Array.isArray(row.completedActionIds) || count + row.completedActionIds.length > 10001)
+          throw invalid('Journal replay guard prefix is invalid');
+        row.completedActionIds = ids.concat(row.completedActionIds);
+      }
       if (entry[0] < length) adjust(rows[entry[0]], -1);
       adjust(entry[1], 1);
       seen.add(entry[0]); rows[entry[0]] = entry[1];
@@ -300,7 +323,7 @@ export class OperationsJournalStore {
     return this.#enqueue(async () => { await this.#assertUnchanged(); return clone(selector(this.#value)); });
   }
   async replace(value) { return this.update(() => this.#options.normalizeInitial(clone(value))); }
-  async update(updater, { returnValue = true, detachedResult = false, activeCommandId, shareConfirmedActions = false } = {}) {
+  async update(updater, { returnValue = true, detachedResult = false, activeCommandId, shareConfirmedActions = false, checkpoint, onCommit } = {}) {
     if (typeof updater !== 'function') throw new TypeError('updater must be a function');
     await this.init();
     return this.#enqueue(async () => {
@@ -328,6 +351,20 @@ export class OperationsJournalStore {
       // a new graph that was never exposed to its external update callback.
       const next = detachedResult && returned !== undefined ? returned : clone(returned === undefined ? draft : returned);
       validateValue(next, this.#options.maxBytes);
+      if (checkpoint?.()) {
+        // The checksum binds the new snapshot to the last WAL head. Replay of
+        // that WAL still verifies its chain, without applying old entries twice.
+        // No large replacement patch and no second file to commit atomically.
+        try {
+          await this.#assertUnchanged();
+          await this.#options.fault('beforeArchiveCheckpoint');
+          await this.#snapshot.replace(this.#envelope(next));
+          this.#value = next;
+          onCommit?.();
+          await this.#options.fault('afterArchiveCheckpoint');
+        } catch (error) { this.fence(); throw error; }
+        return returnValue ? clone(next) : undefined;
+      }
       const patch = diff(this.#value, next);
       if (patch.fields.length || patch.unset.length || Object.keys(patch.collections).length) {
         if (!integer(this.#seq + 1)) throw invalid('Operation journal sequence limit reached');

@@ -94,6 +94,57 @@ test('failed admission cannot poison the next index; hot projections still fence
   await assert.rejects(read('replacement'), {code:'STATE_STORE_EXTERNALLY_MODIFIED'});
 });
 
+test('admission reserves action rows across Profiles before a batch can be dispatched', async t => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'etm-action-headroom-'));
+  t.after(() => removeTestTree(stateDir));
+  const store = await new OperationsStore({ stateDir, maxRecords: 3, now:()=>now }).init();
+  const reserve = (operationId, commandId, types) => store.update(d => {
+    d.commands.push({ operationId, commandId, status:'pending', delivered:true, createdAt:new Date(now).toISOString(),
+      envelope:{ kind:'batch', payload:{ actions:types.map((type, i) => ({type,actionId:commandId+i})) } } });
+  });
+  await assert.rejects(reserve('A','oversize',['click','click','click','click']), {code:'COMMAND_CAPACITY_REQUIRED'});
+  await reserve('A','first',['click','click','read']);
+  // A guarded command may already have persisted one of its actions.
+  await store.update(d => { d.actions.push({operationId:'A', commandId:'first', actionId:'first0', status:'prepared', createdAt:new Date(now).toISOString()}); });
+  await assert.rejects(reserve('B','overlap',['click','click']), {code:'COMMAND_CAPACITY_REQUIRED'});
+  // A late receipt from the original worker must still fit after a lost ACK.
+  await store.update(d => { d.commands[0].status = 'unknown'; });
+  await assert.rejects(reserve('B','late-overlap',['click','click']), {code:'COMMAND_CAPACITY_REQUIRED'});
+  await reserve('B','second',['click','read','wait']);
+  await store.update(d => {
+    d.actions[0].status = 'confirmed';
+    d.actions.push({operationId:'A',commandId:'first',actionId:'first1',status:'confirmed',createdAt:new Date(now).toISOString()});
+    d.commands[0].status = 'confirmed';
+    d.commands[0].reply = {status:'confirmed'};
+  });
+  await store.update(d => {
+    d.actions.push({operationId:'B',commandId:'second',actionId:'second0',status:'confirmed',createdAt:new Date(now).toISOString()});
+    d.commands[1].status = 'confirmed';
+    d.commands[1].reply = {status:'confirmed'};
+  });
+  // Filling the action ledger must not block read-only diagnosis.
+  await reserve('C','readback',['read']);
+  const result = await store.read();
+  assert.equal(result.actions.length, 3);
+  assert.deepEqual(result.commands.map(c=>c.commandId),['first','second','readback']);
+  assert.equal(result.storageFailure, undefined);
+});
+
+test('a batch cannot spend a record row reserved for a dialog acknowledgement', async t => {
+  const stateDir = await mkdtemp(path.join(os.tmpdir(), 'etm-record-headroom-'));
+  t.after(() => removeTestTree(stateDir));
+  const store = await new OperationsStore({ stateDir, maxRecords: 2 }).init();
+  const reserve = (commandId, envelope) => store.update(d => {
+    d.commands.push({ operationId:commandId, commandId, status:'pending', envelope });
+  });
+  await store.update(d => { d.records.push({ kind:'prior-record' }); });
+  await reserve('dialog',{ kind:'control', payload:{ action:'acknowledge-dialog' } });
+  await assert.rejects(reserve('business',{ kind:'batch', payload:{ actions:[{type:'read'}], businessRecord:{kind:'review'} } }),
+    {code:'COMMAND_CAPACITY_REQUIRED'});
+  await store.update(d => { d.records.push({kind:'dialog-acknowledgement'}); d.commands[0].status='confirmed'; });
+  assert.equal((await store.read()).records.length,2);
+});
+
 test('an indexed command is hot metadata only; a changed cold reply still fails verification', async t => {
   const { store } = await fixture(t);
   await store.update(d => { d.commands[0].reply = { text:'large'.repeat(1000) }; });

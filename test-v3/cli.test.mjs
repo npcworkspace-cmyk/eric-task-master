@@ -72,7 +72,10 @@ test('CLI help and the offline Agent schema do not load the Manager graph', asyn
   t.after(() => removeTestTree(root));
   const source = path.join(ROOT, 'src');
   const isolated = path.join(root, 'src');
-  await cp(source, isolated, { recursive: true, filter: (file) => file !== path.join(source, 'manager.mjs') });
+  const offline = new Set(['manager.mjs', 'manager-client.mjs', 'task-cli.mjs', 'lib/plan-cli.mjs',
+    'runtime/agent-runtime.mjs', 'runtime/task-service.mjs', 'runtime/operations-service.mjs']);
+  await cp(source, isolated, { recursive: true,
+    filter: file => !offline.has(path.relative(source, file).split(path.sep).join('/')) });
   const entry = path.join(isolated, 'cli.mjs');
 
   for (const [args, check] of [

@@ -207,15 +207,24 @@ function sceneLike(value) {
 // Generic fallback for legacy full scenes. Only remove an ancestor aggregate
 // when all of its text is already represented by included descendant text.
 function deduplicate(items, originals) {
+  if (items.length < 2 || !originals.some(i => i.selector && i.text)) return;
   const normalized = text => String(text || '').replace(/\s+/gu, '');
+  // Link each selector to its nearest included ancestor, in scene order.
+  const parents = new Set(originals.map(item => item.selector).filter(Boolean));
+  const children = new Map();
+  for (const { selector, text, name } of originals) {
+    for (let i = selector?.lastIndexOf(' > '); i > 0; i = selector.lastIndexOf(' > ', i - 1)) {
+      const parent = selector.slice(0, i);
+      if (!parents.has(parent)) continue;
+      children.set(parent, (children.get(parent) ?? '') + (text || name || ''));
+      break;
+    }
+  }
   for (let i = 0; i < items.length; i++) {
     const original = originals[i], item = items[i];
     if (!original.selector || !item.text || original.textRange?.start || original.textRange && original.textRange.end < original.textRange.total) continue;
     if (original.role || original.name || ['button', 'a', 'input', 'textarea', 'select'].includes(original.tag)) continue;
-    const descendants = originals.map((candidate, index) => ({ candidate, index }))
-      .filter(({ candidate }) => candidate.selector?.startsWith(`${original.selector} > `))
-      .filter(({ candidate }, index, all) => !all.some(({ candidate: parent }, other) => other !== index && candidate.selector.startsWith(`${parent.selector} > `)));
-    if (descendants.length && normalized(original.text) === normalized(descendants.map(({ candidate }) => candidate.text || candidate.name || '').join(''))) {
+    if (children.has(original.selector) && normalized(original.text) === normalized(children.get(original.selector))) {
       delete item.text; delete item.textRange; delete item.textContinuation;
     }
   }
@@ -230,23 +239,25 @@ export function compactOperationsReply(fullReply, options = {}) {
     if ((JSON.stringify(safe)?.length || 0) > maxChars) throw insufficient('Reply value exceeds the compact budget; request explicit full detail', safe);
     return safe;
   }
-  const scenes = [];
+  const scenes = [], receipts = [];
   const walk = (value, inherited = {}) => {
     if (!value || typeof value !== 'object') return value;
     if (Array.isArray(value)) return value.map(item => walk(item, inherited));
     const page = { ...inherited };
     for (const key of PAGE_FIELDS) if (value[key] !== undefined) page[key] = value[key];
     const result = {};
+    const scene = sceneLike(value);
     for (const [key, child] of Object.entries(value)) {
-      if (key === 'items' && sceneLike(value)) continue;
+      if (key === 'items' && scene) continue;
       result[key] = walk(child, page);
     }
-    if (sceneLike(value)) {
+    if (scene) {
       const candidates = value.items.map(item => compactItem(item, page, options.direct === true));
       deduplicate(candidates, value.items);
       result.items = [];
       scenes.push({ output: result, original: value, candidates, page, consumed: 0, redundant: 0 });
     }
+    if (typeof result.commandId === 'string') receipts.push(result);
     return result;
   };
   const result = walk(safe);
@@ -257,13 +268,7 @@ export function compactOperationsReply(fullReply, options = {}) {
       if (result[key] === main.output[key]) delete main.output[key];
     }
   }
-  const receipts = value => {
-    if (!value || typeof value !== 'object') return;
-    if (Array.isArray(value)) { value.forEach(receipts); return; }
-    Object.values(value).forEach(receipts);
-    compactSuccessReceipt(value);
-  };
-  receipts(result);
+  for (const receipt of receipts) compactSuccessReceipt(receipt);
   const command = result.command?.reply ?? result;
   // Direct step receipts inherit the enclosing action and page. Never drop
   // mismatching coordinates, or a revision sampled before a later mutation.
@@ -331,13 +336,17 @@ export function compactOperationsReply(fullReply, options = {}) {
     if (length() > maxChars) throw insufficient('Reply safety/status envelope exceeds the compact budget; request explicit full detail', safe);
   }
   for (const scene of scenes) {
+    // The envelope and accepted prefix are fixed while packing this scene.
+    // Recount only the changing pagination fields and the new JSON item.
+    const frame = () => JSON.stringify({ ...scene.output, items: [] }).length;
+    let fixed = length() - frame();
     for (let i = 0; i < scene.candidates.length && scene.output.items.length < maxItems; i++) {
       const source = scene.original.items[i], candidate = scene.candidates[i];
       if (EMPTY_CONTAINER_TAGS.has(source.tag)
         && Object.keys(candidate).every(key => ['ref', 'selector', 'tag', 'domId'].includes(key))) {
         scene.consumed += 1; scene.redundant += 1; update(scene); continue;
       }
-      const item = { ...candidate, ...(candidate.textRange ? { textRange: { ...candidate.textRange } } : {}) };
+      const item = { ...candidate };
       scene.output.items.push(item); scene.consumed += 1; update(scene);
       // Entry probes can start with an already-paged body. A smaller prefix
       // must resume in the original field, not at its old chunk boundary or
@@ -345,9 +354,10 @@ export function compactOperationsReply(fullReply, options = {}) {
       const firstEntry = scene.output === entry && scene.output.items.length === 1;
       const preview = firstEntry && (source.ref || source.selector) && typeof item.text === 'string' &&
         item.text.length > 256 && (!source.textRange || source.textRange.end - source.textRange.start === item.text.length);
-      const size = length();
+      const cost = () => JSON.stringify(item).length + Number(scene.output.items.length > 1);
+      const added = cost(), size = fixed + frame() + added;
       if (size <= maxChars && !(preview && item.textContinuation && source.tag === 'body' &&
-          scene.candidates.length > 1 && size > maxChars - 512)) continue;
+          scene.candidates.length > 1 && size > maxChars - 512)) { fixed += added; continue; }
       if (typeof item.text === 'string' && item.text && (source.ref || source.selector)
         && (preview || !(source.textRange && source.textRange.end < source.textRange.total))) {
         const originalText = item.text;
@@ -363,23 +373,23 @@ export function compactOperationsReply(fullReply, options = {}) {
         };
         if (preview) {
           setText(high);
-          if (item.text && length() <= maxChars) continue;
+          if (item.text && fixed + frame() + cost() <= maxChars) { fixed += cost(); continue; }
         }
         while (low <= high) {
           const middle = Math.floor((low + high) / 2); setText(middle);
-          if (length() <= maxChars) {
+          if (fixed + frame() + cost() <= maxChars) {
             if (item.text) best = middle;
             low = middle + 1;
           } else high = middle - 1;
         }
-        if (best >= 1) { setText(best); continue; }
+        if (best >= 1) { setText(best); fixed += cost(); continue; }
       }
       scene.output.items.pop(); scene.consumed -= 1; update(scene);
       // A long read can fit the envelope alone but crowd out its first
       // actionable control. Retry packing that item once, never the action.
       if (!scene.output.items.length && scenes.length === 1 && !result.fullReceipt) {
         fitCommandPreview(result, safe, maxChars, length, true);
-        if (result.fullReceipt) { i -= 1; continue; }
+        if (result.fullReceipt) { fixed = length() - frame(); i -= 1; continue; }
       }
       break;
     }

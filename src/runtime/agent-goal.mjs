@@ -1,5 +1,6 @@
 import { setTimeout as pause } from 'node:timers/promises';
-import { normalizeBrowseOutcome } from '../lib/operations-outcome.mjs';
+import { normalizeBrowseOutcome, sameOutcomePage, matchesOutcome } from '../lib/operations-outcome.mjs';
+import { labelKey as canonical } from '../lib/agent-public-url.mjs';
 import { checkContext, entrySearch } from './agent-probe.mjs';
 
 function reject(code) {
@@ -20,8 +21,6 @@ export function normalizeGoalPlan(payload) {
   return { ...probe, ...(context && { context:context.trim() }), ...(routeScope && { routeScope:routeScope.trim() }),
     outcome: normalizeBrowseOutcome({ browse: true, actions: [{ type: 'read' }], outcome }) };
 }
-
-const canonical = value => value.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ');
 
 function suggestion(scene, queries, contextKey) {
   if (scene.accessBarrier) return { next: 'stop', accessBarrier: scene.accessBarrier };
@@ -95,13 +94,11 @@ export async function planGoal(payload, browser, before, { signal, allowed, stab
   const read = async () => {
     signal?.throwIfAborted();
     const sample = await browser.readOutcome(goal, url);
-    if (sample.pageId !== pageId || sample.url !== url || sample.document !== document) reject('OUTCOME_SCOPE_CHANGED');
+    if (!sameOutcomePage(sample,before)) reject('OUTCOME_SCOPE_CHANGED');
     if (sample.reason === 'invalid-selector') reject('INVALID_OUTCOME');
     guard(await browser.meta());
     return sample;
   };
-  const matches = sample => !sample.reason && sample.checks?.length === goal.checks.length &&
-    sample.checks.every((row, i) => row.matched === true && row.text === goal.checks[i].text);
   const inspect = async () => {
     const scene = await browser.probe({ ...probe, ...(routeScope && { scope:routeScope }), includeBlockers: true, maxItems: 2 }, { plan:true });
     guard(scene);
@@ -114,10 +111,10 @@ export async function planGoal(payload, browser, before, { signal, allowed, stab
   // browser's barrier diagnostic, check the real page even on a text match.
   const checked = before.title?.trim() === 'Access Denied' ? await inspect() : null;
   if (checked?.accessBarrier) return { ...base, next: 'stop', accessBarrier: checked.accessBarrier };
-  if (matches(first)) {
+  if (matchesOutcome(first,goal)) {
     await pause(55, undefined, { signal });
     for (let i = 0; i < 2; i++) {
-      if (performance.now() >= until || !matches(await read()) || performance.now() >= until) return { ...base, next: 'wait' };
+      if (performance.now() >= until || !matchesOutcome(await read(),goal) || performance.now() >= until) return { ...base, next: 'wait' };
     }
     const verified = goal.mode === 'state';
     return { ...base, next: verified ? 'done' : 'existing',

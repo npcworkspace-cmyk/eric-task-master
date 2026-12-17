@@ -141,7 +141,10 @@ export function createAgentVerification({ now = Date.now, timeoutMs = MAX_AGE_MS
   async function verify(expected, snapshot, check) {
     const controller = new AbortController();
     checkController = controller;
-    let timer;
+    const {promise: cancelled, reject} = Promise.withResolvers();
+    controller.signal.addEventListener('abort', () => reject(controller.signal.reason), {once:true});
+    const timer = setTimeout(() => controller.abort(problem('VERIFICATION_CHECK_TIMEOUT',
+      'The read-only verification check timed out.')), checkTimeoutMs);
     const matches = async () => {
       controller.signal.throwIfAborted();
       const actual = binding(await snapshot(controller.signal));
@@ -162,9 +165,7 @@ export function createAgentVerification({ now = Date.now, timeoutMs = MAX_AGE_MS
           }
           return { sample, page };
         })(),
-        new Promise((_resolve, reject) => {
-          timer = setTimeout(() => reject(problem('VERIFICATION_CHECK_TIMEOUT', 'The read-only verification check timed out.')), checkTimeoutMs);
-        })
+        cancelled
       ]);
     } finally {
       clearTimeout(timer);
@@ -257,7 +258,7 @@ export function createAgentVerification({ now = Date.now, timeoutMs = MAX_AGE_MS
     close() {
       if (closed) return;
       closed = true;
-      checkController?.abort();
+      checkController?.abort(problem('VERIFICATION_CLOSED', 'This verification session has closed.'));
       clearTimeout(deadlineTimer);
       notify();
     }

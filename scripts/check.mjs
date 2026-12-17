@@ -57,7 +57,8 @@ async function staticChecks() {
   const packageJson = JSON.parse(await readFile(path.join(ROOT, 'package.json'), 'utf8'));
   const lock = JSON.parse(await readFile(path.join(ROOT, 'package-lock.json'), 'utf8'));
   const changelog = await readFile(path.join(ROOT, 'CHANGELOG.md'), 'utf8');
-  const cli = await readFile(path.join(ROOT, 'src', 'cli.mjs'), 'utf8');
+  const cli = (await Promise.all(['cli.mjs', 'task-cli.mjs', 'manager-client.mjs', 'lib/cli-help.mjs', 'lib/cli-io.mjs']
+    .map(name => readFile(path.join(ROOT, 'src', name), 'utf8')))).join('\n');
   const manager = await readFile(path.join(ROOT, 'src', 'manager.mjs'), 'utf8');
   const worker = await readFile(path.join(ROOT, 'src', 'runtime', 'task-worker.mjs'), 'utf8');
   const browser = await readFile(path.join(ROOT, 'src', 'runtime', 'browser-engine.mjs'), 'utf8');

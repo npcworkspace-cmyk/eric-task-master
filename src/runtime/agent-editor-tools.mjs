@@ -1,3 +1,5 @@
+import { MAX_PASTE_BYTES } from '../lib/operations-actions.mjs';
+
 function sanitizeFragment(input) {
   if (typeof Element.prototype.setHTML !== 'function') return { code: 'PASTE_HTML_UNSUPPORTED' };
   const tags = ['b', 'strong', 'i', 'em', 'u', 's', 'del', 'mark', 'sub', 'sup', 'span', 'code', 'pre', 'br', 'p', 'div',
@@ -41,7 +43,7 @@ export async function sanitizeAgentPasteHtml(page, input) {
       expression: `(${sanitizeFragment.toString()})(${JSON.stringify(input)})` });
     const safe = response.result?.value;
     if (!safe || response.exceptionDetails || safe.code) throw fail(safe?.code || 'PASTE_HTML_UNSUPPORTED');
-    if ([safe.html, safe.text].some(item => typeof item !== 'string' || Buffer.byteLength(item) > 64 * 1024)) throw fail('PASTE_HTML_TOO_COMPLEX');
+    if ([safe.html, safe.text].some(item => typeof item !== 'string' || Buffer.byteLength(item) > MAX_PASTE_BYTES)) throw fail('PASTE_HTML_TOO_COMPLEX');
     return safe;
   } catch (error) {
     throw fail(/^PASTE_HTML_/u.test(error.code || '') ? error.code : 'PASTE_HTML_UNSUPPORTED');
@@ -52,7 +54,7 @@ export async function sanitizeAgentPasteHtml(page, input) {
 // the same document immediately before dispatch. No OS clipboard is involved.
 export function pageEditorOperation(element, { selectionOnly = false, checkOnly = false, text, html, format = 'text' } = {}) {
   const control = element.matches('textarea,input:is([type="text"],[type="search"],[type="tel"],[type="url"],:not([type]))');
-  const hidden = '[data-private],[inert],[hidden],[aria-hidden="true"],input[type="password"],input[type="email"]';
+  const hidden = '[data-private],[data-sensitive],[data-secret],[inert],[hidden],[aria-hidden="true"],input[type="password"],input[type="email"]';
   const blocked = node => {
     if (node.matches(hidden)) return true;
     const name = `${node.id} ${node.getAttribute('name') || ''} ${node.getAttribute('aria-label') || ''}`;

@@ -23,18 +23,19 @@ When comparing installations check the required commands in `help all` (e.g. `op
 
 Require repository read access, Git, Node.js 22+ with native WebSocket, npm and stable Chrome. Use the desktop user's account. Start from a trusted clean main checkout; if absent, clone the official main branch into an unused persistent directory outside the data store and verify the origin and commit. Never pull into a live checkout or run `npm ci` there. Let bootstrap handle dependencies. Keep the runtime checkout after deployment.
 
-For the selected Agent, substitute the **absolute skills parent**, not the `eric-task-master` subfolder:
+From 7.1, shared installs, reuse and upgrades automatically sync this Skill across detected local Agents for the current user. For an additional custom location, pass the **absolute skills parent**, not the `eric-task-master` subfolder. Choose one:
 
 ```sh
+node scripts/bootstrap.mjs
 node scripts/bootstrap.mjs --skill-dir "ABSOLUTE_AGENT_SKILLS_PARENT"
 ```
 
 Add flags only for the relevant request:
 
-- `--skill-only`: for a new Agent on a running 5.1+ installation, use the running Manager's own trusted source checkout with `--skill-dir`. Refuses to start any service or install dependencies. Do not combine with `--upgrade` or `--verify`.
+- `--skill-only`: use the running Manager's own trusted checkout. Sync all detected Agents or add `--skill-dir` to target just one (required before 7.1). Never start or switch a service. Do not combine with `--upgrade` or `--verify`.
 - `--latest`: only with `--upgrade` when the Owner explicitly requests the latest main. Check the official origin and use a separate checkout for the new revision.
 - `--upgrade`: only with explicit Owner approval to upgrade an **idle** runtime. Never force-stop work or replace Profiles. Windows consolidation can retain the original selected legacy store; allow it to finish. An incomplete legacy view requires Owner intervention.
-- `--sync-existing-skills`: only when explicitly requested, update verified, known, already-installed Skill copies. Never scan for or overwrite arbitrary or customized Skills. Do not change Agent configuration.
+- `--no-sync-skills`: only an explicit destination, if any. `--state-dir` also disables discovery. Alternatively, `--sync-existing-skills` limits discovery to existing copies. Check `skills[]` for each destination and report skipped copies. Preserve local edits and links; never change Agent settings.
 - `--verify`: request verification, including the isolated smoke test. Do not repeat a test already evidenced by the deployment receipt.
 
 ## Check the result

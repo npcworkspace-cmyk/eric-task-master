@@ -1,8 +1,9 @@
-import { fork } from 'node:child_process';
+import { MAX_EVENTS, taskEvents, eventPage } from './task-events.mjs';
+import { createTaskScheduler } from './task-scheduler.mjs';
+import { defaultWorkerFactory, send, waitFor, leaseIdentity, workerLifecycle, settleWorker } from './worker-channel.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import {
-  copyFile,
   lstat,
   mkdir,
   open,
@@ -15,24 +16,20 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isTerminalTask, publicProfile, publicTask } from '../contracts.mjs';
+import { TaskServiceError, isTerminalTask, publicProfile, publicTask } from '../contracts.mjs';
 import { JsonStore } from '../lib/json-store.mjs';
 import { isProcessAlive, probeChromeProfileUsage, terminateProcessTree } from '../lib/process-tree.mjs';
 import { cleanManagedPath } from '../lib/space-cleanup.mjs';
 import { redactSensitiveText, redactSensitiveValue } from '../lib/redaction.mjs';
-import { ProfileStoreError } from '../lib/profile-store.mjs';
 import { createProfileRuntime } from './profile-runtime.mjs';
 import { bitWindowInactive, normalizeBitBrowserEndpoint } from './bitbrowser-agent.mjs';
-import { TaskServiceError } from './task-service-error.mjs';
 import { selectMode } from '../lib/operations-contracts.mjs';
 
-export { TaskServiceError } from './task-service-error.mjs';
+export { TaskServiceError };
 
 const TASK_WORKER = fileURLToPath(new URL('./task-worker.mjs', import.meta.url));
 const PROJECT_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const TASK_ID = /^task_[a-f0-9]{32}$/u;
-const MAX_EVENTS = 1_000;
-const LIVE_TASK_EVENTS = 128;
 const MAX_MODULE_BYTES = 16 * 1024 * 1024;
 const LEASE_TTL_MS = 45_000;
 const HEARTBEAT_TIMEOUT_MS = 35_000;
@@ -54,40 +51,6 @@ function clone(value) {
   return structuredClone(value);
 }
 
-function defaultWorkerFactory(workerPath) {
-  return fork(workerPath, [], {
-    detached: process.platform !== 'win32',
-    serialization: 'advanced',
-    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-    windowsHide: true,
-    // Free .mjs tasks run in this process. Local API connection details are
-    // delivered by IPC only for a trusted built-in BitBrowser operation.
-    env: Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-      !['ERIC_TASK_MASTER_BITBROWSER_URL', 'ERIC_TASK_MASTER_BITBROWSER_KEY'].includes(key.toUpperCase())))
-  });
-}
-
-function waitFor(promise, timeoutMs) {
-  let timer;
-  return Promise.race([
-    promise,
-    new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); })
-  ]).finally(() => clearTimeout(timer));
-}
-
-function send(child, message) {
-  return new Promise((resolve) => {
-    if (!child?.connected) return resolve(false);
-    const timer = setTimeout(() => resolve(false), 1_000);
-    timer.unref?.();
-    const finish = (accepted) => { clearTimeout(timer); resolve(accepted); };
-    try {
-      child.send(message, undefined, undefined, (error) => finish(!error));
-    } catch {
-      finish(false);
-    }
-  });
-}
 
 function normalizeLabel(value, modulePath) {
   const fallback = path.basename(modulePath, path.extname(modulePath));
@@ -154,15 +117,6 @@ function taskRootPath(root, taskId) {
   return candidate;
 }
 
-function publicEvent(event) {
-  return {
-    sequence: event.sequence,
-    type: event.type,
-    at: event.at,
-    ...(event.data === undefined ? {} : { data: redactSensitiveValue(event.data) })
-  };
-}
-
 export function createTaskService({
   stateDir,
   profileStore,
@@ -204,13 +158,7 @@ export function createTaskService({
   const children = new Map();
   const tombstones = new Map();
   const tombstoneCleanup = new Map();
-  const deletingProfiles = new Set();
-  const profileOperations = new Set();
-  const poolWaiters = new Set();
-  const poolHolds = new Set();
   const cleaningTasks = new Set();
-  const pendingProgress = new Set();
-  let progressTimer = null;
   let cleanupPromise = null;
   let cleanupStatus = null;
   let mutationTail = Promise.resolve();
@@ -223,7 +171,11 @@ export function createTaskService({
   let reaper = null;
   let bitStartup = null;
   let operationDurableHandler = null;
-  let operationReadyHandler = null;
+  let operationSignalHandler = null;
+  function signalOperation(taskId, signal) {
+    const handler = operationSignalHandler;
+    if (handler && !abandoningState) background(Promise.resolve().then(() => handler(taskId, signal)));
+  }
   let bitRecoveryHandler = null;
   let checkingBitLeases = false;
   let readyResolve;
@@ -232,14 +184,17 @@ export function createTaskService({
 
   function fenceState(error = new TaskServiceError('MANAGER_STATE_CHANGED', 'Manager state changed; recover the Manager before continuing', 409)) {
     stateFailure ||= error;
-    for (const waiter of poolWaiters) waiter.finish(stateFailure);
+    scheduler.cancel(stateFailure);
     store.fence();
     rawProfileStore.fence?.();
     closing = true;
     abandoningState = true;
     clearInterval(reaper);
-    clearTimeout(progressTimer);
-    for (const entry of children.values()) clearInterval(entry.watchdog);
+    history.close();
+    for (const entry of children.values()) {
+      clearInterval(entry.watchdog);
+      entry.delivery?.resolve(false);
+    }
     verificationNotifier?.close();
     profileRuntime?.beginStateRecovery?.();
     return stateFailure;
@@ -312,62 +267,37 @@ export function createTaskService({
       await store.replace({
         version: 1,
         // A restarted Manager cannot resume a module; never store its input.
-        tasks: [...tasks.values()].map((task) => ({ ...task, input: null })),
+        tasks: Array.from(tasks.values(), task => task.input === null ? task : { ...task, input: null }),
         tombstones: [...tombstones.values()]
       }, { compact: true, returnValue: false });
     } catch (error) { throw observeFailure(error); }
     finally { runtimeMetrics?.record('snapshot', performance.now() - start); }
   };
 
-  function flushProgress(task) {
-    if (pendingProgress.delete(task.id)) appendEvent(task, 'progress', task.progress);
-  }
-
-  function scheduleProgressFlush() {
-    if (progressTimer || closing) return;
-    progressTimer = setTimeout(() => {
-      progressTimer = null;
-      void serialize(async () => {
-        if (!pendingProgress.size) return;
-        for (const id of pendingProgress) {
-          const task = tasks.get(id);
-          if (task) flushProgress(task);
-          else pendingProgress.delete(id);
-        }
-        await persist();
-      }).catch(observeFailure);
-    }, progressFlushMs);
-    progressTimer.unref?.();
-  }
+  const history = taskEvents({ now, liveTasks, serialize, persist, progressFlushMs, background });
+  const { append: appendEvent, finish } = history;
 
   function observeNotification(task) {
     try { verificationNotifier?.observeTask(task); } catch { /* Notifications never gate task state. */ }
   }
-
-  const appendEvent = (task, type, data) => {
-    if (type !== 'progress') flushProgress(task);
-    task.eventSequence = (task.eventSequence || 0) + 1;
-    const event = {
-      sequence: task.eventSequence,
-      type,
-      at: nowIso(now),
-      ...(data === undefined ? {} : { data: redactSensitiveValue(data) })
-    };
-    task.events ||= [];
-    task.events.push(event);
-    // Never remove middle entries or renumber: follow's cursor detects a
-    // truncated prefix. Durable command receipts live in the operation log.
-    const limit = liveTasks.has(task) && task.waiting?.reason !== 'verification' ? LIVE_TASK_EVENTS : MAX_EVENTS;
-    if (task.events.length > limit) task.events.splice(0, task.events.length - limit);
-    task.updatedAt = event.at;
-    return event;
-  };
 
   const findTask = (id) => {
     const task = tasks.get(id);
     if (!task) throw new TaskServiceError('TASK_NOT_FOUND', `Task ${id} was not found`, 404);
     return task;
   };
+
+  const scheduler = createTaskScheduler({
+    children, profileStore, maxConcurrentTasks, serialize, ready, background,
+    closing: () => closing, bitStarting: () => Boolean(bitStartup), fail: failQueuedTask,
+    async launch(task, profile) {
+      try { await launchTask(task, profile); }
+      catch (error) {
+        if (abandoningState) throw error;
+        await failQueuedTask(task, normalizeError(error, 'TASK_START_FAILED'));
+      }
+    }
+  });
 
   const profileRuntime = createProfileRuntime({
     profileStore,
@@ -376,7 +306,7 @@ export function createTaskService({
     processAlive,
     leaseTtlMs,
     heartbeatTimeoutMs,
-    onProfileAvailable: () => background(schedule())
+    onProfileAvailable: scheduler.request
   });
 
   async function initialize() {
@@ -406,14 +336,10 @@ export function createTaskService({
           // have been reused after a crash, so a new Manager must never kill
           // it. The Profile lease stays quarantined unless prior cleanup proof
           // exists in ProfileStore.
-          record.state = 'error';
-          record.error = {
+          finish(record, 'error', {
             code: 'MANAGER_RESTARTED',
             message: 'Manager restarted while this task was running; partial output was preserved.'
-          };
-          record.finishedAt = nowIso(now);
-          record.waiting = null;
-          appendEvent(record, 'task.error', record.error);
+          });
           const profile = await profileStore.get(record.profileId).catch(() => null);
           if (profile?.bitProfileId || record.cleanup) {
             const ownLease = profile?.lease?.taskId === record.id ? profile.lease : null;
@@ -433,7 +359,7 @@ export function createTaskService({
       await persist();
       for (const id of tombstones.keys()) background(track(() => cleanupTombstone(id)));
       reaper = setInterval(() => {
-      for (const [taskId, entry] of children) {
+        for (const [taskId, entry] of children) {
           if (!entry.finalized && !processAlive(entry.child.pid)) {
             void finalizeTask(taskId, entry, entry.child.exitCode, entry.child.signalCode).catch(() => {});
           } else if (!entry.finalized && entry.stopRequested && !entry.pendingStops) {
@@ -444,14 +370,13 @@ export function createTaskService({
           }
         }
         background(profileStore.recoverExpiredLeases().then((recovered) => {
-          if (recovered.length) background(schedule());
+          if (recovered.length || scheduler.queued) scheduler.request();
           if (!closing && bitRecoveryHandler && !checkingBitLeases) background(track(recheckBitLeases));
           for (const id of tombstones.keys()) background(track(() => cleanupTombstone(id)));
         }));
       }, reaperIntervalMs);
       reaper.unref?.();
       readyResolve();
-      background(schedule());
     } catch (error) {
       readyReject(error);
     }
@@ -489,31 +414,32 @@ export function createTaskService({
           }
           appendEvent(task, 'task.cleanup-recovered', task.cleanup);
           await persist();
-          background(schedule());
+          scheduler.request();
         });
       }
     } finally { checkingBitLeases = false; }
   }
 
-  async function stageModule(sourcePath, taskRoot, sourceBytes = null) {
-    await checkState();
+  async function readModule(sourcePath) {
     const resolved = path.resolve(sourcePath);
-    const stats = sourceBytes === null ? await lstat(resolved).catch(() => null) : null;
-    if (sourceBytes === null && (!stats?.isFile() || stats.isSymbolicLink() || stats.size < 1 || stats.size > MAX_MODULE_BYTES)) {
-      throw new TaskServiceError(
-        'TASK_MODULE_INVALID',
-        `Task module must be one regular .mjs file no larger than ${MAX_MODULE_BYTES} bytes`
-      );
-    }
     if (path.extname(resolved).toLowerCase() !== '.mjs') {
       throw new TaskServiceError('TASK_MODULE_INVALID', 'Task module must use the .mjs extension');
     }
+    const stats = await lstat(resolved).catch(() => null);
+    if (!stats?.isFile() || stats.isSymbolicLink() || stats.size < 1 || stats.size > MAX_MODULE_BYTES) {
+      throw new TaskServiceError('TASK_MODULE_INVALID', `Expected a regular .mjs file of 1-${MAX_MODULE_BYTES} bytes`);
+    }
+    const bytes = await readFile(resolved);
+    if (!bytes.length || bytes.length > MAX_MODULE_BYTES) {
+      throw new TaskServiceError('INVALID_MODULE', 'Task module size changed during admission', 400);
+    }
+    return { bytes, moduleName: path.basename(resolved), moduleSha256: createHash('sha256').update(bytes).digest('hex') };
+  }
+
+  async function stageModule(source, taskRoot) {
     const destination = path.join(taskRoot, 'task.mjs');
     await checkState();
-    if (sourceBytes === null) await copyFile(resolved, destination);
-    else await writeFile(destination, sourceBytes, { mode: 0o600, flag: 'wx' });
-    const bytes = sourceBytes ?? await readFile(destination);
-    const moduleSha256 = createHash('sha256').update(bytes).digest('hex');
+    await writeFile(destination, source.bytes, { mode: 0o600, flag: 'wx' });
 
     // Make the bundled Playwright package resolvable for a copied one-file
     // task. Scripts do not need this link when they use runtime.playwright.
@@ -540,12 +466,7 @@ export function createTaskService({
         500
       );
     }
-    return {
-      sourcePath: resolved,
-      modulePath: destination,
-      moduleName: path.basename(resolved),
-      moduleSha256
-    };
+    return { modulePath: destination, moduleName: source.moduleName, moduleSha256: source.moduleSha256 };
   }
 
   async function removeModuleLink(modulePath) {
@@ -569,9 +490,9 @@ export function createTaskService({
   }
 
   async function disposeStagedModule(task) {
-    await checkState();
     if (!task) return;
     if (task.modulePath) {
+      await checkState();
       const expected = path.join(taskRootPath(root, task.id), 'task.mjs');
       const modulePath = path.resolve(task.modulePath);
       if (modulePath === expected) {
@@ -620,20 +541,15 @@ export function createTaskService({
     }
   }
 
-  function activeProfileIds() {
-    return new Set([...children.values()].map((entry) => entry.profileId));
-  }
-
   function releaseBitStartup(entry) {
     if (bitStartup !== entry) return false;
     bitStartup = null;
     return true;
   }
 
-  const leaseIdentity = (entry) => ({
-    ownerId: entry.ownerId,
-    nonce: entry.nonce,
-      generation: entry.generation
+  const lifecycle = workerLifecycle({
+    terminateTree, processAlive, profileUsageProbe, fenced: () => abandoningState,
+    write: (method, ...args) => profileStore[method](...args)
   });
   const browserCleanupProven = (entry) => entry.browserClosed === true || (!entry.externalBrowser && entry.treeTerminated === true);
   function unconfirmedCleanup() { return { status: 'unconfirmed', code: 'TASK_CLEANUP_UNCONFIRMED' }; }
@@ -642,197 +558,14 @@ export function createTaskService({
     return { ...publicTask(task), ...(cleanup ? { cleanup: { ...cleanup } } : {}) };
   }
 
-  function confirmEntryCleanup(entry) {
-    if (abandoningState) return Promise.resolve(false);
-    if (!entry.generation) return Promise.resolve(false);
-    if (entry.cleanupConfirmed) return Promise.resolve(true);
-    entry.cleanupTail = entry.cleanupTail.catch(() => {}).then(async () => {
-      if (abandoningState) return false;
-      if (entry.cleanupConfirmed) return true;
-      entry.cleanupConfirmed = await profileStore.confirmLeaseCleanup(entry.profileId, leaseIdentity(entry));
-      return entry.cleanupConfirmed;
-    });
-    return entry.cleanupTail;
+  function terminateOwnedTask(entry, { recordCleanup = true } = {}) {
+    return lifecycle.terminate(entry, recordCleanup ? () => lifecycle.confirm(entry).catch(observeFailure) : null);
   }
 
-  async function markEntryCleanupError(entry) {
-    if (abandoningState) return false;
-    if (!entry.generation) return false;
-    await entry.cleanupTail.catch(() => {});
-    return profileStore.markLeaseError(entry.profileId, leaseIdentity(entry)).catch(() => false);
-  }
-
-  async function terminateOwnedTask(entry, { recordCleanup = true } = {}) {
-    if (entry.terminationPromise) return entry.terminationPromise;
-    const attempt = Promise.resolve().then(async () => {
-      const terminated = await terminateTree(entry.child.pid, { graceMs: 3_000 }).catch(() => false);
-      if (entry.externalBrowser) {
-        // A BitBrowser task's tab belongs to a separate browser process; the
-        // Worker exit (and the empty local binding directory) proves nothing
-        // about whether that tab was closed.
-        return terminated === true && !processAlive(entry.child.pid);
-      }
-      const usage = terminated === true && !processAlive(entry.child.pid)
-        ? await profileUsageProbe(entry.userDataDir).catch(() => 'unknown')
-        : 'unknown';
-      entry.treeTerminated = terminated === true && !processAlive(entry.child.pid) && usage === 'inactive';
-      if (entry.treeTerminated && recordCleanup && !abandoningState) await confirmEntryCleanup(entry).catch(observeFailure);
-      return entry.treeTerminated;
-    });
-    entry.terminationPromise = attempt;
-    const result = await attempt;
-    if (!result && entry.terminationPromise === attempt) entry.terminationPromise = null;
-    return result;
-  }
-
-  // No task, durable operation, or account identity is created while waiting.
-  // A short-lived reservation fences the gap between selection and task
-  // admission, *without* holding mutationTail across an operations-store write.
-  function reserveProfilePool(selectors, waitMs = 3000, signal) {
-    if (!Array.isArray(selectors) || !selectors.length || selectors.length > 16 ||
-        selectors.some(s => typeof s !== 'string' || !s.trim() || s.length > 80 || /^bit:/iu.test(s.trim())) ||
-        !Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 10000) {
-      throw new TaskServiceError('INVALID_PROFILE_POOL', 'Use 1–16 unique local Chrome Profiles and profileWaitMs from 0 to 10000');
-    }
-    if (poolWaiters.size >= 64) throw new TaskServiceError('PROFILE_POOL_QUEUE_FULL', 'Too many pending Profile requests', 429);
-    const start = performance.now();
-    return new Promise((resolve, reject) => {
-      const details = () => ({ poolSize: selectors.length, waitedMs: Math.round(performance.now() - start), reason: waiter.reason });
-      const cancel = () => waiter.finish(new TaskServiceError('PROFILE_POOL_CANCELLED', 'Profile selection cancelled', 409));
-      const waiter = {
-        selectors: selectors.map(s => s.trim()), reason: 'idle', waitMs, deadline: start + waitMs,
-        finish(error, profile) {
-          if (!poolWaiters.delete(waiter)) return;
-          clearTimeout(waiter.timer);
-          signal?.removeEventListener('abort', cancel);
-          if (error) return reject(error);
-          if (!profile) {
-            if (waiter.reason === 'idle') waiter.reason = 'scheduler-busy';
-            return reject(new TaskServiceError('PROFILE_POOL_BUSY', 'No authorized local Profile available; no operation was created',
-              409, { ...details(), waiting: poolWaiters.size, created: false }));
-          }
-          profileOperations.add(profile.id);
-          poolHolds.add(profile.id);
-          let released = false;
-          resolve({ profile, profileDispatch: details(), release(taskId) {
-            if (released) return;
-            released = true;
-            // Transfer both the Profile and the capacity slot on the scheduler
-            // lock. A later fixed task must not steal either during startup.
-            background(schedule({ profileId: profile.id, taskId }));
-          } });
-        }
-      };
-      poolWaiters.add(waiter);
-      if (signal?.aborted) return cancel();
-      signal?.addEventListener('abort', cancel, { once: true });
-      if (waitMs) waiter.timer = setTimeout(() => waiter.finish(), waitMs);
-      if (closing) return waiter.finish(new TaskServiceError('MANAGER_STOPPING', 'Manager is stopping', 503));
-      schedule().catch(error => waiter.finish(error));
-    });
-  }
-
-  async function dispatchProfilePool() {
-    if (!poolWaiters.size) return;
-    const pending = [...poolWaiters];
-    const profiles = await profileStore.list();
-    const occupied = activeProfileIds();
-    for (const task of tasks.values()) if (!isTerminalTask(task)) occupied.add(task.profileId);
-    // Consider older waiters first. A busy subset must not stall a disjoint one.
-    for (const waiter of pending) {
-      if (closing) return;
-      if (!poolWaiters.has(waiter)) continue;
-      if (waiter.waitMs && performance.now() >= waiter.deadline) { waiter.finish(); continue; }
-      if (!waiter.ids) {
-        const ids = waiter.selectors.map(key => {
-          const match = profiles.filter(p => p.id === key || p.name.toLowerCase() === key.toLowerCase());
-          return match.length === 1 && !match[0].bitProfileId ? match[0].id : null;
-        });
-        if (ids.includes(null) || new Set(ids).size !== ids.length) {
-          waiter.finish(new TaskServiceError('INVALID_PROFILE_POOL', 'Every pool member must resolve uniquely to a different local Chrome Profile'));
-          continue;
-        }
-        waiter.ids = ids; // Never re-resolve a name after rename or deletion.
-      }
-      const candidates = waiter.ids.map(id => profiles.find(p => p.id === id))
-        .filter(p => p && !p.bitProfileId && p.state === 'idle' && !p.lease &&
-          !occupied.has(p.id) && !profileOperations.has(p.id) && !deletingProfiles.has(p.id));
-      if (candidates.length && children.size + poolHolds.size < maxConcurrentTasks) {
-        candidates.sort((a, b) => (a.lastUsedAt || '').localeCompare(b.lastUsedAt || ''));
-        waiter.finish(null, candidates[0]);
-      } else {
-        waiter.reason = candidates.length ? 'worker-capacity' : 'profile-busy';
-        if (!waiter.waitMs) waiter.finish();
-      }
-    }
-  }
-
-  async function schedule(reservation) {
-    if (closing) return;
-    await ready;
-    return serialize(async () => {
-      if (closing) return;
-      if (reservation) {
-        poolHolds.delete(reservation.profileId);
-        profileOperations.delete(reservation.profileId);
-      }
-      await profileStore.recoverExpiredLeases();
-      const occupied = activeProfileIds();
-      const admitted = reservation && tasks.get(reservation.taskId);
-      const queue = admitted ? [admitted, ...tasks.values()] : tasks.values();
-      for (const task of queue) {
-        if (closing) return;
-        if (children.size + poolHolds.size >= maxConcurrentTasks) break;
-        if (
-          task.state !== 'queued' || occupied.has(task.profileId) ||
-          deletingProfiles.has(task.profileId) || profileOperations.has(task.profileId)
-        ) continue;
-        const profile = await profileStore.get(task.profileId).catch(() => null);
-        if (!profile || profile.id !== task.profileId) {
-          task.state = 'error';
-          task.error = {
-            code: 'PROFILE_NOT_FOUND',
-            message: 'The task Profile no longer exists; the disposable module was removed.'
-          };
-          task.finishedAt = nowIso(now);
-          appendEvent(task, 'task.error', task.error);
-          await disposeStagedModule(task);
-          await persist();
-          continue;
-        }
-        if (profile.state === 'error') {
-          // An unconfirmed dead Worker remains fenced until its lease TTL.
-          // ProfileStore's reaper will release it automatically after expiry;
-          // keep already-queued work waiting instead of destroying it early.
-          if (profile.lease) continue;
-          task.state = 'error';
-          task.error = {
-            code: 'PROFILE_CLEANUP_UNCONFIRMED',
-            message: 'Profile cleanup is not confirmed; task was not started.'
-          };
-          task.finishedAt = nowIso(now);
-          appendEvent(task, 'task.error', task.error);
-          await disposeStagedModule(task);
-          await persist();
-          continue;
-        }
-        if (profile.lease || profile.state !== 'idle') continue;
-        // Serialize only external browser startup. Do not wait here for the
-        // Worker to become ready; its messages need this same scheduler lock.
-        if (profile.bitProfileId && bitStartup) continue;
-        occupied.add(task.profileId);
-        await launchTask(task, profile).catch(async (error) => {
-          if (abandoningState) throw error;
-          task.state = 'error';
-          task.error = normalizeError(error, 'TASK_START_FAILED');
-          task.finishedAt = nowIso(now);
-          appendEvent(task, 'task.error', task.error);
-          await disposeStagedModule(task);
-          await persist();
-        });
-      }
-      await dispatchProfilePool();
-    });
+  async function failQueuedTask(task, error) {
+    finish(task, 'error', error);
+    await disposeStagedModule(task);
+    await persist();
   }
 
   async function launchTask(task, profile) {
@@ -851,8 +584,6 @@ export function createTaskService({
       child,
       userDataDir: profile.userDataDir,
       externalBrowser: Boolean(profile.bitProfileId),
-      pendingResumes: new Map(),
-      pendingControls: new Map(),
       profileId: profile.id,
       ownerId,
       nonce,
@@ -893,11 +624,15 @@ export function createTaskService({
     });
     child.once('exit', (code, signal) => {
       resolveExit(true);
-      for (const pending of entry.pendingResumes.values()) {
-        pending.resolveAck({ accepted: false, reason: 'TASK_WORKER_EXITED' });
-        if (entry.observedResumeWaitId !== pending.waitId) pending.resolveResumed(false);
+      entry.exited = true;
+      entry.delivery?.resolve(false);
+      if (liveTasks.has(task)) signalOperation(task.id, 'ended');
+      const resume = entry.resume;
+      if (resume) {
+        resume.ack.resolve({ accepted: false, reason: 'TASK_WORKER_EXITED' });
+        if (!resume.observed) resume.resumed.resolve(false);
       }
-      for (const pending of entry.pendingControls.values()) pending({ accepted: false, error: { code: 'TASK_WORKER_EXITED' } });
+      entry.control?.resolve({ accepted: false, error: { code: 'TASK_WORKER_EXITED' } });
       if (!abandoningState) void finalizeTask(task.id, entry, code, signal).catch(() => {});
     });
 
@@ -960,7 +695,7 @@ export function createTaskService({
       entry.terminalState = 'error';
       await send(child, { type: 'stop' });
       const terminated = await terminateOwnedTask(entry);
-      if (!terminated) await markEntryCleanupError(entry);
+      if (!terminated) await lifecycle.quarantine(entry);
       throw error;
     }
   }
@@ -975,49 +710,81 @@ export function createTaskService({
   }
 
   async function handleWorkerMessage(taskId, entry, message) {
-    if (abandoningState) {
-      if (message?.type === 'cleanup' && children.get(taskId) === entry) {
-        entry.browserClosed = message.browserClosed === true;
-        entry.resolveCleanup(true);
-        if (typeof message.cleanupId === 'string') {
-          await send(entry.child, { type: 'cleanup_ack', cleanupId: message.cleanupId });
-        }
+    if (children.get(taskId) !== entry || entry.finalized) return;
+    if (message?.type === 'cleanup') {
+      entry.browserClosed = message.browserClosed === true;
+      entry.resolveCleanup(true);
+      if (entry.browserClosed && !abandoningState) await lifecycle.confirm(entry).catch(() => false);
+      if (typeof message.cleanupId === 'string') {
+        await send(entry.child, { type: 'cleanup_ack', cleanupId: message.cleanupId });
       }
+      if (!entry.browserClosed && !abandoningState) await containTaskWorker(taskId, entry, {
+        code: 'TASK_BROWSER_CLOSE_FAILED',
+        message: 'Browser cleanup failed; Manager is terminating the owned process tree.',
+        details: message.details
+      });
       return;
     }
-    if (message?.type === 'operations-control-ack') {
-      if (children.get(taskId) === entry) entry.pendingControls.get(message.requestId)?.(message);
+    if (abandoningState) return;
+    if (message?.type === 'operations-control-ack' || message?.type === 'resume_ack') {
+      const pending = message.type === 'resume_ack' ? entry.resume?.ack : entry.control;
+      if (pending && pending.requestId === message.requestId) pending.resolve(message);
       return;
     }
-    if (message?.type === 'operations-durable' && children.get(taskId) === entry && !entry.finalized) {
+    if (message?.type === 'operations-durable') {
       try {
         if (!tasks.get(taskId)?.builtin || !operationDurableHandler) throw new TaskServiceError('OPERATIONS_UNAVAILABLE', 'Durable operations handler is unavailable', 409);
         const value = await operationDurableHandler(taskId, message.recordType, message.payload);
-        if (bitStartup === entry && message.recordType === 'event' && message.payload?.type === 'session.ready' && value?.type === 'session.ready') {
-          entry.bitReadyCommitted = true;
+        if (message.recordType === 'authorize' || message.recordType === 'transport-forward' ||
+            message.recordType === 'action' && message.payload?.status === 'initiated') {
+          await checkState();
+          if (closing || entry.stopRequested || entry.exited || entry.finalized || children.get(taskId) !== entry) {
+            throw new TaskServiceError('TASK_STOPPED', 'Worker no longer owns this command', 409);
+          }
         }
-        await send(entry.child, { type: 'operations-durable-ack', requestId: message.requestId, ok: true, value });
+        if (message.recordType === 'event' && message.payload?.type === 'session.ready' && value?.type === 'session.ready') {
+          entry.sessionReady = true;
+        }
+        // The Worker only needs confirmation of the result commit, not its own receipt.
+        await send(entry.child, { type: 'operations-durable-ack', requestId: message.requestId, ok: true,
+          ...(message.recordType !== 'command-result' && { value }) });
       } catch (error) {
         await send(entry.child, { type: 'operations-durable-ack', requestId: message.requestId, ok: false, error: normalizeError(error) });
       }
       return;
     }
-    if (message?.type === 'resume_ack') {
-      if (children.get(taskId) === entry) entry.pendingResumes.get(message.requestId)?.resolveAck(message);
+    if (message?.type === 'operations-accepted') {
+      const pending = entry.delivery;
+      if (pending && pending.slot === message.slot && pending.commandId === message.commandId) pending.resolve(true);
       return;
     }
-    if (message?.type === 'resumed' && children.get(taskId) === entry && !entry.stopRequested &&
-        tasks.get(taskId)?.waiting?.id === message.waitId) entry.observedResumeWaitId = message.waitId;
-    let cleanupFailed = message?.type === 'cleanup' && message.browserClosed !== true;
-    if (message?.type === 'cleanup' && children.get(taskId) === entry && !entry.finalized) {
-      entry.browserClosed = message.browserClosed === true;
-      entry.cleanupFailed = cleanupFailed;
-      entry.resolveCleanup(true);
-      if (entry.browserClosed) await confirmEntryCleanup(entry).catch(() => false);
-      if (typeof message.cleanupId === 'string') {
-        await send(entry.child, { type: 'cleanup_ack', cleanupId: message.cleanupId });
-      }
+    if (message?.type === 'operations-ready') {
+      // Readiness belongs to this Worker only, never to a restored task.
+      // Only the first ready slot changes durable task state.
+      const ready = await serialize(async () => {
+        const task = tasks.get(taskId);
+        if (!liveTasks.has(task) || children.get(taskId) !== entry || !entry.sessionReady ||
+            closing || entry.stopRequested || entry.exited || entry.finalized || task.state !== 'running' ||
+            !Number.isSafeInteger(message.slot) || message.slot !== (entry.lastSlot ?? 0) + 1 || entry.commandSlot) return false;
+        if (!entry.lastSlot) {
+          if (entry.externalBrowser) {
+            if (bitStartup !== entry || !entry.bitBindingProof) return false;
+            task.bitReadyProof = entry.bitBindingProof;
+          }
+          appendEvent(task, 'operations.ready');
+          await persist();
+        }
+        entry.lastSlot = entry.commandSlot = message.slot;
+        return true;
+      });
+      if (!ready || closing || entry.stopRequested || entry.finalized || children.get(taskId) !== entry) return;
+      if (bitStartup === entry && processAlive(entry.child.pid) && releaseBitStartup(entry)) scheduler.request();
+      // Never run operation-store work under the task mutation lock.
+      signalOperation(taskId, 'ready');
+      return;
     }
+    if (message?.type === 'resumed' && entry.resume && !entry.stopRequested &&
+        entry.resume.waitId === message.waitId) entry.resume.observed = true;
     await serialize(async () => {
       const task = tasks.get(taskId);
       if (!task || children.get(taskId) !== entry || entry.finalized) return;
@@ -1041,23 +808,11 @@ export function createTaskService({
         // Liveness is cheap in-memory state; lease renewal persists separately.
         return;
       } else if (message?.type === 'progress') {
-        task.progress = {
-          current: Number.isFinite(message.progress?.current) ? Math.max(0, message.progress.current) : 0,
-          total: Number.isFinite(message.progress?.total) ? Math.max(0, message.progress.total) : null,
-          message: redactSensitiveText(String(message.progress?.message ?? '')).slice(0, 1_000),
-          ...(typeof message.progress?.phase === 'string'
-            ? { phase: redactSensitiveText(message.progress.phase).slice(0, 64) }
-            : {})
-        };
-        pendingProgress.add(task.id);
-        scheduleProgressFlush();
-        return;
+        return history.progress(task, message.progress);
       } else if (message?.type === 'waiting') {
         if (entry.stopRequested) return;
         task.state = 'waiting';
         task.waiting = redactSensitiveValue(jsonClone(message.waiting, 'waiting'));
-        if (entry.bitReadyCommitted && entry.bitBindingProof && task.waiting?.reason === 'operations-command' &&
-            typeof task.waiting.id === 'string' && task.waiting.id) task.bitReadyProof = entry.bitBindingProof;
         appendEvent(task, 'task.waiting', task.waiting);
       } else if (message?.type === 'resumed') {
         if (entry.stopRequested || task.state !== 'waiting' || task.waiting?.id !== message.waitId) return;
@@ -1065,28 +820,7 @@ export function createTaskService({
         task.waiting = null;
         appendEvent(task, 'task.resumed', { waitId: message.waitId ?? null });
       } else if (message?.type === 'event') {
-        const probe = message.event;
-        if (probe?.type === 'verification.probe' && task.state === 'waiting' &&
-            task.waiting?.id === probe.waitId && !task.waiting.automaticPaused) {
-          Object.assign(task.waiting, redactSensitiveValue({
-            probeId: probe.probeId,
-            probe: probe.probe,
-            maximumProbes: probe.maximumProbes,
-            screenshot: probe.screenshot ?? null,
-            screenshotPath: probe.screenshotPath ?? null,
-            needsAgentDecision: probe.needsAgentDecision !== false,
-            automaticProbesComplete: probe.automaticProbesComplete === true,
-            nextProbeAt: probe.nextProbeAt ?? null
-          }));
-        }
-        if (probe?.type === 'verification.paused' && task.state === 'waiting' &&
-            task.waiting?.id === probe.waitId) {
-          Object.assign(task.waiting, {
-            automaticPaused: true, pausedAt: probe.pausedAt ?? timestamp,
-            needsAgentDecision: false, automaticProbesComplete: true, nextProbeAt: null
-          });
-        }
-        appendEvent(task, 'task.event', message.event);
+        history.report(task, message.event);
       } else if (message?.type === 'result') {
         task.result = redactSensitiveValue(message.result);
         appendEvent(task, 'task.result', task.result);
@@ -1095,38 +829,20 @@ export function createTaskService({
         task.error = normalizeError(message.error, entry.terminalState === 'stopped' ? 'TASK_STOPPED' : 'TASK_FAILED');
         if (message.error?.screenshot) task.failureScreenshot = message.error.screenshot;
         appendEvent(task, `task.${entry.terminalState}`, task.error);
-      } else if (message?.type === 'state') {
-        if (['finished', 'stopped', 'error'].includes(message.state)) entry.terminalState = message.state;
-      } else if (message?.type === 'cleanup') {
-        cleanupFailed = entry.cleanupFailed;
+      } else {
+        // Worker state and cleanup belong to the entry until finalizeTask.
+        // They do not change the public task snapshot on their own.
+        if (message?.type === 'state' && ['finished', 'stopped', 'error'].includes(message.state)) {
+          entry.terminalState = message.state;
+        }
+        return;
       }
-      task.updatedAt = timestamp;
       observeNotification(task);
       await persist();
-      if (message?.type === 'resumed') {
-        for (const pending of entry.pendingResumes.values()) {
-          if (pending.waitId === message.waitId) pending.resolveResumed(true);
-        }
+      if (message?.type === 'resumed' && entry.resume?.waitId === message.waitId) {
+        entry.resume?.resumed.resolve(true);
       }
     });
-    const currentTask = tasks.get(taskId);
-    if (message?.type === 'waiting' && !closing && !abandoningState && children.get(taskId) === entry &&
-        !entry.stopRequested && currentTask?.builtin && currentTask.state === 'waiting' &&
-        currentTask.waiting?.reason === 'operations-command') {
-      if (bitStartup === entry && entry.bitReadyCommitted && typeof currentTask.waiting.id === 'string' &&
-          currentTask.waiting.id && currentTask.waiting.id === message.waiting?.id &&
-          processAlive(entry.child.pid) && releaseBitStartup(entry)) background(schedule());
-      // A wake-up hint only, after persistence and outside mutationTail.
-      const handler = operationReadyHandler;
-      if (handler) void Promise.resolve().then(() => handler(taskId)).catch(() => {});
-    }
-    if (cleanupFailed) {
-      await containTaskWorker(taskId, entry, {
-        code: 'TASK_BROWSER_CLOSE_FAILED',
-        message: 'Browser cleanup failed; Manager is terminating the owned process tree.',
-        details: message.details
-      });
-    }
   }
 
   async function containTaskWorker(taskId, entry, {
@@ -1165,7 +881,7 @@ export function createTaskService({
       }
 
       if (processAlive(entry.child.pid)) {
-        await markEntryCleanupError(entry);
+        await lifecycle.quarantine(entry);
         await serialize(async () => {
           if (entry.finalized || children.get(taskId) !== entry) return;
           const task = tasks.get(taskId);
@@ -1206,74 +922,53 @@ export function createTaskService({
     if (entry.finalizePromise) return entry.finalizePromise;
     const attempt = serialize(async () => {
       if (entry.finalized) return true;
-      clearInterval(entry.watchdog);
-      await entry.terminationPromise?.catch(() => {});
-      await waitFor(entry.cleanupPromise, 500);
-      await entry.renewTail.catch(() => {});
-      await entry.cleanupTail.catch(() => {});
+      await settleWorker(entry);
       if (processAlive(entry.child.pid)) return false;
 
       const cleanupConfirmed = browserCleanupProven(entry);
       let released = !entry.generation;
-      if (entry.generation && cleanupConfirmed && await confirmEntryCleanup(entry).catch(() => false)) {
+      if (entry.generation && cleanupConfirmed && await lifecycle.confirm(entry).catch(() => false)) {
         released = await profileStore.releaseLease(
           entry.profileId,
           leaseIdentity(entry)
         ).catch(() => false);
       }
-      if (entry.generation && !released) await markEntryCleanupError(entry);
+      if (entry.generation && !released) await lifecycle.quarantine(entry);
 
       entry.finalized = true;
-      const startupReleased = releaseBitStartup(entry);
+      releaseBitStartup(entry);
       const task = tasks.get(taskId);
       if (!task) {
         children.delete(taskId);
         setImmediate(() => background(track(() => cleanupTombstone(taskId))));
-        if (startupReleased) background(schedule());
+        scheduler.request();
         return true;
       }
       children.delete(taskId);
       delete task.workerPid;
-      task.waiting = null;
       verificationNotifier?.remove(taskId);
-      task.finishedAt ||= nowIso(now);
       if (entry.externalBrowser) task.cleanup = !entry.generation ? { status: 'not-required' }
         : cleanupConfirmed && released ? { status: 'confirmed' } : unconfirmedCleanup();
       if (!cleanupConfirmed || !released) {
-        task.state = 'error';
-        task.error = {
+        finish(task, 'error', {
           code: 'TASK_CLEANUP_UNCONFIRMED',
           message: 'Task process exited without confirmed browser cleanup; Profile lease was retained.'
-        };
-        appendEvent(task, 'task.error', task.error);
+        });
       } else if (entry.terminalState === 'finished') {
-        task.state = 'finished';
-        task.error = null;
-        appendEvent(task, 'task.finished', { outputAvailable: true });
-      } else if (entry.terminalState === 'error') {
-        task.state = 'error';
-        task.error ||= {
-          code: 'TASK_WORKER_EXITED',
-          message: `Task worker exited unexpectedly (${exitSignal || (exitCode ?? 'unknown')}).`
-        };
-        appendEvent(task, 'task.error', task.error);
-      } else if (entry.stopRequested || entry.terminalState === 'stopped') {
-        task.state = 'stopped';
-        task.error ||= { code: 'TASK_STOPPED', message: 'Task stopped' };
-        appendEvent(task, 'task.stopped', { outputAvailable: true });
+        finish(task, 'finished');
+      } else if (entry.terminalState !== 'error' && (entry.stopRequested || entry.terminalState === 'stopped')) {
+        finish(task, 'stopped', task.error || { code: 'TASK_STOPPED', message: 'Task stopped' });
       } else {
-        task.state = 'error';
-        task.error ||= {
+        finish(task, 'error', task.error || {
           code: 'TASK_WORKER_EXITED',
           message: `Task worker exited unexpectedly (${exitSignal || (exitCode ?? 'unknown')}).`
-        };
-        appendEvent(task, 'task.error', task.error);
+        });
       }
       // The disposable code snapshot is never an asset. Results and output
       // files remain readable until the task itself is deleted.
       await disposeStagedModule(task);
       await persist();
-      background(schedule());
+      scheduler.request();
       return true;
     });
     entry.finalizePromise = attempt;
@@ -1296,7 +991,10 @@ export function createTaskService({
     }
     const unknown = Object.keys(body).filter((key) => !allowed.has(key));
     if (unknown.length) throw new TaskServiceError('INVALID_TASK', `Unsupported fields: ${unknown.join(', ')}`);
-    if (typeof body.modulePath !== 'string' || !body.modulePath) {
+    if (builtin && (body.modulePath !== undefined || body.requestKey !== undefined)) {
+      throw new TaskServiceError('INVALID_TASK', 'Built-in sessions do not stage script modules');
+    }
+    if (!builtin && (typeof body.modulePath !== 'string' || !body.modulePath)) {
       throw new TaskServiceError('TASK_MODULE_REQUIRED', 'modulePath is required');
     }
     if (body.requestKey !== undefined && (typeof body.requestKey !== 'string' ||
@@ -1311,26 +1009,19 @@ export function createTaskService({
 
     return serialize(async () => {
       if (closing) throw new TaskServiceError('MANAGER_STOPPING', 'Manager is stopping', 503);
+      const label = normalizeLabel(body.label, builtin ? 'fast-session.mjs' : body.modulePath);
+      const input = jsonClone(body.input ?? {}, 'input');
+      const outputBudget = jsonClone(body.outputBudget ?? {}, 'outputBudget');
+      const source = builtin ? null : await readModule(body.modulePath);
       let requestKeyHash;
       let requestFingerprint;
-      let sourceBytes = null;
       if (body.requestKey !== undefined) {
-        const sourcePath = path.resolve(body.modulePath);
-        const sourceStats = await lstat(sourcePath).catch(() => null);
-        if (!sourceStats?.isFile() || sourceStats.isSymbolicLink() || sourceStats.size < 1 || sourceStats.size > MAX_MODULE_BYTES) {
-          throw new TaskServiceError('TASK_MODULE_INVALID', 'Request source must be a regular task module within the size limit');
-        }
-        sourceBytes = await readFile(sourcePath);
-        if (sourceBytes.length < 1 || sourceBytes.length > MAX_MODULE_BYTES) {
-          throw new TaskServiceError('INVALID_MODULE', 'Task module must be a non-empty file within the module size limit', 400);
-        }
-        const moduleSha256 = createHash('sha256').update(sourceBytes).digest('hex');
         requestKeyHash = createHash('sha256').update(body.requestKey).digest('hex');
         requestFingerprint = createHash('sha256').update(canonicalJson(jsonClone({
-          moduleSha256, profileId: body.profileId ?? null, input: body.input ?? {},
+          moduleSha256: source.moduleSha256, profileId: body.profileId ?? null, input,
           ...(body.showWindow === true && { showWindow: true }),
-          label: normalizeLabel(body.label, body.modulePath), timeoutMs: body.timeoutMs ?? null,
-          outputBudget: body.outputBudget ?? {}, mode: body.mode ?? null, skillMode: body.skillMode ?? null
+          label, timeoutMs: body.timeoutMs ?? null,
+          outputBudget, mode: body.mode ?? null, skillMode: body.skillMode ?? null
         }))).digest('hex');
         const previous = [...tasks.values()].find((task) => task.requestKeyHash === requestKeyHash);
         if (previous) {
@@ -1356,14 +1047,11 @@ export function createTaskService({
       }
       const mode = selectMode({ modePolicy: profile.modePolicy || 'auto', mode: body.mode ?? (builtin ? undefined : 'batch'), skillMode: body.skillMode });
       if (profile.bitProfileId && !builtin) throw new TaskServiceError('BIT_AGENT_ONLY', 'Use ops start with this BitBrowser Profile; ordinary scripts do not receive a shared BitBrowser context', 409);
-      if (profile.bitProfileId && profile.state !== 'error' && (profile.lease || [...tasks.values()].some((task) => task.profileId === profile.id && !isTerminalTask(task)))) {
+      if (profile.bitProfileId && profile.state !== 'error' && (profile.lease || scheduler.occupied(profile.id))) {
         throw new TaskServiceError('BIT_PROFILE_BUSY', 'This BitBrowser Profile already belongs to another active task', 409);
       }
       if (!builtin && mode.mode !== 'batch') throw new TaskServiceError('MODE_REQUIRES_OPERATIONS', 'Use ops start for operations mode; ordinary scripts run in batch mode', 409);
-      if (deletingProfiles.has(profile.id)) {
-        throw new TaskServiceError('PROFILE_DELETING', 'Profile is being deleted', 409);
-      }
-      if (profile.state === 'deleting') {
+      if (scheduler.reason(profile.id) === 'delete' || profile.state === 'deleting') {
         throw new TaskServiceError('PROFILE_DELETING', 'Profile is being deleted', 409);
       }
       if (profile.state === 'error') {
@@ -1378,9 +1066,11 @@ export function createTaskService({
       const outputDir = path.join(taskRoot, 'output');
       await checkState();
       await mkdir(outputDir, { recursive: true, mode: 0o700 });
+      // Built-in Workers import the installed runtime, not a disposable script.
       let staged;
       try {
-        staged = await stageModule(body.modulePath, taskRoot, sourceBytes);
+        staged = builtin ? { moduleName: 'fast-session.mjs', modulePath: null }
+          : await stageModule(source, taskRoot);
       } catch (error) {
         if (!abandoningState) {
           await checkState();
@@ -1391,21 +1081,19 @@ export function createTaskService({
       const timestamp = nowIso(now);
       const task = {
         id,
-        label: normalizeLabel(body.label, body.modulePath),
+        label,
         profileId: profile.id,
         profileName: profile.name,
         ...(profile.bitProfileId ? { cleanup: { status: 'not-required' } } : {}),
         mode: mode.mode,
         modeReason: body.modeReason || mode.reason,
         ...(builtin ? { builtin: 'fast-operations', operationId: body.input?.operationId || null, cursorEnabled: body.input?.showCursor ?? mode.mode === 'operations' } : {}),
-        moduleName: staged.moduleName,
-        modulePath: staged.modulePath,
-        moduleSha256: staged.moduleSha256,
+        ...staged,
         ...(requestKeyHash ? { requestKeyHash, requestFingerprint } : {}),
-        input: jsonClone(body.input ?? {}, 'input'),
+        input,
         ...(body.showWindow === true && { showWindow: true }),
         timeoutMs: body.timeoutMs ?? null,
-        outputBudget: body.outputBudget === undefined ? {} : jsonClone(body.outputBudget, 'outputBudget'),
+        outputBudget,
         outputDir,
         state: 'queued',
         progress: { current: 0, total: null, message: 'Queued' },
@@ -1424,7 +1112,7 @@ export function createTaskService({
       appendEvent(task, 'task.created', { moduleName: task.moduleName, profileId: profile.id });
       tasks.set(id, task);
       await persist();
-      if (!poolHolds.has(profile.id)) background(schedule());
+      scheduler.submit(task);
       return publicTask(task);
     });
   }
@@ -1437,10 +1125,41 @@ export function createTaskService({
       .map(taskView);
   }
 
-  async function get(id) {
+  async function get(id, { internal = false } = {}) {
     await ready;
     await mutationTail;
-    return taskView(findTask(id));
+    const view = taskView(findTask(id));
+    if (internal && view.state === 'running') {
+      const entry = children.get(id);
+      if (entry?.exited || entry?.deliveryUnconfirmed && !entry.commandSlot) view.channelUnavailable = true;
+      else if (entry && !closing && !entry.stopRequested && !entry.finalized) view.commandSlot = entry.commandSlot;
+    }
+    return view;
+  }
+
+  // The operation journal already committed this single delivery attempt.
+  // Consume the Worker slot before IPC, including on timeout or lost ACK.
+  async function sendOperation(id, command, slot) {
+    const { entry, sent } = await serialize(() => {
+      const task = findTask(id);
+      const current = children.get(id);
+      if (!liveTasks.has(task) || !current || closing || current.stopRequested || current.exited || current.finalized ||
+          task.state !== 'running' || !slot || current.commandSlot !== slot || current.delivery ||
+          !task.operationId || command?.operationId !== task.operationId || !command.commandId) {
+        throw new TaskServiceError('OPERATION_SLOT_CHANGED', 'The original command slot is no longer available', 409);
+      }
+      current.commandSlot = null;
+      current.deliveryUnconfirmed = false;
+      current.delivery = { slot, commandId: command.commandId, ...Promise.withResolvers() };
+      // Order the send with stop, but never hold the mutation lock for an ACK.
+      return { entry: current, sent: send(current.child, { type: 'operations-command', command, slot }) };
+    });
+    try {
+      if (!await sent || !await waitFor(entry.delivery.promise, resumeWaitMs)) {
+        entry.deliveryUnconfirmed = true;
+        throw new TaskServiceError('OPERATION_DELIVERY_UNCONFIRMED', 'Check the original command receipt before continuing', 409);
+      }
+    } finally { entry.delivery = null; }
   }
 
   async function events(id, { after = 0, limit = 200 } = {}) {
@@ -1450,14 +1169,7 @@ export function createTaskService({
       throw new TaskServiceError('INVALID_EVENT_CURSOR', 'after and limit are invalid');
     }
     const task = findTask(id);
-    const first = task.events[0]?.sequence ?? task.eventSequence + 1;
-    const selected = task.events.filter((event) => event.sequence > after).slice(0, limit);
-    return {
-      task: taskView(task),
-      events: selected.map(publicEvent),
-      truncated: after < first - 1,
-      nextAfter: selected.at(-1)?.sequence ?? after
-    };
+    return { task: taskView(task), ...eventPage(task, after, limit) };
   }
 
   async function resume(id, value = null, { probeId, waitId } = {}) {
@@ -1487,19 +1199,17 @@ export function createTaskService({
       }
       const current = children.get(id);
       if (!current) throw new TaskServiceError('TASK_NOT_RUNNING', 'Waiting task has no live worker', 409);
-      if (current.pendingResumes.size) throw new TaskServiceError('TASK_RESUME_PENDING', 'A resume request is already awaiting the Worker response', 409);
+      if (current.resume) throw new TaskServiceError('TASK_RESUME_PENDING', 'A resume request is already awaiting the Worker response', 409);
       appendEvent(task, 'task.resume_requested', {
         waitId: task.waiting?.id,
         ...(probeId === undefined ? {} : { probeId })
       });
       await persist();
       const requestId = randomUUID();
-      let resolveAck;
-      let resolveResumed;
-      const ack = new Promise((resolve) => { resolveAck = resolve; });
-      const resumed = new Promise((resolve) => { resolveResumed = resolve; });
-      current.pendingResumes.set(requestId, { waitId: task.waiting?.id, resolveAck, resolveResumed });
-      return { entry: current, waitId: task.waiting?.id, requestId, ack, resumed };
+      const ack = { requestId, ...Promise.withResolvers() };
+      const resumed = Promise.withResolvers();
+      current.resume = { waitId: task.waiting?.id, ack, resumed };
+      return { entry: current, waitId: task.waiting?.id, requestId, ack: ack.promise, resumed: resumed.promise };
     });
     const deadline = Date.now() + resumeWaitMs;
     try {
@@ -1518,8 +1228,24 @@ export function createTaskService({
       }
       return get(id);
     } finally {
-      target.entry.pendingResumes.delete(target.requestId);
+      target.entry.resume = null;
     }
+  }
+
+  async function stopWorker(id, entry) {
+    if (entry.finalized) return true;
+    await send(entry.child, { type: 'stop' });
+    await waitFor(entry.exitPromise, stopWaitMs);
+    if (processAlive(entry.child.pid)) {
+      await terminateOwnedTask(entry);
+      await waitFor(entry.exitPromise, terminationWaitMs);
+    }
+    if (processAlive(entry.child.pid)) {
+      await lifecycle.quarantine(entry);
+      return false;
+    }
+    if (!entry.finalized) await finalizeTask(id, entry, entry.child.exitCode, entry.child.signalCode);
+    return true;
   }
 
   async function stop(id) {
@@ -1528,21 +1254,16 @@ export function createTaskService({
       const task = findTask(id);
       if (isTerminalTask(task) && !children.has(id)) return { task, entry: null };
       if (task.state === 'queued') {
-        task.state = 'stopped';
-        task.error = { code: 'TASK_STOPPED', message: 'Task stopped before it started' };
-        task.finishedAt = nowIso(now);
+        scheduler.remove(id);
+        finish(task, 'stopped', { code: 'TASK_STOPPED', message: 'Task stopped before it started' });
         await disposeStagedModule(task);
-        appendEvent(task, 'task.stopped', { outputAvailable: true });
         await persist();
-        if (poolWaiters.size) background(schedule());
+        scheduler.request();
         return { task, entry: null };
       }
       const entry = children.get(id);
       if (!entry) {
-        task.state = 'error';
-        task.error = { code: 'TASK_WORKER_MISSING', message: 'Task worker is missing; partial output was preserved.' };
-        task.finishedAt = nowIso(now);
-        appendEvent(task, 'task.error', task.error);
+        finish(task, 'error', { code: 'TASK_WORKER_MISSING', message: 'Task worker is missing; partial output was preserved.' });
         const profile = await profileStore.get(task.profileId).catch(() => null);
         if (profile?.bitProfileId || task.cleanup) task.cleanup = unconfirmedCleanup();
         if (profile?.lease?.taskId === task.id) {
@@ -1561,22 +1282,12 @@ export function createTaskService({
     });
     if (!marked.entry) return taskView(marked.task);
     try {
-      await send(marked.entry.child, { type: 'stop' });
-      await waitFor(marked.entry.exitPromise, stopWaitMs);
-      if (processAlive(marked.entry.child.pid)) {
-        await terminateOwnedTask(marked.entry);
-        await waitFor(marked.entry.exitPromise, terminationWaitMs);
-      }
-      if (processAlive(marked.entry.child.pid)) {
-        await markEntryCleanupError(marked.entry);
+      if (!await stopWorker(id, marked.entry)) {
         throw new TaskServiceError(
           'TASK_PROCESS_STILL_ALIVE',
           'Task process tree could not be terminated; Profile lease was retained',
           409
         );
-      }
-      if (!marked.entry.finalized && !processAlive(marked.entry.child.pid)) {
-        await finalizeTask(id, marked.entry, marked.entry.child.exitCode, marked.entry.child.signalCode);
       }
       if (!marked.entry.finalized) {
         throw new TaskServiceError(
@@ -1600,7 +1311,8 @@ export function createTaskService({
       const entry = children.get(id) ?? null;
       if (entry) entry.stopRequested = true;
       tasks.delete(id);
-      pendingProgress.delete(id);
+      scheduler.remove(id);
+      history.forget(task);
       verificationNotifier?.remove(id);
       tombstones.set(id, {
         id,
@@ -1614,19 +1326,8 @@ export function createTaskService({
     // Public deletion is unconditional. Cleanup remains conservative: an
     // unconfirmed Worker/Chrome keeps the Profile fenced and the private
     // tombstone is retried by the reaper until process death is proven.
-    if (retired.entry && !retired.entry.finalized) {
-      await send(retired.entry.child, { type: 'stop' });
-      await waitFor(retired.entry.exitPromise, stopWaitMs);
-      if (processAlive(retired.entry.child.pid)) {
-        await terminateOwnedTask(retired.entry);
-        await waitFor(retired.entry.exitPromise, terminationWaitMs);
-      }
-      if (processAlive(retired.entry.child.pid)) {
-        await markEntryCleanupError(retired.entry);
-      } else if (!retired.entry.finalized) {
-        await finalizeTask(id, retired.entry, retired.entry.child.exitCode, retired.entry.child.signalCode);
-      }
-    }
+    if (retired.entry) await stopWorker(id, retired.entry);
+    scheduler.request();
     await cleanupTombstone(id).catch(() => false);
     return { deleted: true, id };
   }
@@ -1743,83 +1444,36 @@ export function createTaskService({
     await ready;
     return serialize(async () => {
       const current = await profileStore.get(identifier);
-      if (deletingProfiles.has(current.id)) {
-        throw new TaskServiceError('PROFILE_DELETING', 'Profile is being deleted', 409);
-      }
-      if (poolHolds.has(current.id)) throw new TaskServiceError('PROFILE_OPERATION_ACTIVE', 'Profile selection is in progress', 409);
+      if (scheduler.reason(current.id) === 'delete') throw new TaskServiceError('PROFILE_DELETING', 'Profile is being deleted', 409);
+      if (scheduler.reason(current.id) === 'pool') throw new TaskServiceError('PROFILE_OPERATION_ACTIVE', 'Profile selection is in progress', 409);
       const profile = await profileStore.update(current.id, patch);
       const snapshot = await profileStore.snapshot();
       return publicProfile(profile, snapshot.defaultProfileId);
     });
   }
 
-  async function openProfile(identifier) {
-    await ready;
-    if (closing) throw new TaskServiceError('MANAGER_STOPPING', 'Manager is stopping', 503);
-    const profile = await serialize(async () => {
-      if (closing) throw new TaskServiceError('MANAGER_STOPPING', 'Manager is stopping', 503);
-      const current = await profileStore.get(identifier);
-      if (current.bitProfileId) throw new TaskServiceError('BIT_AGENT_ONLY', 'Open this BitBrowser Profile only through an Agent operation', 409);
-      if (deletingProfiles.has(current.id)) {
-        throw new TaskServiceError('PROFILE_DELETING', 'Profile is being deleted', 409);
-      }
-      if (profileOperations.has(current.id)) {
-        throw new TaskServiceError('PROFILE_OPERATION_ACTIVE', 'Another Profile operation is active', 409);
-      }
-      profileOperations.add(current.id);
-      return current;
-    });
-    try {
-      await checkState();
-      return await profileRuntime.openProfile(profile.id);
-    } finally {
-      profileOperations.delete(profile.id);
-      background(schedule());
-    }
-  }
-
-  async function closeProfile(identifier) {
+  async function profileAction(identifier, action) {
     await ready;
     const profile = await serialize(async () => {
-      const current = await profileStore.get(identifier);
-      if (current.bitProfileId) throw new TaskServiceError('BIT_AGENT_ONLY', 'Stop your operation; Eric does not close a shared BitBrowser window', 409);
-      if (deletingProfiles.has(current.id)) {
-        throw new TaskServiceError('PROFILE_DELETING', 'Profile is being deleted', 409);
-      }
-      if (profileOperations.has(current.id)) {
-        throw new TaskServiceError('PROFILE_OPERATION_ACTIVE', 'Another Profile operation is active', 409);
-      }
-      profileOperations.add(current.id);
-      return current;
-    });
-    try {
-      await checkState();
-      return await profileRuntime.closeProfile(profile.id);
-    } finally {
-      profileOperations.delete(profile.id);
-      background(schedule());
-    }
-  }
-
-  async function deleteProfile(identifier) {
-    await ready;
-    const profile = await serialize(async () => {
-      const current = await profileStore.get(identifier).catch((error) => {
-        if (error?.code === 'PROFILE_NOT_FOUND') return null;
+      if (closing && action === 'open') throw new TaskServiceError('MANAGER_STOPPING', 'Manager is stopping', 503);
+      const current = await profileStore.get(identifier).catch(error => {
+        if (action === 'delete' && error.code === 'PROFILE_NOT_FOUND') return null;
         throw error;
       });
       if (!current) return null;
-      if (deletingProfiles.has(current.id)) {
-        throw new TaskServiceError('PROFILE_DELETING', 'Profile is already being deleted', 409);
+      if (current.bitProfileId && action !== 'delete') {
+        throw new TaskServiceError('BIT_AGENT_ONLY', action === 'open'
+          ? 'Open this BitBrowser Profile only through an Agent operation'
+          : 'Stop your operation; Eric does not close a shared BitBrowser window', 409);
       }
-      if (profileOperations.has(current.id)) {
-        throw new TaskServiceError('PROFILE_OPERATION_ACTIVE', 'Another Profile operation is active', 409);
-      }
-      deletingProfiles.add(current.id);
+      scheduler.claim(current.id, action);
       return current;
     });
     if (!profile) return { deleted: true, id: String(identifier) };
     try {
+      await checkState();
+      if (action === 'open') return await profileRuntime.openProfile(profile.id);
+      if (action === 'close') return await profileRuntime.closeProfile(profile.id);
       const relatedTasks = [...tasks.values()].filter((task) => (
         task.profileId === profile.id && (!isTerminalTask(task) || children.has(task.id))
       ));
@@ -1839,7 +1493,7 @@ export function createTaskService({
       const removed = await serialize(() => profileStore.remove(profile.id));
       return { deleted: true, profile: publicProfile(removed) };
     } finally {
-      deletingProfiles.delete(profile.id);
+      scheduler.release(profile.id);
     }
   }
 
@@ -1926,9 +1580,8 @@ export function createTaskService({
             const profile = await serialize(async () => {
               const current = await profileStore.get(candidate.id).catch(() => null);
               if (!current || current.state !== 'idle' || current.lease ||
-                  activeProfileIds().has(candidate.id) || deletingProfiles.has(candidate.id) ||
-                  profileOperations.has(candidate.id)) return null;
-              profileOperations.add(candidate.id);
+                  scheduler.occupied(candidate.id) || scheduler.reason(candidate.id)) return null;
+              scheduler.claim(candidate.id, 'cleanup');
               return current;
             });
             if (!profile) {
@@ -1949,10 +1602,9 @@ export function createTaskService({
                 await clean('browser-cache', subject, profile.userDataDir, `Default/${cache}`);
               }
             } finally {
-              profileOperations.delete(profile.id);
+              scheduler.release(profile.id);
               operation.current += 1;
               publishProgress();
-              background(schedule());
             }
           }
         }
@@ -2030,14 +1682,14 @@ export function createTaskService({
 
   async function status() {
     await ready;
-    const taskList = await list();
+    await mutationTail;
+    let running = 0;
+    for (const task of tasks.values()) if (!isTerminalTask(task) && task.state !== 'queued') running++;
     return {
       state: closing ? 'stopping' : 'ready',
       tasks: {
-        total: taskList.length,
-        running: taskList.filter((task) => ['running', 'waiting', 'stopping'].includes(task.state)).length,
-        queued: taskList.filter((task) => task.state === 'queued').length,
-        ...(poolWaiters.size ? { profilePoolWaiting: poolWaiters.size } : {})
+        total: tasks.size, running, queued: scheduler.queued,
+        ...(scheduler.waiting ? { profilePoolWaiting: scheduler.waiting } : {})
       },
       profiles: (await listProfiles()).length,
       cleanup: clone(cleanupStatus)
@@ -2055,10 +1707,9 @@ export function createTaskService({
       // in-memory task set. The replacement Manager will validate the new disk
       // state after this process exits.
       const profiles = stateRecovery ? [] : await profileStore.list();
-      if (children.size || profileOperations.size || poolWaiters.size || cleanupPromise || deletingProfiles.size ||
+      if (children.size || scheduler.active || cleanupPromise ||
           (stateRecovery && (activeOperations.size > 0 || tombstoneCleanup.size > 0)) ||
           (stateRecovery && profileRuntime.activeCount() > 0) ||
-          [...tasks.values()].some((task) => !isTerminalTask(task)) ||
           profiles.some((profile) => profile.lease || !['idle'].includes(profile.state))) {
         throw new TaskServiceError('MANAGER_BUSY', 'Manager has active tasks, Profiles or cleanup; maintenance was not started', 409);
       }
@@ -2127,11 +1778,11 @@ export function createTaskService({
   async function close({ abandonState = false } = {}) {
     if (closePromise) return closePromise;
     closing = true;
-    for (const waiter of poolWaiters) waiter.finish(new TaskServiceError('MANAGER_STOPPING', 'Manager is stopping', 503));
+    scheduler.cancel(new TaskServiceError('MANAGER_STOPPING', 'Manager is stopping', 503));
     try {
       closePromise = (async () => {
         clearInterval(reaper);
-        clearTimeout(progressTimer);
+        history.close();
         verificationNotifier?.close();
         await ready.catch(() => {});
         if (abandonState) {
@@ -2164,13 +1815,7 @@ export function createTaskService({
           profileFailure = error;
         }
         await mutationTail;
-        await serialize(async () => {
-          for (const id of pendingProgress) {
-            const task = tasks.get(id);
-            if (task) flushProgress(task);
-          }
-          await persist();
-        });
+        await serialize(history.flush);
         await Promise.allSettled([...tombstones.keys()].map((id) => cleanupTombstone(id)));
         const taskFailure = taskResults.find((result) => result.status === 'rejected');
         if (taskFailure || profileFailure) {
@@ -2188,75 +1833,87 @@ export function createTaskService({
     }
   }
 
-  const service = {
-    reserveProfilePool,
-    createOperation: (body) => create({ ...body, modulePath: fileURLToPath(new URL('./fast-session.mjs', import.meta.url)) }, { builtin: true }),
+  async function operationControl(id, control) {
+    if (control.action !== 'cursor') {
+      const entry = await serialize(async () => {
+        const task = tasks.get(id);
+        if (!task?.builtin) return null;
+        task.modeReason = control.action === 'takeover' ? 'manual-takeover' : control.action;
+        appendEvent(task, 'operations.control', control);
+        await persist();
+        return children.get(id);
+      });
+      return entry ? send(entry.child, { type: 'operations-control', control }) : false;
+    }
+
+    // OperationsService owns pending/applied state. The task only records the
+    // confirmed display setting and the audit event, never a second state machine.
+    const entry = await serialize(() => {
+      const task = findTask(id);
+      if (!liveTasks.has(task)) throw new TaskServiceError('OPERATIONS_UNAVAILABLE', 'Cursor tracking requires a controlled operation', 409);
+      const entry = children.get(id);
+      if (entry?.control) throw new TaskServiceError('CURSOR_UPDATE_PENDING', 'A cursor update is awaiting Worker confirmation', 409);
+      if (!entry || entry.stopRequested || entry.exited) throw new TaskServiceError('CURSOR_APPLY_UNCONFIRMED', 'No active Worker for this cursor setting', 409);
+      entry.control = { requestId: randomUUID(), ...Promise.withResolvers() };
+      return entry;
+    });
+    try {
+      const { requestId, promise } = entry.control;
+      const sent = await send(entry.child, { type: 'operations-control', requestId, control });
+      const ack = sent && await waitFor(promise, resumeWaitMs);
+      const applied = ack?.accepted === true && ack.result?.cursorEnabled === control.visible;
+      await serialize(async () => {
+        const task = findTask(id);
+        if (applied) {
+          if (control.mode) { task.mode = control.mode; task.modeReason = 'explicit-resume'; }
+          task.cursorEnabled = control.visible;
+          appendEvent(task, 'operations.cursor_applied', { visible: control.visible });
+        } else {
+          appendEvent(task, 'operations.cursor_unconfirmed', { requested: control.visible, code: 'CURSOR_APPLY_UNCONFIRMED' });
+        }
+        await persist();
+      });
+      if (!applied) throw new TaskServiceError('CURSOR_APPLY_UNCONFIRMED', 'Worker did not confirm the cursor setting; retry only this display setting', 409);
+      return { applied, cursorEnabled: control.visible };
+    } finally { entry.control = null; }
+  }
+
+  // Admission belongs to serialize: never insert an async preflight ahead of
+  // a mutation, which would reorder a create/open racing idle maintenance.
+  const mutate = action => (...args) => track(() => action(...args));
+  const inspect = action => async (...args) => {
+    await assertStateUnchanged();
+    return action(...args);
+  };
+  return Object.freeze({
+    reserveProfilePool: scheduler.reserveProfilePool,
+    sendOperation: mutate(sendOperation),
+    createOperation: mutate(body => create(body, { builtin: true })),
     setOperationDurableHandler: (handler) => { operationDurableHandler = handler; },
     setBitRecoveryHandler: (handler) => { bitRecoveryHandler = handler; },
-    setOperationReadyHandler: (handler) => { operationReadyHandler = handler; },
-    operationControl: async (id, control) => {
-      if (control.action === 'cursor') {
-        const entry = children.get(id);
-        if (entry?.pendingControls.size) throw new TaskServiceError('CURSOR_UPDATE_PENDING', 'A cursor preference update is still awaiting Worker confirmation', 409);
-        const requestId = randomUUID(); let resolveAck;
-        const acknowledgement = new Promise((resolve) => { resolveAck = resolve; });
-        if (entry) entry.pendingControls.set(requestId, resolveAck);
-        try {
-          await serialize(async () => { const task = findTask(id); if (!task.builtin) throw new TaskServiceError('OPERATIONS_UNAVAILABLE', 'Cursor tracking is only available for controlled operations', 409);
-            task.cursorApplyState = 'pending'; task.cursorRequested = control.visible === true; await persist(); });
-          if (!entry || !await send(entry.child, { type: 'operations-control', requestId, control })) throw new TaskServiceError('CURSOR_APPLY_UNCONFIRMED', 'Worker did not receive the cursor preference; no business action was retried', 409);
-          const ack = await waitFor(acknowledgement, resumeWaitMs);
-          if (!ack || ack.accepted !== true || ack.result?.cursorEnabled !== control.visible) throw new TaskServiceError('CURSOR_APPLY_UNCONFIRMED', 'Worker did not confirm applying the cursor preference; inspect or retry only this display setting', 409);
-          await serialize(async () => { const task = findTask(id); task.cursorEnabled = control.visible; task.cursorApplyState = 'applied'; task.cursorRequested = control.visible; task.cursorApplyError = null; appendEvent(task, 'operations.cursor_applied', { visible: control.visible }); await persist(); });
-          return { applied: true, cursorEnabled: control.visible };
-        } catch (error) {
-          await serialize(async () => { const task = tasks.get(id); if (!task) return; task.cursorApplyState = 'unconfirmed'; task.cursorRequested = control.visible; task.cursorApplyError = error.code || 'CURSOR_APPLY_UNCONFIRMED'; appendEvent(task, 'operations.cursor_unconfirmed', { requested: control.visible, code: task.cursorApplyError }); await persist(); });
-          throw error;
-        } finally { entry?.pendingControls.delete(requestId); }
-      }
-      await serialize(async () => {
-        const task = tasks.get(id);
-        if (!task?.builtin) return;
-        task.mode = control.mode || task.mode;
-        task.modeReason = control.action === 'takeover' ? 'manual-takeover' : control.action === 'resume' ? 'explicit-resume' : control.action;
-        appendEvent(task, 'operations.control', control); await persist();
-      });
-      const entry = children.get(id);
-      if (!entry) return false;
-      return send(entry.child, { type: 'operations-control', control });
-    },
-    status,
-    list,
-    get,
-    events,
-    create,
-    resume,
-    stop,
-    deleteTask,
-    listArtifacts,
-    readArtifact,
-    listProfiles,
-    createProfile,
-    updateProfile,
-    openProfile,
-    closeProfile,
-    deleteProfile,
-    cleanup,
+    setOperationSignalHandler: (handler) => { operationSignalHandler = handler; },
+    operationControl: mutate(operationControl),
+    status: inspect(status),
+    list: inspect(list),
+    get: inspect(get),
+    events: inspect(events),
+    listArtifacts: inspect(listArtifacts),
+    readArtifact: inspect(readArtifact),
+    listProfiles: inspect(listProfiles),
+    create: mutate(create),
+    resume: mutate(resume),
+    stop: mutate(stop),
+    deleteTask: mutate(deleteTask),
+    createProfile: mutate(createProfile),
+    updateProfile: mutate(updateProfile),
+    openProfile: mutate(id => profileAction(id, 'open')),
+    closeProfile: mutate(id => profileAction(id, 'close')),
+    deleteProfile: mutate(id => profileAction(id, 'delete')),
+    cleanup: mutate(cleanup),
     prepareIdleStop,
     beginStateRecovery: () => { fenceState(); },
     assertStateUnchanged,
     containForStateRecovery,
     close
-  };
-  const lifecycle = new Set(['create', 'resume', 'stop', 'deleteTask', 'createProfile',
-    'updateProfile', 'openProfile', 'closeProfile', 'deleteProfile', 'cleanup']);
-  for (const name of ['status', 'list', 'get', 'events', 'listArtifacts', 'readArtifact', 'listProfiles', ...lifecycle]) {
-    const operation = service[name];
-    const invoke = async (...args) => { await ready; await checkState(); return operation(...args); };
-    // Lifecycle admission already checks state inside mutationTail. Do not
-    // add asynchronous work before that queue: create/open versus maintenance
-    // must keep the caller's admission order.
-    service[name] = lifecycle.has(name) ? (...args) => track(() => operation(...args)) : invoke;
-  }
-  return Object.freeze(service);
+  });
 }

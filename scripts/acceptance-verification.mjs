@@ -13,7 +13,7 @@ const projectRoot = fileURLToPath(new URL('../', import.meta.url));
 const injectedTiming = { probeIntervalMs: 400, pauseAfterMs: 1_600, heartbeatIntervalMs: 100 };
 const root = await mkdtemp(path.join(os.tmpdir(), 'Task Master verification '));
 const profilePath = path.join(root, 'profile');
-const reportDir = path.join(projectRoot, 'artifacts', 'verification-acceptance');
+const reportDir = path.resolve(process.env.TASKMASTER_ACCEPTANCE_DIR || path.join(projectRoot,'artifacts'), 'verification-acceptance');
 const outputDir = path.join(reportDir, String(Date.now()));
 await mkdir(outputDir, { recursive: true });
 const server = createServer((_request, response) => {

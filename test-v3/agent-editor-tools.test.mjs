@@ -26,6 +26,8 @@ test('the real Agent CLI pastes text, TSV and safe HTML without system clipboard
     <div id="grid" contenteditable="true" data-editor="tsv">Paste table here</div><output id="grid-status">None yet</output>
     <div id="rich" contenteditable="true" data-editor="rich">Paste formatted table here</div><output id="rich-status">No HTML yet</output>
     <section data-private><textarea id="private">never changed</textarea></section>
+    <section data-sensitive><textarea id="sensitive">never changed</textarea></section>
+    <section data-secret><textarea id="secret">never changed</textarea></section>
     <input id="explicit" type="password" value="never changed">
     <output id="private-status">No paste</output><output id="clipboard-status">No clipboard calls</output>
     <div id="passage">Visible <b>selected</b> text</div>
@@ -114,7 +116,7 @@ test('the real Agent CLI pastes text, TSV and safe HTML without system clipboard
   assert.equal(formatted.result.verification.businessResultVerified, true);
   assert.equal(formatted.result.actions[0].result.delivery, 'page-paste-event');
 
-  for (const selector of ['#private', '#explicit']) {
+  for (const selector of ['#private', '#explicit', '#sensitive', '#secret']) {
     const refused = await batch({ ...tsv, target: { selector }, expected: { selector: '#private-status', text: 'Private paste received' } });
     assert.equal(refused.status, 'stopped', JSON.stringify(refused));
     assert.equal(refused.result.code, 'PASTE_TARGET_UNSAFE');
@@ -132,7 +134,7 @@ test('the real Agent CLI pastes text, TSV and safe HTML without system clipboard
   const outside = await selectText('#mixed');
   assert.equal(outside.result.code, 'SELECTION_OUTSIDE_TARGET');
   assertConfirmed(await batch({ type: 'click', target: { selector: '#select-mixed' } }));
-  for (const selector of ['#mixed', '#private', '#explicit']) {
+  for (const selector of ['#mixed', '#private', '#explicit', '#sensitive', '#secret']) {
     const protectedRead = await selectText(selector);
     assert.equal(protectedRead.status, 'stopped');
     assert.equal(protectedRead.result.code, 'SELECTION_PRIVATE');

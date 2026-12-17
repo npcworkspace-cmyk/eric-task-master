@@ -24,6 +24,15 @@ export class HttpError extends Error {
   }
 }
 
+export function integerParam(value, fallback, { minimum = 0, maximum = Number.MAX_SAFE_INTEGER } = {}) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum) {
+    throw new HttpError(400, 'INVALID_PARAMETER', 'Numeric query parameter is invalid');
+  }
+  return parsed;
+}
+
 export function sendJson(response, statusCode, value, extraHeaders = {}) {
   const body = Buffer.from(JSON.stringify(value));
   response.writeHead(statusCode, {
@@ -34,16 +43,6 @@ export function sendJson(response, statusCode, value, extraHeaders = {}) {
     ...extraHeaders
   });
   response.end(body);
-}
-
-export function sendEmpty(response, statusCode, extraHeaders = {}) {
-  response.writeHead(statusCode, {
-    'cache-control': 'no-store',
-    'content-length': 0,
-    'x-content-type-options': 'nosniff',
-    ...extraHeaders
-  });
-  response.end();
 }
 
 export async function readJson(request, { maxBytes = 2 * 1024 * 1024 } = {}) {
@@ -83,22 +82,6 @@ export function parseBearer(request) {
   if (typeof header !== 'string') return null;
   const match = /^Bearer\s+([^\s]+)$/i.exec(header);
   return match?.[1] ?? null;
-}
-
-export function requestOrigin(request) {
-  const origin = request.headers.origin;
-  return typeof origin === 'string' ? origin : null;
-}
-
-export function corsHeaders(origin) {
-  return {
-    'access-control-allow-origin': origin,
-    'access-control-allow-methods': 'GET, POST, PATCH, DELETE, OPTIONS',
-    'access-control-allow-headers': 'authorization, content-type, x-taskmaster-connection-id, x-taskmaster-runtime-version',
-    'access-control-allow-credentials': 'true',
-    'access-control-max-age': '600',
-    vary: 'Origin'
-  };
 }
 
 export async function serveStatic(response, rootDirectory, relativePath) {

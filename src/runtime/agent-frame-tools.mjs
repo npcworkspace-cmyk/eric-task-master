@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { redactSensitiveText } from '../lib/redaction.mjs';
+import { selectorRegistration } from './fast-reference-selector.mjs';
 
 export const AGENT_FRAME_SELECTOR = 'etm_deep';
-const registrations = new WeakMap();
 const MAX_FRAMES = 40;
 const MAX_REFS = 240;
 const MAX_NODES = 480;
@@ -39,33 +39,23 @@ export function agentFrameSelectorEngine() {
   return { query: (root, serialized) => queryAll(root, serialized)[0] ?? null, queryAll };
 }
 
-export async function registerAgentFrameSelector(playwright) {
-  const selectors = playwright?.selectors;
-  if (!selectors?.register) return false;
-  let registration = registrations.get(selectors);
-  if (!registration) {
-    registration = Promise.resolve().then(() => selectors.register(AGENT_FRAME_SELECTOR, agentFrameSelectorEngine, { contentScript: true }));
-    registrations.set(selectors, registration);
-    registration.catch(() => registrations.delete(selectors));
-  }
-  await registration;
-  return true;
-}
+export const registerAgentFrameSelector = selectorRegistration(AGENT_FRAME_SELECTOR, agentFrameSelectorEngine, { contentScript:true });
 
 // Called only for a CDP-resolved backend node in the exact browser document.
 // Static source; all arguments are values, never embedded expressions.
 function bindInUtilityWorld(key, ref, maxRefs) {
   const doc = globalThis.document;
-  const sensitive = 'input:is([type="password" i],[type="hidden" i],[type="email" i]),[data-private],[data-secret],[autocomplete~="current-password" i],'
+  const sensitive = 'input:is([type="password" i],[type="hidden" i],[type="email" i]),[data-private],[data-sensitive],[data-secret],[autocomplete~="current-password" i],'
     + '[autocomplete~="new-password" i],[autocomplete~="one-time-code" i],[autocomplete~="username" i],[autocomplete~="cc-number" i],[autocomplete~="cc-csc" i]';
   const lineage = (node) => {
     const nodes = [];
     for (let ancestor = node; ancestor && nodes.length < 120; ancestor = ancestor.parentNode || ancestor.host) nodes.push(ancestor);
     return nodes;
   };
-  const allowed = (node) => node?.isConnected && node.ownerDocument === doc && node.nodeType === 1 &&
-    !lineage(node).some((ancestor) => ancestor.matches?.(sensitive)) && !node.querySelector(sensitive);
-  if (!allowed(this)) return null;
+  const allowed = (node, ancestors = lineage(node)) => node?.isConnected && node.ownerDocument === doc && node.nodeType === 1 &&
+    ancestors.at(-1) === doc && !ancestors.some(ancestor => ancestor.matches?.(sensitive)) && !node.querySelector(sensitive);
+  const ancestors = lineage(this);
+  if (!allowed(this, ancestors)) return null;
   const rect = this.getBoundingClientRect(), style = doc.defaultView.getComputedStyle(this);
   if (!rect.width || !rect.height || style.display === 'none' || ['collapse', 'hidden'].includes(style.visibility)) return null;
   if (!Object.hasOwn(globalThis, key)) {
@@ -81,7 +71,6 @@ function bindInUtilityWorld(key, ref, maxRefs) {
   }
   const state = globalThis[key];
   state.consume(state.observer.takeRecords());
-  const ancestors = lineage(this);
   for (const root of [doc, ...ancestors.filter((node) => node.nodeType === 11 && node.host)]) {
     if (state.roots.has(root)) continue;
     state.observer.observe(root, { childList: true, subtree: true });
@@ -95,7 +84,8 @@ function bindInUtilityWorld(key, ref, maxRefs) {
     (tag === 'input' ? ({ checkbox: 'checkbox', radio: 'radio', button: 'button', submit: 'button' })[this.type] || 'textbox' : null);
   // Never carry form values, raw HTML, attributes or network/credential data
   // into a scene. Text comes from surfaced controls/visible semantic items.
-  const text = typeof this.innerText === 'string' && !['input', 'textarea', 'select'].includes(tag) ? this.innerText.trim().slice(0, 1000) : '';
+  const rendered = ['input', 'textarea', 'select'].includes(tag) ? null : this.innerText;
+  const text = typeof rendered === 'string' ? rendered.trim().slice(0, 1000) : '';
   return { tag, role, name: (this.getAttribute('aria-label') || text).slice(0, 240), text };
 }
 
@@ -113,7 +103,7 @@ const attrs = (node) => {
   for (let i = 0; i < (node.attributes?.length || 0); i += 2) result[node.attributes[i]] = node.attributes[i + 1];
   return result;
 };
-const isPrivate = (node, at) => 'data-private' in at || 'data-secret' in at ||
+const isPrivate = (node, at) => 'data-private' in at || 'data-sensitive' in at || 'data-secret' in at ||
   (node.localName === 'input' && /^(password|hidden|email)$/i.test(at.type)) ||
   /(?:^|\s)(?:current-password|new-password|one-time-code|username|cc-number|cc-csc)(?:\s|$)/i.test(at.autocomplete || '');
 
@@ -157,9 +147,12 @@ export function createAgentFrameTools({ getOrigins = () => [], origins } = {}) {
     for (const [ref, pin] of refs) if (pin.page === page) refs.delete(ref);
   }
 
-  function allowed(frame) {
+  function authorizedOrigins() {
     const configured = origins ?? getOrigins();
-    const exact = new Set(Array.isArray(configured) ? configured : []);
+    return new Set(Array.isArray(configured) ? configured : []);
+  }
+
+  function allowed(frame, exact = authorizedOrigins()) {
     for (let item = frame; item; item = item.parentFrame()) {
       const url = urlInfo(item.url());
       if (!url || !exact.has(url.origin) || item.isDetached()) return false;
@@ -171,10 +164,21 @@ export function createAgentFrameTools({ getOrigins = () => [], origins } = {}) {
     const state = pageState(page);
     const current = page.frames();
     if (current.length > MAX_FRAMES) throw frameError('FRAME_LIMIT', `Frame inspection is limited to ${MAX_FRAMES} frames`);
-    for (const frame of current) if (allowed(frame) && !state.frames.has(frame)) {
-      state.frames.set(frame, { frameId: `frm_${randomUUID()}`, url: frame.url() });
-    }
     return { current, state };
+  }
+
+  // Called only after checking the frame and its ancestors. Enumeration takes
+  // one synchronous snapshot, but no authorization survives to a later read.
+  function identify(page, frame, state) {
+    let info = state.frames.get(frame);
+    if (!info) {
+      info = { frameId: `frm_${randomUUID()}`, url: frame.url() };
+      state.frames.set(frame, info);
+    }
+    if (info.url !== frame.url()) throw frameError('STALE_FRAME', 'The selected frame document changed');
+    const { origin, pathname } = new URL(info.url);
+    const label = { frameId: info.frameId, url: redactSensitiveText(origin + pathname), origin, main: frame === page.mainFrame() };
+    return { frame, info, state, label };
   }
 
   function resolveFrame(page, { frameId, frameUrl } = {}) {
@@ -189,21 +193,16 @@ export function createAgentFrameTools({ getOrigins = () => [], origins } = {}) {
     } else frame = page.mainFrame();
     if (!frame || !current.includes(frame)) throw frameError('STALE_FRAME', 'Frame is not known in the current page; inspect the frames again');
     if (!allowed(frame)) throw frameError('FRAME_ORIGIN_DENIED', 'The frame and its ancestors require an exact origin authorization');
-    const info = state.frames.get(frame);
-    if (!info || info.url !== frame.url() || (frameUrl && urlInfo(frameUrl)?.href !== urlInfo(info.url)?.href)) {
+    if (frameUrl && urlInfo(frameUrl)?.href !== urlInfo(frame.url())?.href)
       throw frameError('STALE_FRAME', 'The selected frame document changed');
-    }
-    return { frame, info, state, label: {
-      frameId: info.frameId, url: redactSensitiveText(new URL(info.url).origin + new URL(info.url).pathname),
-      origin: new URL(info.url).origin, main: frame === page.mainFrame(),
-    } };
+    return identify(page, frame, state);
   }
 
   async function documentFor(frame, info, session, requireRoot = false) {
     const tree = (await session.send('Page.getFrameTree')).frameTree;
-    const exact = urlInfo(info.url).href;
-    const matches = (requireRoot ? [tree.frame] : cdpFrames(tree)).filter((candidate) =>
-      urlInfo(candidate.url + (candidate.urlFragment || ''))?.href === exact && candidate.securityOrigin === new URL(exact).origin);
+    const { href, origin } = urlInfo(info.url);
+    const matches = (requireRoot ? [tree.frame] : cdpFrames(tree)).filter(candidate =>
+      urlInfo(candidate.url + (candidate.urlFragment || ''))?.href === href && candidate.securityOrigin === origin);
     if (matches.length !== 1) throw frameError(matches.length > 1 ? 'AMBIGUOUS_TARGET' : 'STALE_FRAME', 'Could not prove exactly one Chromium frame document');
     const cdp = matches[0];
     if (!cdp.loaderId || frame.url() !== info.url || !allowed(frame)) throw frameError('STALE_FRAME', 'Frame identity changed');
@@ -229,9 +228,10 @@ export function createAgentFrameTools({ getOrigins = () => [], origins } = {}) {
   }
 
   async function assertVisualPrivacy(page, frameId, cursorKey) {
-    const { frame } = resolveFrame(page, { frameId });
+    const { frame, state } = resolveFrame(page, { frameId });
     for (let scope = frame; scope; scope = scope.parentFrame()) {
-      const scoped = resolveFrame(page, { frameId: pageState(page).frames.get(scope)?.frameId });
+      if (!allowed(scope) || !page.frames().includes(scope)) throw frameError('STALE_FRAME', 'Frame changed during privacy inspection');
+      const scoped = identify(page, scope, state);
       const session = await localSession(page, scope);
       try {
         const { root } = await documentFor(scope, scoped.info, session, scope === page.mainFrame());
@@ -249,8 +249,9 @@ export function createAgentFrameTools({ getOrigins = () => [], origins } = {}) {
           if (++seen > 15_000) throw frameError('CAPTURE_MASK_UNAVAILABLE', 'Frame privacy inspection exceeds its node limit');
           if (current.backendNodeId === cursorHost || current.shadowRootType === 'user-agent') continue;
           const hiddenTree = closed || current.shadowRootType === 'closed';
+          const at = hiddenTree && attrs(current);
           const protectedContent = hiddenTree && (['iframe','frame','object','embed','fencedframe','input','textarea','select'].includes(current.localName) ||
-            ['data-private', 'data-sensitive', 'contenteditable'].some(attr => Object.hasOwn(attrs(current), attr)));
+            ['data-private', 'data-sensitive', 'data-secret', 'contenteditable'].some(attr => Object.hasOwn(at, attr)));
           if (protectedContent || (frameId && current.shadowRootType === 'closed')) throw frameError('CAPTURE_MASK_UNAVAILABLE', 'Use semantic targeting when a frame or private control cannot be visually masked');
           for (const child of current.children ?? []) pending.push({ node: child, closed: hiddenTree });
           for (const shadow of current.shadowRoots ?? []) pending.push({ node: shadow, closed: hiddenTree });
@@ -275,6 +276,10 @@ export function createAgentFrameTools({ getOrigins = () => [], origins } = {}) {
     session.on('Runtime.executionContextDestroyed', ({ executionContextId }) => contexts.delete(executionContextId));
     session.on('Runtime.executionContextsCleared', () => contexts.clear());
     const issued = [];
+    // The scan holds at most MAX_NODES remote objects in this CDP session.
+    // Free the whole group on all exits; durable pins live in the utility world.
+    const objectGroup = `etm-inspect-${randomUUID()}`;
+    let resolved = false;
     try {
       // The registered engine runs in our utility world. No dependency on
       // Playwright's internal naming or on script execution in the main world.
@@ -284,12 +289,12 @@ export function createAgentFrameTools({ getOrigins = () => [], origins } = {}) {
       const { cdp, root } = await documentFor(frame, info, session);
       const candidates = [...contexts].filter(([, id]) => id === cdp.id).map(([id]) => id);
       if (!candidates.length || candidates.length > 12) throw frameError('FRAME_WORLD_UNAVAILABLE', 'Could not bound the Chromium execution contexts');
-      const matches = [];
-      for (const contextId of candidates) {
+      const worlds = await Promise.all(candidates.map(async contextId => {
         const outcome = await session.send('Runtime.evaluate', { contextId, returnByValue: true, silent: true,
           expression: `globalThis.__etm_deep_world_probe__ === ${JSON.stringify(probe)} && delete globalThis.__etm_deep_world_probe__` });
-        if (outcome.result?.value === true) matches.push(contextId);
-      }
+        return outcome.result?.value === true;
+      }));
+      const matches = candidates.filter((_, i) => worlds[i]);
       if (matches.length !== 1) throw frameError('FRAME_WORLD_UNAVAILABLE', 'Could not prove this Playwright selector world');
       const executionContextId = matches[0];
       const deadline = Date.now() + 4000;
@@ -314,14 +319,12 @@ export function createAgentFrameTools({ getOrigins = () => [], origins } = {}) {
         }
         if (!(SAFE_WIDGETS.has(tag) || at.role || 'tabindex' in at) || (shadowOnly && !shadow)) continue;
         const deepRef = `deep_${randomUUID()}`;
-        const { object } = await session.send('DOM.resolveNode', { backendNodeId: node.backendNodeId, executionContextId });
+        resolved = true;
+        const { object } = await session.send('DOM.resolveNode', { backendNodeId: node.backendNodeId, executionContextId, objectGroup });
         if (!object?.objectId) continue;
-        let captured;
-        try {
-          const result = await session.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: BIND_NODE,
-            arguments: [{ value: state.key }, { value: deepRef }, { value: MAX_REFS }], returnByValue: true, silent: true });
-          captured = result.result?.value;
-        } finally { await session.send('Runtime.releaseObject', { objectId: object.objectId }).catch(() => {}); }
+        const result = await session.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: BIND_NODE,
+          arguments: [{ value: state.key }, { value: deepRef }, { value: MAX_REFS }], returnByValue: true, silent: true });
+        const captured = result.result?.value;
         if (!captured) continue;
         refs.set(deepRef, { page, frame, info });
         issued.push(deepRef);
@@ -340,6 +343,7 @@ export function createAgentFrameTools({ getOrigins = () => [], origins } = {}) {
       if (error?.code) throw error;
       throw frameError('FRAME_UNAVAILABLE', 'Could not inspect the permitted Chromium frame');
     } finally {
+      if (resolved) await session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {});
       await session.detach().catch(() => {});
     }
   }
@@ -361,8 +365,9 @@ export function createAgentFrameTools({ getOrigins = () => [], origins } = {}) {
 
   return {
     frames(page) {
-      const { current } = currentFrames(page);
-      return current.filter(allowed).map((frame) => resolveFrame(page, { frameId: pageState(page).frames.get(frame).frameId }).label);
+      const { current, state } = currentFrames(page);
+      const exact = authorizedOrigins();
+      return current.filter(frame => allowed(frame, exact)).map(frame => identify(page, frame, state).label);
     },
     resolveFrame: (page, target) => resolveFrame(page, target).frame,
     assertVisualPrivacy,

@@ -127,6 +127,13 @@ test('Agent CLI opens a real Chrome task, verifies page reads, learns and replay
     return value;
   };
   const first = await begin();
+  assert.equal((await call('ops', 'takeover', first.id)).manualLock, true);
+  const resumed = await call('ops', 'resume', first.id);
+  assert.equal(resumed.taskId, first.taskId);
+  assert.equal(resumed.manualLock, false);
+  const refreshed = await command(first.id, {kind:'observe', commandId:'after-handback'});
+  assert.equal(refreshed.status,'confirmed', JSON.stringify(refreshed));
+  assert.equal(refreshed.url,fixtureUrl);
   await read(first.id, 'learn-first');
   const candidate = await sites('propose', { operationId: first.id, commandId: 'learn-first' });
   assert.equal(candidate.rule.status, 'candidate', JSON.stringify(candidate));

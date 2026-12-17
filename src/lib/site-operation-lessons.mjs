@@ -45,10 +45,10 @@ export function createMapLessons(store, now) {
     }
   }
   return {
-    async load() {
+    async load(snapshot) {
       if (cache !== undefined) return;
       cache = null;
-      cache = rows(await store.read(), now());
+      cache = rows(await (snapshot ?? store.read()), now());
     },
     flush: () => saving,
     async recall(source) {

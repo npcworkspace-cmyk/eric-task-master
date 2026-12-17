@@ -8,11 +8,11 @@ import { runFastSession } from '../src/runtime/fast-session.mjs';
 import { createOperationsService } from '../src/runtime/operations-service.mjs';
 import { removeTestTree } from './test-fs.mjs';
 
-async function fixture(t, resume = async () => {}) {
+async function fixture(t, sendOperation = async () => {}) {
   const stateDir = await mkdtemp(path.join(os.tmpdir(), 'etm-sealed-result-'));
-  const task = { id:'worker', state:'waiting', waiting:{ id:'wait', reason:'operations-command' } };
+  const task = { id:'worker', state:'running', commandSlot:1 };
   const taskService = {
-    createOperation: async () => task, get: async () => task, resume,
+    createOperation: async () => task, get: async () => task, sendOperation,
     setOperationDurableHandler() {}
   };
   const profileStore = { getDefault: async () => ({ id:'test' }) };
@@ -73,7 +73,7 @@ test('a lost delivery ACK permits one late original result and never resends', a
 test('an undelivered reservation cancelled before dispatch is closed even without a reply', async t => {
   const { service, task, commit } = await fixture(t);
   const op = await service.start();
-  task.state = 'running';
+  task.commandSlot = null;
   const commandId = 'never-sent';
   const reservation = await service.command(op.id, {commandId,kind:'observe'});
   assert.equal(reservation.delivered, false);
@@ -93,7 +93,7 @@ test('Worker does not submit a fallback stopped result if the commit ACK is lost
     page, input:{operationId:op.id, mode:'batch', commandLimit:1, authorization:op.authorization},
     signal:new AbortController().signal,
     browserAdapter:{page, meta:async () => meta, observe:async () => ({...meta,items:[],total:0}), dispose:async () => {}},
-    wait:async () => { assert.equal(++reads, 1); return reservation.envelope; },
+    nextCommand:async () => { assert.equal(++reads, 1); return reservation.envelope; },
     durable:async (type, payload) => {
       if (type !== 'command-result') return service.durable(op.taskId, type, payload);
       attempts++;

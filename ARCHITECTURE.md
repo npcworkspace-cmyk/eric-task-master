@@ -1,11 +1,14 @@
 # Architecture
 
-Eric Task Master 3 is a trusted local task runner.
+Eric Task Master runs trusted local scripts and interactive browser sessions through the same Manager.
+
+See the [runtime refactor audit](docs/REFACTOR-AUDIT.md) for the working-tree baseline, measured costs, verification boundaries and rollback notes.
 
 ## Fixed product path
 
 ```text
-Agent -> taskmaster CLI -> loopback Manager -> Worker -> stable local Chrome
+Agent -> taskmaster CLI -> loopback Manager -> Worker -> stable local Chrome (default)
+                                                     -> BitBrowser (explicit Agent binding)
 Human -> fixed Dashboard -> same Manager
 ```
 
@@ -13,13 +16,27 @@ The CLI is the only Agent integration. There is no MCP adapter, browser extensio
 
 ## Components
 
-- **CLI:** auto-starts Manager, submits one local `.mjs`, follows progress, and controls tasks and Profiles.
+- **CLI:** starts or reuses the Manager, controls tasks and Profiles, and supports [live sessions](docs/AGENT-RUNTIME.md) (`open`, `see`, `do`, `close`) and local scripts (`run`, `follow`).
 - **Manager:** owns durable state, HTTP Dashboard/API, queues, leases, Worker processes, cleanup, and task output metadata.
-- **Worker:** opens the selected persistent Profile with stable local Chrome, imports the copied task script, and exposes direct Playwright objects.
+- **Worker:** runs the built-in session handler for live commands or imports a copied task script and exposes Playwright objects to it.
 - **Dashboard:** two views only: current Tasks and Profiles. Terminal tasks disappear from the panel; Manager retains their records and output for CLI follow and explicit cleanup.
-- **Skill:** one short, platform-neutral CLI guide.
+- **Skill:** a short CLI guide with optional references for deployment, live operations and scripts.
 
-## Task contract
+## Live command path
+
+The CLI loads the client only after local parsing. Help and the action schema work offline. Script commands load `task-cli.mjs`; only an explicit map or exploration command loads `plan-cli.mjs`. The Manager authenticates Agent requests before loading `agent-runtime.mjs`. Concurrent first requests share one initialization; persisted collection queues may also start the runtime during recovery.
+
+`open`, `see`, `do`, streaming and collection share one command sender. A live Worker imports the installed session handler and offers one numbered slot at a time. No task script, dependency link or script wait is created. The first slot requires a committed session-ready event and, for BitBrowser, the original binding proof. Slots belong to that Worker and cannot survive restart.
+
+The Manager reserves the command and its single delivery attempt before sending. The Worker acknowledges receipt separately from committing the result. A lost acknowledgement or exit after dispatch is not a reason to replay. Only the original delivery can supply a missing result; committed results are immutable. The operation journal holds that evidence. The task snapshot tracks lifecycle changes, not every turn between Agent and Worker.
+
+The Worker holds its command slot through the final result acknowledgement. A repeated committed ID is a receipt lookup, not a new task. Waiters register by operation before reading the snapshot, so a commit during the read cannot be lost. A page change and a verified result are different: a cross-document click may need the new document to finish parsing before its arrival can be recorded.
+
+`worker-receipts.mjs` handles Worker record transitions. `site-evidence.mjs` reconstructs routes only from committed data and has no dispatch path. Ordinary collection and queued collection use the same page reader, including stricter split checks when required by the authorization scope.
+
+Long replay guards in the checksummed journal use a bound suffix after 64 IDs. Replacement and reordering still write full rows. Recovery validates the operation ID, prefix length, sequence, hash chain and total byte limits. Older readers reject the new three-field entries. Never downgrade in place; keep the pre-upgrade state with its matching runtime.
+
+## Script task contract
 
 A task exports `run(ctx)` or a default function. The context contains:
 
@@ -51,7 +68,7 @@ An optional `run --request-key KEY` makes submission retries return the existing
 
 ## Profiles and concurrency
 
-Every Profile is a Task Master-owned persistent Chrome user-data directory. One Profile is the default.
+Scripts use Task Master-owned persistent Chrome Profiles. Only a local Chrome Profile can be the default. For Agent operations, an explicit `bit:ID` selects a [BitBrowser binding](docs/AGENT-RUNTIME.md#bitbrowser-window-ownership). The vendor manages that Profile; Task Master requires a closed window at startup and does not take over an existing window.
 
 - one browser writer per Profile;
 - different Profiles may run concurrently;

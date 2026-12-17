@@ -1,5 +1,14 @@
 # Changelog
 
+## 7.1.0 - 2026-12-16
+
+- Live commands use a one-use Worker channel instead of staging a script and persisting pause/resume transitions. Keep durable command IDs and receipts. Lost delivery acknowledgements and Worker exits do not trigger replay.
+- Stop streaming on a blocked nested scene or uncertain result. Open streams return a scene first; attached streams wait for a command. Compact ready replies skip unused map summaries without disabling learning.
+- Remove unused workflow templates, host dispatch and unattended scheduling. Historical records stay readable; the bounded collection queue and explicit script waits remain available.
+- Check action limits only when relevant. Reject nonnumeric adjustments before comparing authorization limits and preserve cross-session reply deduplication.
+
+- [Source deployment](docs/SOURCE-DEPLOY.md) now installs or refreshes the Task Master Skill across detected desktop Agents for the current user. Reuse the running Manager with `--skill-only`. Keep backups of recognized releases, report custom copies, and opt out with `--no-sync-skills`. No scanning during browser commands.
+
 ## 7.0.0 - 2026-12-16
 
 - Default to open, do, see and close. Compact replies share id, state and items. Inspect an original receipt without repeating the gesture. Detailed replies and the ops interface retain their shapes.

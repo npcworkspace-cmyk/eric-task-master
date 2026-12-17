@@ -2,7 +2,7 @@ import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { API_VERSION, VERSION } from '../contracts.mjs';
 import { findNativeChrome } from '../runtime/native-chrome.mjs';
-import { runtimeDigest, runtimeLocation } from './runtime-identity.mjs';
+import { matchesRuntime } from './runtime-identity.mjs';
 import { chooseDefaultState } from './state-directory.mjs';
 
 // Read the local installation only. Importing Playwright can load an ancestor's
@@ -40,7 +40,7 @@ async function checkManager(options, { settings, health }) {
     }
     const apiCompatible = current.apiVersion === API_VERSION;
     const versionMatches = current.version === VERSION;
-    const runtimeMatches = current.runtimeLocation === runtimeLocation && current.runtimeHash === await runtimeDigest();
+    const runtimeMatches = await matchesRuntime(current);
     return {
       ok: current.state === 'ready' && apiCompatible && versionMatches && runtimeMatches,
       state: current.state, scope, port: config.port, pid: current.pid, version: current.version,

@@ -1,10 +1,12 @@
+import { MAX_CONTAINER_DELTA } from '../lib/operations-actions.mjs';
+
 const fail = (code, message) => Object.assign(new Error(message), { code });
 
 async function scrollExactElement(element, { x, y, settleMs }) {
   const document = element.ownerDocument;
   const view = document.defaultView;
   if (!element.isConnected || !view || view.document !== document) return { error: 'detached' };
-  const privateRegion = '[data-private],[data-sensitive],[hidden],[inert],[aria-hidden="true"],input,textarea,select,[contenteditable]';
+  const privateRegion = '[data-private],[data-sensitive],[data-secret],[hidden],[inert],[aria-hidden="true"],input,textarea,select,[contenteditable]';
   for (let current = element; current; current = current.parentElement || current.getRootNode().host) {
     if (current.matches(privateRegion)) return { error: 'unsafe' };
   }
@@ -22,8 +24,9 @@ async function scrollExactElement(element, { x, y, settleMs }) {
   const before = position();
   // An element-local operation does not focus the target or chain to an ancestor at an edge.
   view.Element.prototype.scrollBy.call(element, { left: x, top: y, behavior: 'instant' });
-  if (!same(before, position())) await new Promise(resolve => {
-    let previous = position(), stable = 0, animation;
+  let previous = position();
+  if (!same(before, previous)) await new Promise(resolve => {
+    let stable = 0, animation;
     const started = view.performance.now();
     const done = () => { view.cancelAnimationFrame(animation); view.clearTimeout(timer); resolve(); };
     const timer = view.setTimeout(done, settleMs);
@@ -45,7 +48,7 @@ async function scrollExactElement(element, { x, y, settleMs }) {
 export async function scrollAgentContainer(locator, delta = {}, { timeoutMs = 1500, checkCurrent } = {}) {
   const { x = 0, y = 0 } = delta || {};
   if (!delta || typeof delta !== 'object' || Array.isArray(delta) ||
-      ![x, y].every(value => Number.isFinite(value) && Math.abs(value) <= 4000) || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      ![x, y].every(value => Number.isFinite(value) && Math.abs(value) <= MAX_CONTAINER_DELTA) || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw fail('INVALID_CONTAINER_SCROLL', 'Container scrolling requires finite x/y deltas up to 4,000 CSS pixels and a positive timeout');
   }
   const started = performance.now();

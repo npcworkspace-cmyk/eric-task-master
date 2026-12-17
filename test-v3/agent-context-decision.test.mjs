@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { chromium, selectors } from 'playwright';
 import { registerFastReferenceSelector } from '../src/runtime/fast-reference-selector.mjs';
 import { normalizeGoalPlan, planGoal } from '../src/runtime/agent-goal.mjs';
+import { confirmOutcome } from '../src/runtime/browse-outcome.mjs';
 import { validateProbe, entrySearch } from '../src/runtime/agent-probe.mjs';
 import { createFastBrowser } from '../src/runtime/fast-browser.mjs';
 import { createFastSession, validateFastCommand } from '../src/runtime/fast-session.mjs';
@@ -10,6 +11,23 @@ import { createFastSession, validateFastCommand } from '../src/runtime/fast-sess
 const origin = 'https://decision.test';
 const outcome = { id:'details', origin, checks:[{selector:'#result',text:'Changed'}] };
 const request = { queries:['Open'], outcome };
+
+test('goal inspection and final delivery proof reject the same missing, contradictory or foreign samples', async () => {
+  const state={url:origin+'/demo',pageId:'tab',pageVersion:'1:doc:7'};
+  const good={pageId:state.pageId,url:state.url,document:'doc',checks:[{matched:true,text:'Changed'}]};
+  const goal=normalizeGoalPlan(request).outcome;
+  for(const patch of [{reason:'missing-scope'},{checks:[]},{document:'other'},{url:origin+'/other'},{pageId:'other'}]) {
+    const browser={readOutcome:async()=>({...good,...patch}),meta:async()=>state,
+      probe:async()=>({...state,matches:[]})};
+    const proof={...state,samples:2};
+    await assert.rejects(confirmOutcome(goal,browser,proof,state),{code:'OUTCOME_UNVERIFIED'});
+    assert.equal(proof.samples,2);
+    const plan=await planGoal(request,browser,state).catch(error=>{
+      assert.equal(error.code,'OUTCOME_SCOPE_CHANGED');
+    });
+    assert.ok(!plan?.proof?.existing);
+  }
+});
 async function fixture(t, body) {
   await registerFastReferenceSelector({selectors});
   const chrome = await chromium.launch({channel:'chrome', headless:true});
@@ -186,10 +204,19 @@ test('Chrome: guarded discovery refuses rebinding the same node, including a hov
     await assert.rejects(browser.validateAction(click(ref),3000,{browse:true}),{code:'STALE_OBSERVATION'});
     await page.evaluate(k=>{const a=document.querySelector('a');a.removeAttribute(k);a.href='/help';},name);
   }
+  // Establish a stable first frame without hovering the link. Even a
+  // Playwright trial hover can consume the mouseenter being tested.
+  await page.mouse.move(400,300);
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  });
+  assert.equal(await page.locator('a').evaluate(el=>el.matches(':hover')),false);
   await page.evaluate(()=>document.querySelector('a').addEventListener('mouseenter',e=>{e.target.href='/changed';}));
   const {ref}=(await directory(browser)).items[0];
   await browser.validateAction(click(ref),3000,{browse:true});
   await assert.rejects(browser.act(click(ref),3000,{...await browser.meta(),browse:true}),{code:'STALE_OBSERVATION'});
+  assert.equal(await page.locator('a').getAttribute('href'),'/changed');
   assert.equal(await page.evaluate(()=>window.hits),0);
   assert.equal(page.url(),origin+'/demo');
 });

@@ -4,7 +4,7 @@ import { cp, lstat, mkdir, readFile, readdir, realpath, rename, writeFile } from
 import path from 'node:path';
 import { ManagerLock } from './manager-lock.mjs';
 import { readManagerConfig } from './manager-state.mjs';
-import { probeChromeProfileUsage } from './process-tree.mjs';
+import { probeChromeProfiles } from './process-tree.mjs';
 import { assertStateOutsideApplication, readDefaultStateLocation, rememberDefaultStateLocation } from './state-directory.mjs';
 
 const PROFILE_ID = /^profile_[a-f0-9]{32}$/u;
@@ -163,7 +163,7 @@ async function stateTree(root, { copyTo, skipDirs, counts }) {
 
 // This is an explicit Owner-upgrade operation, not an Agent startup path.
 // Materialize the one verified Windows view; never merge two configurations.
-export async function consolidateLegacySharedState(config, { profileUsageProbe = probeChromeProfileUsage } = {}) {
+export async function consolidateLegacySharedState(config, { inventory = probeChromeProfiles } = {}) {
   const { environment } = config;
   if (environment?.platform !== 'win32' || (!config.shared && !config.projectEnvironment)) return;
   const relative = path.relative(environment.appDataRoot, config.stateDir);
@@ -194,12 +194,11 @@ export async function consolidateLegacySharedState(config, { profileUsageProbe =
   try {
     if (await exists(path.join(source, 'profiles.json'))) await checkedEntry(path.join(source, 'profiles.json'));
     const profiles = await profilesAt(source);
-    for (const profile of profiles) {
-      const roots = [...new Set([source, selected])];
-      const usage = await Promise.all(roots.map(root => profileUsageProbe(path.join(root, 'profiles', profile.id))));
-      if (profile.lease || ['opening', 'open', 'closing'].includes(profile.state) || usage.some(s => s !== 'inactive')) {
-        throw upgradeError('A retained Profile is occupied or its inactivity could not be proven');
-      }
+    const roots = [...new Set([source, selected])];
+    const dirs = profiles.flatMap(p => roots.map(root => path.join(root, 'profiles', p.id)));
+    if (profiles.some(p => p.lease || ['opening', 'open', 'closing'].includes(p.state)) ||
+        dirs.length && await inventory(dirs) !== 'inactive') {
+      throw upgradeError('A retained Profile is occupied or its inactivity could not be proven');
     }
     // Pin the selected store before copying so another host cannot initialize
     // a blank default while the legacy store's lifetime lock is held.

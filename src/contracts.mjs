@@ -1,12 +1,19 @@
 import { redactSensitiveText, redactSensitiveValue } from './lib/redaction.mjs';
 
-export const VERSION = '7.0.0';
+export const VERSION = '7.1.0';
 export const API_VERSION = 3;
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 19946;
 export const PROFILE_LAUNCH_TIMEOUT_MS = 60_000;
 export const PROFILE_OPEN_TIMEOUT_MS = 75_000;
 export const PROFILE_ACTION_TIMEOUT_MS = 100_000;
+
+export class TaskServiceError extends Error {
+  constructor(code, message, statusCode = 400, details) {
+    super(message);
+    Object.assign(this, {name:'TaskServiceError', code, statusCode, details});
+  }
+}
 
 export const TASK_STATES = Object.freeze([
   'queued',
@@ -55,7 +62,7 @@ function publicProgress(progress) {
     current: Number.isFinite(progress.current) ? Math.max(0, progress.current) : 0,
     total: Number.isFinite(progress.total) ? Math.max(0, progress.total) : null,
     message: redactSensitiveText(String(progress.message ?? '')).slice(0, 1_000),
-    ...(typeof progress.phase === 'string' ? { phase: progress.phase.slice(0, 64) } : {})
+    ...(typeof progress.phase === 'string' ? { phase: redactSensitiveText(progress.phase).slice(0, 64) } : {})
   };
 }
 
@@ -68,12 +75,13 @@ export function publicTask(task) {
   if (!task || typeof task !== 'object') return null;
   const end = Date.parse(task.finishedAt ?? '') || Date.now();
   const start = Date.parse(task.startedAt ?? task.createdAt ?? '');
+  const label = redactSensitiveText(String(task.label ?? 'task')).slice(0, 160);
+  const failureScreenshot = publicFailureScreenshot(task);
   return {
     id: task.id,
     ...(task.builtin === 'fast-operations' ? { operationId: task.operationId || null,
       mode: task.mode, cursorEnabled: task.cursorEnabled ?? false } : {}),
-    label: redactSensitiveText(String(task.label ?? 'task')).slice(0, 160),
-    title: redactSensitiveText(String(task.label ?? 'task')).slice(0, 160),
+    label, title: label,
     profileId: task.profileId,
     profileName: task.profileName ?? null,
     moduleName: task.moduleName ?? null,
@@ -81,7 +89,7 @@ export function publicTask(task) {
       ? redactSensitiveValue(task.outputBudget)
       : {},
     state: TASK_STATES.includes(task.state) ? task.state : 'error',
-    ...(task.state === 'error' && !task.builtin && task.failureScreenshot &&
+    ...(task.state === 'error' && !task.builtin && failureScreenshot &&
         /locator\.|waiting for (?:selector|locator)|strict mode violation|element is not|intercepts pointer events|TARGET_(?:NOT_FOUND|NOT_ACTIONABLE)|AMBIGUOUS_TARGET/iu.test(
           [task.error?.code, task.error?.message, task.error?.cause?.message].join(' ')) ? {
       recovery: { next: 'inspect-live', retryScript: false,
@@ -111,7 +119,7 @@ export function publicTask(task) {
     startedAt: task.startedAt ?? null,
     finishedAt: task.finishedAt ?? null,
     outputClearedAt: task.outputClearedAt ?? null,
-    failureScreenshot: publicFailureScreenshot(task),
+    failureScreenshot,
     heartbeatAt: task.heartbeatAt ?? null,
     canResume: task.state === 'waiting',
     elapsedMs: Number.isFinite(start) ? Math.max(0, end - start) : 0,

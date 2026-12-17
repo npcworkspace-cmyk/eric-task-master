@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { chooseEntry, cleanInformationURL, exploreInformation, navigationBrief } from '../src/lib/agent-explore.mjs';
+import { chooseEntry, cleanInformationURL, exploreInformation, directoryCard } from '../src/lib/agent-explore.mjs';
 import { createApproachTracker } from '../src/lib/agent-approach.mjs';
 import { hashSiteSkillName as hash } from '../src/lib/agent-site-skills.mjs';
 import { rankPassages } from '../src/lib/agent-intent.mjs';
@@ -67,10 +67,10 @@ async function attempt({learned=false,mutate=()=>{},...options}={}) {
 test('bounded decision cards and negative feedback apply even to a new duplicate ref',()=>{
   const rejected={...hint,match:'avoid-approach',review:'rejected'};
   const items=[link,{...link,ref:'r2'},{...link,ref:'r3',name:'Sign up'}];
-  assert.deepEqual(navigationBrief(goal,items,[rejected]),[]);
+  assert.deepEqual(directoryCard(goal,items,[rejected]).entries,[]);
   assert.equal(chooseEntry(goal,items,[rejected]).next,'inspect-navigation');
   const many=Array.from({length:100},(_,i)=>({...link,ref:'r'+i,name:'Visit '+i,context:'X'.repeat(60),url:start}));
-  const brief=navigationBrief(goal,many);
+  const brief=directoryCard(goal,many).entries;
   assert.equal(brief.length,16);
   assert(!JSON.stringify(brief).includes(start));
 });
@@ -119,7 +119,7 @@ test('endorsed offscreen navigation must independently rebind after scrolling',a
 test('a navigation-heavy page cannot crowd out the main section',()=>{
   const nav=Array.from({length:28},(_,i)=>({...link,name:'Company '+i,region:'navigation',ref:'r'+i}));
   const article={...link,ref:'r110',region:'main',name:'Explore our collection'};
-  assert(navigationBrief(goal,[...nav,article]).some(item=>item.ref===article.ref));
+  assert(directoryCard(goal,[...nav,article]).entries.some(item=>item.ref===article.ref));
 });
 
 test('fresh specific advice saves one lookup, never the protected click or the final proof',async()=>{

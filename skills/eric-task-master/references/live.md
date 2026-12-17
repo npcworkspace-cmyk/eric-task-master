@@ -18,7 +18,10 @@
 
 ## 连续交互和批量读取
 
-需低延迟时复用 `taskmaster open URL --stream` 或 `taskmaster do OP_ID --stream`。每行一个 JSON，先读开场回执，再逐行发元组、动作组、`["see"]`、页面清单或完整命令。每步等回执，非 ready 就停。断流不等于关窗，结束仍须 close。
+- `taskmaster open URL --stream` 新开会话：先读开场回执，保存 id，确认 state=ready 再发命令。
+- `taskmaster do OP_ID --stream` 复用会话：没有开场回执，先发命令，例如 `["see"]` 加换行。
+
+每行发一个 JSON（元组、动作组、`["see"]`、页面清单或完整命令），读到对应的一行回执再发下一条，非 ready 就停。断流不等于关窗，结束仍须 close。
 
 先验一页样本，确认可以离开当前页，再将其余 1–40 个已知页面交给 `taskmaster do OP_ID --input -`：
 
@@ -31,7 +34,7 @@
 ## 停止与接续
 
 - waiting 重新观察。blocked 看 reason、blockerPanel 和 siteWarnings，人工验证用 verification-request，尊重锁，等待 verification-wait 或用户确认后 verification-handback；不要代过验证。
-- uncertain、doNotReplay、部分执行或断线时不重发。`taskmaster see OP_ID receipt COMMAND_ID` 只取存档，查 command.reply 和未决项；找不到不代表没执行。`taskmaster ops handoff OP_ID --json` 核对任务、身份、最后一步和锁。原始回执用 --detail full，不是精简结构。
+- uncertain、doNotReplay、部分执行或断线时不重发。先用 `taskmaster ops handoff OP_ID --json`；`lastConfirmedCommandId` 是最后确认的命令，`checkpoint.commandId` 是当前要核对的命令。用 `taskmaster see OP_ID receipt COMMAND_ID` 只取存档；找不到不代表没执行。`checkpoint.next` 要求先核对回执、未知结果或关窗；原窗口已结束时，只有在任务仍授权且清理已核实后，才能另开窗口重新观察。不要沿用旧 ref，也不要重放旧动作组。原始回执用 --detail full。
 - 任务完成用 `taskmaster close OP_ID`，确认 closed；未核实清理时保留现场并报告，不能强解锁。
 
 ## 比特与旧接口

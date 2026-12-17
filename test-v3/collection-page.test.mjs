@@ -16,14 +16,37 @@ const url = origin + '/item';
 const plan = { key: 'items', pages: Array.from({ length: 40 }, (_, index) => ({ url: url + index, selector: 'h1' })) };
 const page = { collectPage: true, actions: [{ type: 'navigate', value: url }, { type: 'read', target: { selector: 'h1' } }] };
 
+test('a split identity read stops before issuing an unbound second command', async () => {
+  let sent = 0;
+  const result = await collectLivePages({ id: 'requested', plan,
+    request: async () => ({ result: { sessions: [{ id: 'requested', taskId: 'task', next: 'observe' }] } }),
+    send: async ({ commandId }) => {
+      sent++;
+      return { command: { commandId, status: 'confirmed', operationStatus: 'running', url: plan.pages[0].url } };
+    }
+  });
+  assert.equal(sent, 1);
+  assert.equal(result.reason, 'COLLECTION_READ_UNVERIFIED');
+  assert.equal(result.records.length, 0);
+});
+
+test('a collection cannot dispatch against an unrelated operation handoff', async () => {
+  let sent = 0;
+  await assert.rejects(collectLivePages({ id: 'requested', plan,
+    request: async () => ({ result: { sessions: [{ id: 'other', taskId: 'task', next: 'observe', collectionBatch: true }] } }),
+    send: async () => { sent++; }
+  }), { code: 'INVALID_SESSION_GUARD' });
+  assert.equal(sent, 0);
+});
+
 test('one page is one guarded batch and one recoverable checkpoint; no unsupported fallback dispatch', async () => {
   for (const scenario of ['success', 'legacy', 'legacy-reloaded', 'legacy-spa', 'missing-proof', 'wrong-tab', 'wrong-url',
     'wrong-command', 'wrong-operation', 'wrong-task', 'identity', 'budget', 'replaced', 'barrier', 'blank', 'interrupted']) {
     const legacy = scenario.startsWith('legacy');
     let count = 0, previous = 'start';
-    const result = await collectLivePages({ id: 'test', plan, request: async (route, method, body) => {
-      if (!body) return { result: { sessions: [{ taskId: 'task', next: 'observe', lastCommandId: previous,
-        ...(!legacy && { collectionBatch: true }) }] } };
+    const request = async () => ({ result: { sessions: [{ taskId: 'task', next: 'observe', lastCommandId: previous,
+      ...(!legacy && { collectionBatch: true }) }] } });
+    const result = await collectLivePages({ id: 'test', plan, request, send: async body => {
       assert.deepEqual(body.sessionGuard, { taskId:'task', after:previous, collection:true });
       previous = body.commandId;
       const index = Math.floor(count++ / (legacy ? 2 : 1));
@@ -131,9 +154,9 @@ test('Worker pins navigation to the same tab, address and document through final
 
 test('a failed split read needs a fresh, matching receipt to unlock collection', async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'etm-collect-recovery-'));
-  const task = { id:'worker', state:'waiting', waiting:{ id:'wait', reason:'operations-command' } };
+  const task = { id:'worker', state:'running', commandSlot:1 };
   const ops = await createOperationsService({ stateDir, profileStore:{ getDefault:async () => ({ id:'test' }) },
-    taskService:{ createOperation:async () => task, get:async () => task, resume:async () => {}, setOperationDurableHandler() {} } });
+    taskService:{ createOperation:async () => task, get:async () => task, sendOperation: async () => {}, setOperationDurableHandler() {} } });
   t.after(async () => { await ops.close(); await removeTestTree(stateDir); });
   const { id } = await ops.start();
   const commit = reply => ops.durable(task.id, 'command-result', reply);
@@ -189,13 +212,15 @@ test('Chrome: each page has one durable request, the same text and replay-safe I
   const counts = [], timings = [[], []];
   const run = (key, paths, merged) => collectLivePages({
     id, plan:{key, pages:paths.map(p => ({url:base+p, selector:'p'}))},
-    request:async (route, method, body) => {
-      const reply = await request(route, method, body);
-      if (body) counts.push(body.commandId);
-      else {
-        assert.equal(reply.result.sessions[0].collectionBatch, true);
-        if (!merged) delete reply.result.sessions[0].collectionBatch;
-      }
+    request:async route => {
+      const reply = await request(route);
+      assert.equal(reply.result.sessions[0].collectionBatch, true);
+      if (!merged) delete reply.result.sessions[0].collectionBatch;
+      return reply;
+    },
+    send:async body => {
+      const reply = await request(`/v1/operations/${id}/commands?waitMs=30000&detail=full`, 'POST', body);
+      counts.push(body.commandId);
       return reply;
     }
   });

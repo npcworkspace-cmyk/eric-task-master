@@ -26,7 +26,7 @@ function countStructure(scope, categories, limit) {
 
 export async function isolatedStructure(page, scope, current) {
   const advisory = { source: 'isolated-dom', advisory: true, status: 'unavailable' };
-  if (!current() || scope && (typeof scope !== 'string' || scope.length > 512)) return advisory;
+  if (!current() || scope != null && (typeof scope !== 'string' || scope.length > 512 || !scope.trim())) return advisory;
   let session, expired = false, timer;
   const detach = () => {
     const attached = session;

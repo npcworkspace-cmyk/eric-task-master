@@ -63,6 +63,22 @@ test('route extraction fails closed on partial scenes, ambiguous controls, stale
   }
 });
 
+test('route diagnostics distinguish readiness from source, arrival and read drift without exposing page data', () => {
+  for (const [reason, mutate] of [
+    ['not-ready', t => { t.detail.result.readiness = { state: 'unknown', reason: 'private-value' }; }],
+    ['source-version-changed', t => { t.receipt.pageVersion = 'private-value'; }],
+    ['destination-version-changed', t => { t.receipt.after.pageVersion = 'private-value'; }],
+    ['heading-version-changed', t => { t.read.reply.readProof.pageVersion = 'private-value'; }],
+    ['heading-mismatch', t => { t.read.reply.result.observation.items[0].ref = 'private-value'; }]
+  ]) {
+    const sample = trace();
+    mutate(sample);
+    assert.throws(() => siteSkillRoute(sample.route, sample.read, heading, heading.name), {
+      code: 'INVALID_SITE_ROUTE', message: 'Route evidence rejected at step 2: ' + reason + '.'
+    });
+  }
+});
+
 test('a private arrival links only the exact independent result on this page and version', () => {
   const { route, read, detail: reply, step } = trace();
   const steps = siteSkillRoute(route, read, heading, heading.name);
@@ -161,6 +177,13 @@ test('real local Chrome: private route hints advise on links and point to indepe
   };
   const server = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=UTF-8' });
+    // Force commit with a real body but no links. A click receipt for this
+    // shell cannot be stitched to the version supplying the next click.
+    if (req.url === '/catalog') {
+      res.write('<!doctype html><main>');
+      setTimeout(() => res.end(pages['/catalog'] + '</main>'), 180);
+      return;
+    }
     res.end('<!doctype html><main>' + (changed && req.url === '/item' ? '<h1>Moved</h1>' : pages[req.url] || 'Not found') + '</main>');
   });
   let manager;
@@ -220,6 +243,8 @@ test('real local Chrome: private route hints advise on links and point to indepe
           checks: [{ selector: 'h1', text: heading.name }] };
         scene = await command(request.routeCommandIds[i + 1], 'browse', { actions: [{ type: 'click', target }], ...(outcome && { outcome }) });
         assert.equal(scene.status, 'confirmed', JSON.stringify(scene.result));
+        if (i === 0) assert.ok(scene.result.observation.items.some(item => item.name === 'Astronomy'),
+          'The arrival scene must contain the parsed next link before a later find can look it up');
       }
       if (guided) {
         const hint = scene.siteSkills.find(h => h.match === 'route');

@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { hashSiteSkillName as hash } from './agent-site-skills.mjs';
-import { cleanInformationURL, uniqueEntrance } from './agent-public-url.mjs';
-import { articleHeading } from './agent-intent.mjs';
+import { cleanInformationURL, labelKey, publicEntrance, uniqueEntrance } from './agent-public-url.mjs';
 import { sameDocument } from './operations-actions.mjs';
 
 // In addition to each independently validated entrance, verify the whole
@@ -51,11 +50,6 @@ export function contiguousApproaches(commands,path,parts) {
   }
   return !arrived && index===path.length;
 }
-
-const named = item => item.role === 'link' && item.name && item.name.length <= 160 &&
-  item.ref && !item.disabled && !item.private && !item.sensitive && !item.dataPrivate &&
-  (!item.pointer || item.pointer==='offscreen') && item.sameOriginLink===true && item.nameExact !== false &&
-  !item.nameRange && !item.nameContinuation && !/…|redacted|@|[\p{Cc}\p{Cf}]/iu.test(item.name.replace(/[\n\r\t]/gu,' '));
 
 // Keep only a short-lived byte-exact fingerprint, not normalized labels or
 // actual page content. Partial pages cannot prove cross-revision stability.
@@ -133,11 +127,10 @@ export function createApproachTracker() {
       }
       const warnings=avoid.length ? {avoid} : undefined;
       const groups = new Map(), refs=new Set();
-      const nameOf = item => item.name?.normalize('NFKC').toLowerCase().trim().replace(/\s+/gu,' ');
       for (const row of scene.items) {
         if (row.ref && refs.has(row.ref)) return warnings;
         if (row.ref) refs.add(row.ref);
-        const key=nameOf(row);
+        const key=labelKey(row.name);
         if(!groups.has(key))groups.set(key,[]);
         groups.get(key).push(row);
       }
@@ -145,7 +138,7 @@ export function createApproachTracker() {
           !Number.isSafeInteger(scene.search.total) || scene.search.total < 1 || scene.search.to !== scene.search.total ||
           scene.blockers?.includes('dialog') || scene.stability && scene.stability.state!=='stable') return warnings;
       const candidates=Array.from(groups.values(),peers=>uniqueEntrance(peers,item=>
-        named(item) && !reply.siteWarnings?.some(w=>w.ref===item.ref))).filter(Boolean);
+        publicEntrance(item) && !reply.siteWarnings?.some(w=>w.ref===item.ref))).filter(Boolean);
       // Only a visible discovery can supply the source for a learned click.
       // An endorsed offscreen label may guide scrolling, nothing more.
       const links=candidates.filter(item=>!item.pointer).map(item=>({ref:item.ref,nameHash:hash(item.name)}));
@@ -223,6 +216,7 @@ export function createApproachTracker() {
         scene.records?.some(r=>r.type==='text' && r.text?.trim())) {
       // One locked replacement of a heading-only shell. No old body text
       // travels across revisions. A fresh exact read is still required.
+      const {articleHeading} = await import('./agent-intent.mjs');
       const title=articleHeading(scene.records,reply.title,context.goal);
       if (title && hash(title.text)===prev.heading)
         save({at:prev.at,approach:prev.approach,heading:prev.heading,digest:articleDigest(payload,reply)});
@@ -234,7 +228,7 @@ export function createApproachTracker() {
         // Only the first extraction can settle after navigation. A previously
         // populated document must not be stitched to a later revision.
         if(reply.pageVersion!==prev.version && (prev.heading || payload.offset || !laterRevision(prev.version,reply.pageVersion))) return;
-        const title=articleHeading(scene.records,reply.title,context.goal);
+        const title=!prev.heading && (await import('./agent-intent.mjs')).articleHeading(scene.records,reply.title,context.goal);
         const heading=prev.heading || (title && hash(title.text));
         const shell=!prev.heading && !payload.offset && !scene.nextOffset && scene.records.length===1 &&
           scene.records[0].type==='heading';

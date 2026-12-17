@@ -233,7 +233,7 @@ test('ops open returns the pool binding and wait metrics with its first command'
   const profileDispatch = { poolSize: 2, reason: 'idle', waitedMs: 12 };
   const reply = await openLivePage({ url: 'http://public.test', body: {},
     start: async () => ({ operation: { id: 'op', taskId: 'task', profileName: 'Alpha', profileDispatch } }),
-    request: async () => ({ command: { status: 'confirmed' } }) });
+    send: async () => ({ command: { status: 'confirmed' } }) });
   assert.deepEqual(reply.profileDispatch, profileDispatch);
   assert.equal(reply.profileName, 'Alpha');
 });

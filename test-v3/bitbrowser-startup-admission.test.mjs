@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -38,7 +38,7 @@ class Worker extends EventEmitter {
     this.exitCode = 0;
     this.emit('exit', 0, null);
   }
-  wait(id, reason = 'operations-command') { this.emit('message', { type: 'waiting', waiting: { id, reason } }); }
+  offer(slot = 1) { this.emit('message', { type: 'operations-ready', slot }); }
   async commitReady() {
     const requestId = `ready-${this.pid}`;
     this.emit('message', { type: 'operations-durable', requestId, recordType: 'event', payload: { type: 'session.ready' } });
@@ -81,21 +81,22 @@ test('one Bit startup at a time before fork or lease, while native and ready Bit
   assert.equal((await f.service.get(second.id)).state, 'queued');
   assert.equal((await f.profiles.get(f.bit[1].id)).lease, null);
   assert.equal((await f.profiles.get(f.bit[2].id)).lease, null);
-  a.wait('premature');
-  await until(async () => (await f.service.get(first.id)).waiting?.id === 'premature');
-  assert.equal((await f.service.get(second.id)).state, 'queued', 'an unverified wait is not startup proof');
+  a.offer();
+  assert.equal((await f.service.get(first.id, { internal:true })).commandSlot, undefined);
+  assert.equal((await f.service.get(second.id)).state, 'queued', 'a premature slot is not startup proof');
   await a.commitReady();
-  a.wait('non-command', 'verification');
-  await until(async () => (await f.service.get(first.id)).waiting?.id === 'non-command');
-  assert.equal((await f.service.get(second.id)).state, 'queued', 'the right durable event and the right persisted wait are both required');
-  a.wait('first-operations');
+  a.offer(2);
+  assert.equal((await f.service.get(second.id)).state, 'queued', 'the first command slot cannot be skipped');
+  a.offer();
   const b = await f.worker(second.id);
+  const saved = JSON.parse(await readFile(path.join(f.root, 'tasks', 'tasks.json'), 'utf8'));
+  assert.ok(saved.tasks.find(task => task.id === first.id).bitReadyProof);
   assert.equal(a.connected, true);
-  a.wait('old-owner-repeated');
-  await until(async () => (await f.service.get(first.id)).waiting?.id === 'old-owner-repeated');
+  a.offer();
+  assert.equal((await f.service.get(first.id, { internal:true })).commandSlot, 1);
   assert.equal((await f.service.get(third.id)).state, 'queued', 'a previously ready worker cannot release the new slot');
   await b.commitReady();
-  b.wait('second-operations');
+  b.offer();
   await f.worker(third.id);
   assert.equal(a.connected && b.connected, true);
 });
@@ -112,6 +113,16 @@ test('a failed startup quarantines only its own Profile and admits the next', as
   assert.equal(failed.cleanup.status, 'unconfirmed');
   assert.equal(held.state, 'error');
   assert.equal(held.lease.taskId, first.id);
+});
+
+test('a slow Bit detail lookup can finish without relaxing local PID checks', async () => {
+  const profileId = 'slow-detail';
+  const fetchImpl = async (url, { signal }) => {
+    if (url.pathname === '/browser/detail') await delay(1250, null, {signal});
+    const data = { '/browser/detail': { id:profileId }, '/browser/opened/ids': [], '/browser/pids': {} }[url.pathname];
+    return { ok:true, json:async () => ({ success:true, data }) };
+  };
+  assert.equal(await bitWindowInactive({ endpoint:'http://127.0.0.1:54445', profileId, fetchImpl }), true);
 });
 
 test('a read-only Bit recheck needs the exact external binding and independent absence signals', async () => {
@@ -156,8 +167,8 @@ test('dead, ready Bit Worker releases only after expiry and exact checks; job st
   const op = await ops.start({ profileId: f.bit[0].id });
   const worker = await f.worker(op.taskId);
   await worker.commitReady();
-  worker.wait('initial');
-  await until(async () => (await f.service.get(op.taskId)).state === 'waiting');
+  worker.offer();
+  await until(async () => (await f.service.get(op.taskId, { internal:true })).commandSlot === 1);
   worker.exit();
   const profile = () => f.profiles.get(f.bit[0].id);
   await until(async () => (await profile()).state === 'error');

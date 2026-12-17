@@ -2,7 +2,7 @@ import { createHash, createHmac } from 'node:crypto';
 import path from 'node:path';
 import { readFile } from 'node:fs/promises';
 
-export async function readManagerConfig(filePath) {
+export async function readManagerConfig(filePath, { optional = false } = {}) {
   for (let attempt = 0; ; attempt += 1) {
     try {
       const config = JSON.parse(await readFile(filePath, 'utf8'));
@@ -11,6 +11,9 @@ export async function readManagerConfig(filePath) {
       }
       return config;
     } catch (error) {
+      // Only a missing candidate on the first lookup means "not installed".
+      // A file that disappears during retries is still an error.
+      if (optional && attempt === 0 && error.code === 'ENOENT') return null;
       if (attempt === 3) throw error;
       // External tools sometimes rewrite the small config in place. Tolerate
       // the short truncate/write interval without treating it as lost identity.

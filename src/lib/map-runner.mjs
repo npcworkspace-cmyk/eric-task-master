@@ -2,6 +2,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { cleanInformationURL } from './agent-public-url.mjs';
 import { sameDocument } from './operations-actions.mjs';
 import { canonical } from './operations-contracts.mjs';
+import { completeSearch, verifiedRead } from './map-evidence.mjs';
 import { candidatesFor, lookAhead, only, publicText, validateMapPlan } from './map-plan.mjs';
 export { mapQueries, validateMapPlan } from './map-plan.mjs';
 
@@ -54,15 +55,8 @@ function checkReceipt(reply, source, gesture = false) {
 
 function checkSearch(reply) {
   const scene = sceneOf(reply);
-  const { search, matches } = scene;
-  // Entry probes may contain fewer ordinary scene items. Only the probe
-  // search window (probeContinuation) describes the candidate universe.
-  if (!Array.isArray(matches) || scene.pageId !== reply.pageId || scene.partialSearch !== false ||
-      search?.from !== 0 || !Number.isSafeInteger(search.total) || search.to !== search.total ||
-      scene.probeContinuation || !scene.items && scene.continuation || !Array.isArray(scene.blockers)) {
-    stop('INCOMPLETE_PROBE');
-  }
-  return matches;
+  if (!completeSearch(scene) || scene.pageId !== reply.pageId) stop('INCOMPLETE_PROBE');
+  return scene.matches;
 }
 
 function groupAt(reply, index) {
@@ -72,10 +66,9 @@ function groupAt(reply, index) {
 }
 
 function readEvidence(reply, before, step) {
-  const action = reply.result.actions[0], proof = reply.readProof;
+  const action = reply.result.actions[0];
   const text = action?.text?.trim();
-  if (proof?.outcome !== 'verified' || proof.actionId !== action?.actionId || !action.actionId ||
-      proof.origin !== new URL(before.url).origin || proof.pageId !== before.pageId || proof.pageVersion !== before.pageVersion ||
+  if (!verifiedRead(reply, action?.actionId) ||
       before.pageVersion !== reply.pageVersion || !publicText(text, 512) || action.textTruncated ||
       action.textContinuation || step.expect !== undefined && step.expect !== text) stop('READ_UNVERIFIED');
   return text;
@@ -126,7 +119,7 @@ function hintedCandidate(step, reply, hint) {
 export async function runMapPlan({ plan, initial, send, choice, startIndex = 0, map }) {
   const { steps } = validateMapPlan(plan);
   let latest = initial, index = startIndex, attempted = false;
-  let predictions = [];
+  let forecast;
   const verified = [];
   const finish = (status, details) => ({
     status, verified: status === 'verified', nextIndex: index, after: latest?.commandId,
@@ -145,33 +138,23 @@ export async function runMapPlan({ plan, initial, send, choice, startIndex = 0, 
     checkMap(map?.(), reply);
     return reply;
   };
-  const probe = async queries => {
-    const result = await issue('probe', { queries, includeBlockers: true, maxItems: 4 });
-    predictions = queries;
-    return result;
-  };
+  const probe = queries => issue('probe', { queries, includeBlockers: true, maxItems: 4 });
   const locate = async step => {
-    const resume = index === startIndex && choice;
-    const prior = latest;
-    const queries = lookAhead(steps, index);
-    let found;
-    if (!resume && !predictions.length) {
+    if (index === startIndex && choice) {
+      const pinned = choiceFrom(latest, step, choice.ref);
+      await probe(lookAhead(steps, index));
+      const live = choiceFrom(latest, step, choice.ref);
+      if (latest.pageVersion !== initial.pageVersion || canonical(pinned) !== canonical(live)) stop('STALE_CHOICE');
+      return live;
+    }
+    if (!forecast) {
       const hinted = hintedCandidate(step, latest, map?.()?.hint);
       if (hinted) return hinted;
     }
-    if (!resume && predictions[0] === step.target) {
-      found = candidatesFor(step, groupAt(latest, 0));
-    }
+    let found = forecast === step.target && candidatesFor(step, groupAt(latest, 0));
     if (!found || found.reason === 'INCOMPLETE_PROBE' || found.reason === 'TARGET_NOT_FOUND') {
-      await probe(queries);
-      if (resume && latest.pageVersion !== prior.pageVersion) stop('STALE_CHOICE');
+      await probe(lookAhead(steps, index));
       found = candidatesFor(step, groupAt(latest, 0));
-    }
-    if (resume) {
-      const pinned = choiceFrom(prior, step, choice.ref);
-      const live = choiceFrom(latest, step, choice.ref);
-      if (canonical(pinned) !== canonical(live)) stop('STALE_CHOICE');
-      return live;
     }
     if (found.choices) throw new ChoiceRequired(found.choices);
     if (!found.row) stop(found.reason);
@@ -191,7 +174,7 @@ export async function runMapPlan({ plan, initial, send, choice, startIndex = 0, 
       actions: [action], ...(expected && { verify: [expected] }),
       nextProbe: { queries }, timeoutMs: 6000
     });
-    predictions = queries;
+    forecast = queries[0];
     const { actions, verification, observation } = reply.result;
     if (observation?.stability?.state !== 'stable') stop('PAGE_UNSTABLE');
     checkSearch(reply);
@@ -207,13 +190,12 @@ export async function runMapPlan({ plan, initial, send, choice, startIndex = 0, 
     if (!Number.isSafeInteger(index) || index < 0 || index >= steps.length || index && !choice ||
         choice !== undefined && (!only(choice, ['ref', 'after']) || choice.after !== initial.commandId ||
           !/^r[0-9]+$/u.test(choice.ref))) stop('STALE_CHOICE');
-    if (choice) choiceFrom(initial, steps[index], choice.ref);
     // begin without a plan predicts words from the goal. An entry receipt
     // carries query indexes, not the terms: reuse only an actual exact hit.
     const scene = sceneOf(initial);
     if (!choice && initial.commandId === 'open-page' && scene.stability?.state === 'stable' && scene.matches &&
         groupAt(initial, 0).candidates.some(r => r.match === 'exact' && r.label === steps[index].target)) {
-      predictions = [steps[index].target];
+      forecast = steps[index].target;
     }
     for (; index < steps.length; index++) {
       attempted = false;
@@ -248,11 +230,14 @@ export async function runMapPlan({ plan, initial, send, choice, startIndex = 0, 
           const version = latest.pageVersion;
           await pause(40);
           await probe(queries);
-          const input = groupAt(latest, 0).candidates.find(item => item.ref === row.ref);
+          const inputs = candidatesFor(step, groupAt(latest, 0));
+          const input = inputs.row ?? (row.disambiguated ? inputs.rows?.find(item => item.ref === row.ref) : undefined);
           const option = candidatesFor(optionStep, groupAt(latest, 1)).row;
-          if (latest.pageVersion !== version || !input || !candidateStillMatches(step, input, row) ||
-              !option || offered.row.ref !== option.ref || !input.control.controls?.includes(option.ref) ||
-              !option.control.dependsOn?.includes(input.ref)) stop('OPTION_UNVERIFIED');
+          if (latest.pageVersion !== version || input?.ref !== row.ref || input.role !== row.role ||
+              input.context !== row.context || input.control.kind !== row.control.kind || input.control.expanded === false ||
+              !option || offered.row.ref !== option.ref || !Array.isArray(input.control.controls) ||
+              !input.control.controls.includes(option.ref) || !Array.isArray(option.control.dependsOn) ||
+              !option.control.dependsOn.includes(input.ref)) stop('OPTION_UNVERIFIED');
           const selected = { ...expected, value: step.option };
           await browse({ type: 'click', target: { ref: option.ref }, expected: selected }, next, {
             row: option, guards: [expected, { target: { ref: option.ref }, text: step.option }], change: true
@@ -272,10 +257,4 @@ export async function runMapPlan({ plan, initial, send, choice, startIndex = 0, 
     return finish('stopped', { reason, ...(attempted || reason === 'READ_BACK_NO_REPLAY' ||
       latest?.status === 'unknown' || latest?.result?.delivery?.doNotReplay ? { doNotReplay: true } : {}) });
   }
-}
-
-function candidateStillMatches(step, input, prior) {
-  return input.match === 'exact' && input.label === step.target && input.role === prior.role &&
-    !input.pointer && input.context === prior.context && input.control?.kind === prior.control.kind &&
-    input.control.expanded !== false;
 }

@@ -1,5 +1,13 @@
 import { redactSensitiveText } from './redaction.mjs';
 
+// Observation and post-action verification use the same evidence. Only the
+// caller can establish that a change followed a particular dispatch.
+export const sameOutcomePage = (sample, state) => !!sample && !!state.pageId && sample.pageId === state.pageId &&
+  sample.url === state.url && !!sample.document && sample.document === state.pageVersion?.split(':')[1];
+export const matchesOutcome = (sample, goal) => !sample?.reason && Array.isArray(sample?.checks) &&
+  sample.checks.length === goal.checks.length &&
+  goal.checks.every(({text}, i) => sample.checks[i]?.matched === true && sample.checks[i].text === text);
+
 function invalid() {
   throw Object.assign(new Error('Use a single-tab browse outcome with a stable id, HTTP(S) origin and 1–4 unique public CSS/text checks.'),
     { code: 'INVALID_OUTCOME', statusCode: 400 });

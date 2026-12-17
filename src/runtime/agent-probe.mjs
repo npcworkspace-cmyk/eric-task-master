@@ -1,4 +1,5 @@
 import { redactSensitiveText } from '../lib/redaction.mjs';
+import { labelKey as normalized } from '../lib/agent-public-url.mjs';
 
 // Probe is a read-only, single-window advisory search. Never turn an alias
 // into an exact selector, or promote these ranked previews as read evidence.
@@ -13,15 +14,15 @@ const aliases = [
 const regions = new Set(['main', 'navigation', 'banner', 'contentinfo', 'dialog', 'form', 'search', 'article', 'table', 'code']);
 const fields = new Set(['queries', 'regions', 'context', 'scope', 'includeBlockers', 'offset', 'maxItems', 'diagnostics']);
 
-const normalized = s => s.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ');
 export function checkContext(value) {
   if (value === undefined) return;
-  if (typeof value !== 'string' || !value.trim() || value.length > 80 ||
+  const key = typeof value === 'string' && value.length <= 80 && normalized(value);
+  if (!key ||
       /[<>@\p{Cc}\p{Cf}]|\[redacted\]/iu.test(value.normalize('NFKC')) || value.includes('…') || redactSensitiveText(value) !== value ||
-      redactSensitiveText(normalized(value)) !== normalized(value)) {
+      redactSensitiveText(key) !== key) {
     throw Object.assign(Error('Context must be one short, public, exact heading or sibling tab label'), { code:'INVALID_COMMAND', statusCode:400 });
   }
-  return normalized(value);
+  return key;
 }
 
 export function validateProbe(payload) {

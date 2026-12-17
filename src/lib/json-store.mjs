@@ -10,25 +10,37 @@ function wait(milliseconds) {
 
 export async function replaceFileWithRetry(source, destination, {
   replace = rename,
+  alreadyReplaced,
   delay = wait,
   // Antivirus and indexers can briefly retain a Windows sharing lock. Keep
   // replacement atomic and wait at most about 4.1 seconds before surfacing it.
   attempts = 20,
-  baseDelayMs = 25
+  baseDelayMs = 25,
+  maxDelayMs = 250
 } = {}) {
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
       await replace(source, destination);
       return;
     } catch (error) {
-      if (!TRANSIENT_REPLACE_CODES.has(error?.code) || attempt === attempts) throw error;
-      await delay(Math.min(250, baseDelayMs * (2 ** (attempt - 1))));
+      if (!TRANSIENT_REPLACE_CODES.has(error?.code)) throw error;
+      if (alreadyReplaced && await alreadyReplaced()) return;
+      if (attempt === attempts) throw error;
+      await delay(Math.min(maxDelayMs, baseDelayMs * (2 ** (attempt - 1))));
     }
   }
 }
 
 function clone(value) {
   return structuredClone(value);
+}
+
+function immutable(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const key of Object.keys(value)) immutable(value[key]);
+  }
+  return value;
 }
 
 function revision(stats) {
@@ -57,6 +69,8 @@ export class JsonStoreConflictError extends Error {
 }
 
 export class JsonStore {
+  static unchanged = Symbol('unchanged');
+
   #filePath;
   #defaults;
   #value;
@@ -80,6 +94,7 @@ export class JsonStore {
   }
 
   async init() {
+    if (this.#initialized) return;
     return this.#enqueue(async () => {
       if (this.#initialized) return;
       await mkdir(dirname(this.#filePath), { recursive: true, mode: 0o700 });
@@ -100,11 +115,17 @@ export class JsonStore {
     });
   }
 
-  async read() {
+  read() {
+    return this.project();
+  }
+
+  // Synchronous selectors see a read-only snapshot. Freeze once per revision;
+  // only copy the selected rows, never expose a mutable reference to the store.
+  async project(selector) {
     await this.init();
     return this.#enqueue(async () => {
       await this.#assertUnchanged();
-      return clone(this.#value);
+      return clone(selector ? selector(immutable(this.#value)) : this.#value);
     });
   }
 
@@ -126,17 +147,18 @@ export class JsonStore {
     });
   }
 
-  async update(updater) {
+  async update(updater, { returnValue = true } = {}) {
     if (typeof updater !== 'function') throw new TypeError('updater must be a function');
     await this.init();
     return this.#enqueue(async () => {
       await this.#assertUnchanged();
       const draft = clone(this.#value);
       const returned = await updater(draft);
+      if (returned === JsonStore.unchanged) return;
       const next = returned === undefined ? draft : returned;
       await this.#write(next);
       this.#value = clone(next);
-      return clone(next);
+      if (returnValue) return clone(next);
     });
   }
 

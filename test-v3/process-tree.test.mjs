@@ -3,12 +3,21 @@ import test from 'node:test';
 import { spawn, execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { promisify } from 'node:util';
-import { commandLineUsesProfile, probeChromeProfileUsage, terminatePosixProcessTree, terminateProcessTree } from '../src/lib/process-tree.mjs';
+import { commandLineUsesProfile, probeChromeProfileUsage, probeChromeProfiles, terminatePosixProcessTree, terminateProcessTree } from '../src/lib/process-tree.mjs';
 
 const ROOT_PID = 41001;
 const processRow = (pid, ppid, pgid = pid) => ({ pid, ppid, pgid, state: 'S', startedAt: `started-${pid}` });
 const ownedTree = () => [processRow(ROOT_PID, 900), processRow(41002, ROOT_PID),
   processRow(41003, 41002), processRow(99000, 900)];
+
+test('Windows inventory covers all roots in one query and never caches an inactive result', async () => {
+  const dirs = Array.from({ length: 100 }, (_, i) => 'C:\\Task Master\\p' + i);
+  let calls = 0;
+  const snapshots = ['', 'chrome.exe --USER-DATA-DIR="C:\\Task Master\\P99"', null];
+  const options = {platform:'win32', captureProcessList:async () => snapshots[calls++]};
+  for (const expected of ['inactive','active','unknown']) assert.equal(await probeChromeProfiles(dirs,options),expected);
+  assert.equal(calls,3);
+});
 
 test('Windows Profile query returns unknown on enumeration failure and never retries', async () => {
   const profile = 'C:\\Task Master\\profile_123';

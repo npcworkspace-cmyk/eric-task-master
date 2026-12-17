@@ -50,12 +50,24 @@ test('transfer highlights only an offered live label, cannot execute or resolve 
   assert.ok(!directoryCard(reworded,items,[h],{focus:'Rainfall'}).entries.some(e=>e.suggestion));
 });
 
+test('directory and related-question hints both reject private or warned links',()=>{
+  for (const patch of [{dataPrivate:true},{warned:true},{nameContinuation:true}]) {
+    const links = [{...item,...patch}];
+    assert.equal(hint(reworded,links),undefined);
+    assert.deepEqual(directoryCard(reworded,links).entries,[]);
+  }
+});
+
 test('proposed paths require terminal read; only full backend proof can accept reconstructed IDs',()=>{
   const c=(commandId,type)=>({commandId,status:'confirmed',envelope:{kind:'batch',payload:{actions:[
     {type,guardLink:true,effect:false,target:{role:'heading'}}]}}});
   const start=c('open-page','navigate'), click=c('click','click'), read=c('read','read');
   const actual=[start,click,c('drift','read'),read,c('click2','click'),c('second','read')];
   assert.deepEqual(inferReadPath(actual,'second'),['read','second']);
+  const unsafe=c('read','read');
+  unsafe.envelope.payload.actions[0].effect=true;
+  for(const invalid of [unsafe,{...read,envelope:null},{...read,envelope:{kind:'batch'}}])
+    assert.equal(inferReadPath([start,click,invalid],'read'),undefined);
   for(const bad of [[start,read],[start,click,click,read],[start,click,c('other','fill'),read],
     [start,click,{...read,status:'pending'}],[...actual,click]])
     assert.equal(inferReadPath(bad,'read'),undefined);

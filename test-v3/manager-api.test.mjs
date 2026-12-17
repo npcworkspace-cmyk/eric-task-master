@@ -21,6 +21,28 @@ async function json(url, { token, method = 'GET', body } = {}) {
   return { status: response.status, body: await response.json() };
 }
 
+test('only authenticated Agent requests boot one runtime, even on concurrent first use', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-agent-lazy-'));
+  let created = 0;
+  const manager = await createManager({ port: 0, dataDir: root, taskServiceFactory: async () => ({
+    setOperationDurableHandler(handler) { if (handler) created++; },
+    close: async () => {}
+  }) });
+  t.after(async () => { await manager.stop(); await removeTestTree(root); });
+  await manager.start();
+  const {managerToken: token} = JSON.parse(await readFile(path.join(root, 'config.json'), 'utf8'));
+  const route = manager.baseUrl + '/v1/operations';
+  assert.equal((await json(manager.baseUrl + '/v1/health')).status, 200);
+  assert.equal((await json(route)).status, 401);
+  assert.equal(manager.operationsService, undefined);
+  const responses = await Promise.all(Array.from({length:8}, () => json(route, {token})));
+  for (const { status, body } of responses) {
+    assert.equal(status, 200);
+    assert.deepEqual(body.operations, []);
+  }
+  assert.equal(created, 1);
+});
+
 test('Manager shutdown drains tasks then closes unfinished HTTP connections', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-manager-http-close-'));
   let taskCleanup = false;

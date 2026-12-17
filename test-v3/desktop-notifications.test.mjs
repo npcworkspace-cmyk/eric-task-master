@@ -53,6 +53,19 @@ function setup(extra = {}) {
   return { clock, sent, notifier };
 }
 
+test('a shorter wait deadline cancels reminders without retaining mutable task data', async () => {
+  const {clock,sent,notifier}=setup();
+  const current=task();
+  notifier.observeTask(current);
+  current.name='MUTATED NAME';
+  await flush();
+  assert.doesNotMatch(sent[0].body,/MUTATED NAME/);
+  notifier.observeTask({...current,waiting:{...current.waiting,pauseAt:new Date(BASE).toISOString()}});
+  await clock.advance(60_000);
+  assert.equal(sent.length,1);
+  assert.equal(clock.timers.size,0);
+});
+
 test('verification sends immediately and every 30 seconds, exactly 40 times before 20 minutes', async () => {
   const { clock, sent, notifier } = setup();
   const current = task();

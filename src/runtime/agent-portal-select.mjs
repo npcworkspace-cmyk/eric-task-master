@@ -24,22 +24,21 @@ function snapshotPopupTrigger(trigger, expectedName) {
   const normalize = (value) => typeof value === 'string' ? value.replace(/\s+/gu, ' ').trim() : '';
   const idsOf = (node, attr) => (node.getAttribute(attr) || '').trim().split(/\s+/u).filter(Boolean);
   const relations = () => [...new Set([...idsOf(trigger, 'aria-controls'), ...idsOf(trigger, 'aria-owns')])];
-  const inRoots = (selector) => [...new Set([...doc.querySelectorAll(selector),
-    ...(triggerRoot === doc ? [] : triggerRoot.querySelectorAll(selector))])];
-  const ancestors = function* (element) {
-    for (let node = element; node; node = node.parentElement || node.getRootNode().host) yield node;
-  };
-  const painted = (element) => {
+  // document.querySelectorAll never crosses into a shadow root, so these
+  // scopes are disjoint. A fresh walk is required after each trusted input.
+  const inRoots = selector => triggerRoot === doc ? [...doc.querySelectorAll(selector)] :
+    [...doc.querySelectorAll(selector), ...triggerRoot.querySelectorAll(selector)];
+  const displayed = (element, checkPrivate) => {
     if (!element.isConnected || !element.getClientRects().length) return false;
-    const ownStyle = doc.defaultView.getComputedStyle(element);
-    if (ownStyle.visibility !== 'visible') return false;
-    for (const node of ancestors(element)) if (Number(doc.defaultView.getComputedStyle(node).opacity) === 0) return false;
+    for (let node = element; node; node = node.parentElement || node.getRootNode().host) {
+      if (checkPrivate && node.matches(privateSelector)) return false;
+      const style = doc.defaultView.getComputedStyle(node);
+      if ((node === element && style.visibility !== 'visible') || Number(style.opacity) === 0) return false;
+    }
     return true;
   };
-  const visible = (element) => {
-    for (const node of ancestors(element)) if (node.matches(privateSelector)) return false;
-    return painted(element);
-  };
+  const visible = node => displayed(node, true);
+  const painted = node => displayed(node, false);
   const enabled = (element) => !element.closest(':disabled,[aria-disabled="true"]');
   const linked = (ids) => {
     const matches = [];
@@ -102,13 +101,16 @@ function snapshotPopupTrigger(trigger, expectedName) {
     if (!opened.length) return 'PORTAL_NOT_FOUND';
     const popup = opened[0], options = popup.querySelectorAll(optionSelector);
     if (options.length > 500) return 'PORTAL_SCAN_LIMIT';
-    const matches = [...options].filter((option) => {
+    let match;
+    const wrapper = related && !popup.matches(popupSelector);
+    for (const option of options) {
       const nearest = option.closest(popupSelector);
-      return (nearest === popup || (related && !popup.matches(popupSelector) && (!nearest || popup.contains(nearest)))) &&
-        visible(option) && nameOf(option) === expectedName;
-    });
-    if (matches.length > 1) return 'PORTAL_OPTION_AMBIGUOUS';
-    return matches.length === 1 && enabled(matches[0]) ? matches[0] : 'PORTAL_OPTION_NOT_FOUND';
+      if (nearest !== popup && !(wrapper && (!nearest || popup.contains(nearest)))) continue;
+      if (!visible(option) || nameOf(option) !== expectedName) continue;
+      if (match) return 'PORTAL_OPTION_AMBIGUOUS';
+      match = option;
+    }
+    return match && enabled(match) ? match : 'PORTAL_OPTION_NOT_FOUND';
   };
   return { rejection, pick, cleanup };
 }

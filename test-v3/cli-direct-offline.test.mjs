@@ -19,6 +19,7 @@ async function fixture(t, offline = true) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-direct-'));
   t.after(() => removeTestTree(root));
   const exclude = new Set(['manager', 'manager-lock', 'state-upgrade', 'runtime-identity',
+    'map-plan', 'map-runner', 'map-service', 'agent-intent', 'agent-explore', 'plan-cli',
     ...(offline ? ['state-directory', 'manager-state', 'process-tree', 'json-store'] : [])]);
   await cp(source, path.join(root, 'src'), {
     recursive: true, filter: file => !exclude.has(path.basename(file, '.mjs'))

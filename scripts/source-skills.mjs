@@ -13,8 +13,28 @@ const official = new Map([
   ['ba4f0f4b212bdfb7828401bc2d8c8b1dee3ee1852f530631c0ca58552c4a9c3d', '4.2.1'],
   ['cfd5c428c17c06bf68c8ef47cbd6256aa06f96a1f902ca65a6984b34e4480883', '5.0.0'],
   ['685c93b2f5f09ef723dba2bf5a4aa710e0696eed4588be6388c385fcab4d5cf5', '5.1.0'],
-  ['cce8d57ff610f13513cfee23b06c0a8ddda3862c35e10d101734eda26c2b7746', '6.0.0']
+  ['cce8d57ff610f13513cfee23b06c0a8ddda3862c35e10d101734eda26c2b7746', '6.0.0'],
+  ['0da9aba0ef2eaea26140acaacc7cab92a8ef2b5dca4c98cc65a9e0a630b1cdda', '7.0.0']
 ]);
+
+// User-level locations only. A settings file's presence can identify a host
+// before its first Skill. Never read settings or walk projects and backups.
+const hosts = [
+  ['Codex', '.codex', 'config.toml'],
+  ['Antigravity', '.gemini/config'],
+  ['Antigravity', '.gemini/antigravity'],
+  ['Claude Code', '.claude', 'settings.json'],
+  ['DeepSeek Harness', '.dsh', 'settings.yaml'],
+  ['WorkBuddy', '.workbuddy-ai', 'settings.json'],
+  ['WorkBuddy', '.workbuddy', 'settings.json'],
+  ['Hermes', '.hermes', 'config.yaml'],
+  ['Pi', '.pi/agent', 'settings.json'],
+  ['Shared Agents', '.agents'],
+  ['Gemini CLI', '.gemini', 'settings.json'],
+  ['GitHub Copilot', '.copilot', 'config.json'],
+  ['Cursor', '.cursor'],
+  ['OpenCode', '.config/opencode', 'opencode.json']
+];
 
 const optional = async file => lstat(file).catch(e => { if (e.code !== 'ENOENT') throw e; });
 const same = (a, b) => path.relative(a, b) === '';
@@ -48,7 +68,8 @@ async function readSkill(dir) {
   return { rows, digest: digest.digest('hex') };
 }
 
-export async function planSkills({ root, parent, upgrade, sync, home = homedir(), discover = true }) {
+export async function planSkills({ root, parent, mode = 'auto', home = homedir() }) {
+  if (!['auto', 'existing', 'only'].includes(mode)) throw new Error('Invalid Skill sync mode');
   const source = path.join(root, 'skills', name);
   const candidate = await readSkill(source);
   if (candidate?.rows.size !== files.length) throw new Error('Missing source Skill files');
@@ -56,40 +77,57 @@ export async function planSkills({ root, parent, upgrade, sync, home = homedir()
     throw new Error('--skill-dir requires an absolute Agent skills parent, not the Skill folder');
   }
   const plans = [], skills = [];
-  const assess = async (base, explicit) => {
+  const assess = async (base, agent) => {
     const target = path.join(base, name);
-    if (!explicit && !await optional(target)) return;
     if (inside(root, target)) throw new Error('Select an Agent skills directory outside the checkout');
     let ancestor = base;
-    while (!await optional(ancestor)) {
+    let entry;
+    while (!(entry = await optional(ancestor))) {
       const next = path.dirname(ancestor);
       if (next === ancestor) throw new Error('Invalid Skill location');
       ancestor = next;
     }
     if (!same(ancestor, await realpath(ancestor))) throw new Error('Linked Skill parent');
+    if (!entry.isDirectory()) throw new Error('Invalid Skill parent');
     const prior = await readSkill(target);
     if (prior?.digest === candidate.digest) {
-      skills.push({ target, action: 'current' });
+      skills.push({ agent, target, action: 'current' });
       return;
     }
     const previousVersion = official.get(prior?.digest);
     if (prior && !previousVersion) throw new Error('Unknown or locally edited Skill');
-    if (prior && !(sync || (explicit && upgrade))) {
-      if (explicit) throw new Error('Existing Skill requires explicit --sync-existing-skills or --upgrade');
-      skills.push({ target, action: 'available', previousVersion });
-      return;
-    }
-    if (!explicit && !prior) return;
-    const receipt = { target, action: 'pending', previousVersion };
+    const receipt = { agent, target, action: 'pending', previousVersion };
     skills.push(receipt);
-    plans.push({ target, base, receipt, prior });
+    plans.push({ target, base, ancestor, receipt, prior });
   };
-  if (parent) await assess(path.resolve(parent), true);
-  if (discover) for (const rel of ['.codex/skills', '.gemini/config/skills', '.claude/skills', '.agents/skills', '.workbuddy/skills', '.hermes/skills']) {
-    const base = path.join(home, rel);
+  if (parent) {
+    const match = hosts.find(([, dir]) => same(parent, path.join(home, dir, 'skills')));
+    await assess(path.resolve(parent), match?.[0] ?? 'Explicit');
+  }
+  const missing = new Map();
+  if (mode !== 'only') for (const [agent, dir, marker] of hosts) {
+    const base = path.join(home, dir, 'skills');
     if (parent && same(parent, base)) continue;
-    try { await assess(base, false); }
-    catch (e) { skills.push({ target: path.join(base, name), action: 'skipped', reason: e.code || e.message }); }
+    const target = path.join(base, name);
+    try {
+      if (await optional(target)) await assess(base, agent);
+      else if (mode === 'auto' && !missing.has(agent) &&
+          (await optional(base) || marker && (await optional(path.join(home, dir, marker)))?.isFile())) {
+        missing.set(agent, base);
+      }
+    } catch (e) { skills.push({ agent, target, action: 'skipped', reason: e.code || e.message }); }
+  }
+  // Evaluate existing copies first, including legacy locations and custom edits.
+  for (const [agent, base] of missing) {
+    if (skills.some(s => s.agent === agent)) continue;
+    // Gemini gives the shared path precedence, even over a locally edited Skill.
+    if (agent === 'Shared Agents' && skills.some(s => s.agent === 'Gemini CLI' && s.action === 'skipped')) {
+      skills.push({ agent, target: path.join(base, name), action: 'skipped', reason: 'Would shadow a protected Gemini CLI Skill' });
+      continue;
+    }
+    if (['Gemini CLI', 'GitHub Copilot'].includes(agent) && skills.some(s => s.agent === 'Shared Agents')) continue;
+    try { await assess(base, agent); }
+    catch (e) { skills.push({ agent, target: path.join(base, name), action: 'skipped', reason: e.code || e.message }); }
   }
   const check = async plan => {
     if (!same(plan.base, await realpath(plan.base)) || (await readSkill(plan.target))?.digest !== plan.prior?.digest) {
@@ -110,6 +148,7 @@ export async function planSkills({ root, parent, upgrade, sync, home = homedir()
       if (prepared) return;
       try {
         for (const plan of plans) {
+          if (!same(plan.ancestor, await realpath(plan.ancestor))) throw new Error('Skill parent changed during deployment');
           await mkdir(plan.base, { recursive: true });
           await check(plan);
           plan.stage = await mkdtemp(path.join(plan.base, '.etm-stage-'));

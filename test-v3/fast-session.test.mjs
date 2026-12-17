@@ -49,6 +49,112 @@ function profileHarness(t, options) {
   return h;
 }
 
+test('read tools authorize each side of a page read exactly once', async t => {
+  for (const profile of [true, false]) {
+    const h = profile ? profileHarness(t) : harness();
+    if (!profile) t.after(() => h.session.dispose());
+    let pages, identities;
+    const { meta, identity } = h.browser;
+    h.browser.meta = () => { pages++; return meta(); };
+    h.browser.identity = () => { identities++; return identity(); };
+    h.browser.probe = () => h.browser.observe();
+    for (const [kind, payload] of [['observe', {}], ['find', { role: 'button' }], ['probe', { queries: ['Save'] }],
+      ['wait', { condition: { target: { selector:'#status' }, text:'ready' } }]]) {
+      pages = identities = 0;
+      const before = h.records.length;
+      const reply = await h.session.execute(h.command(kind, payload));
+      assert.equal(reply.status, 'confirmed', kind + ': ' + reply.reason);
+      const approvals = h.records.slice(before).filter(r => r.type === 'authorize').length;
+      assert.deepEqual([pages, identities, approvals], profile ? [2, 0, 2] : [2, 2, 4], kind);
+    }
+  }
+});
+
+test('a decision event or find cannot hand back a different SPA address as the observed scene', async t => {
+  const h = profileHarness(t, { durable(type, payload) {
+    if (type === 'event' && payload.type === 'decision.required') h.state.url += '/other';
+  } });
+  const result = await h.session.execute(h.command('observe', { requestDecision: { summary:'review' } }));
+  assert.equal(result.reason, 'STALE_OBSERVATION');
+  const original = h.browser.observe;
+  h.browser.observe = async () => {
+    const scene = await original();
+    h.state.url += '/new';
+    return scene;
+  };
+  assert.equal((await h.session.execute(h.command('find', { role:'button' }))).reason, 'STALE_OBSERVATION');
+});
+
+test('a delayed wait reauthorizes before polling the next document', async t => {
+  let polls = 0;
+  const h = profileHarness(t, { browser: {
+    condition: async () => ++polls > 1,
+    waitForChange: async () => { h.runtime.input.authorization.revokedAt = new Date().toISOString(); }
+  } });
+  const reply = await h.session.execute(h.command('wait', {
+    condition: { target: { selector:'#ready' }, state:'visible' }, pollMs:25
+  }));
+  assert.equal(reply.reason, 'AUTHORIZATION_EXPIRED');
+  assert.equal(polls, 1);
+});
+
+test('a malformed expiry at action authorization never dispatches the action', async t => {
+  const h = profileHarness(t, { authorize(request) {
+    if (request.primitive) h.runtime.input.authorization.expiresAt = 'not-a-date';
+  } });
+  await h.session.execute(h.command('observe', {}));
+  const reply = await h.session.execute(h.batch());
+  assert.equal(reply.reason, 'AUTHORIZATION_EXPIRED');
+  assert.deepEqual(h.effects, []);
+});
+
+test('a completed verification cannot release a later manual pause', async t => {
+  const h = profileHarness(t);
+  h.state.pageVersion = '1:doc:0';
+  const request = await h.session.execute(h.command('verification-request', {}));
+  const payload = { requestId: request.result.requestId, userConfirmed: true, reason: 'manual review complete' };
+  const result = await h.session.execute(h.command('verification-handback', payload));
+  assert.equal(result.result.ready, true);
+  assert.equal(h.session.automationPaused, false);
+  h.control({ action: 'pause' });
+  for (const kind of ['verification-wait', 'verification-handback']) {
+    await h.session.execute(h.command(kind, payload));
+    assert.equal(h.session.automationPaused, true);
+  }
+  assert.equal(h.records.filter(r => r.type === 'verification' && r.payload.phase === 'handback').length, 1);
+});
+
+test('a human-only verification wait wakes on expiry and leaves the page locked', async t => {
+  const h = profileHarness(t);
+  const request = await h.session.execute(h.command('verification-request', { timeoutMs:50 }));
+  assert.equal(request.status, 'confirmed');
+  const reply = await h.session.execute(h.command('verification-wait', {
+    requestId: request.result.requestId, timeoutMs:500
+  }));
+  assert.equal(reply.result.state, 'timed-out');
+  assert.equal(reply.result.locked, true);
+  assert.equal(h.session.automationPaused, true);
+});
+
+test('the page lease covers the terminal result ACK even before a lost commit is reported', async t => {
+  const pending = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const h = profileHarness(t, { durable(type, payload) {
+    if (type === 'command-result' && payload.commandId === 'first') {
+      pending.resolve();
+      return release.promise;
+    }
+  } });
+  const first = h.session.execute(h.command('observe', {}, { commandId: 'first' }));
+  await pending.promise;
+  const second = h.session.execute(h.command('observe', {}));
+  release.reject(new Error('lost ACK'));
+  const [a, b] = await Promise.allSettled([first, second]);
+  assert.equal(a.reason?.code, 'COMMAND_RESULT_UNKNOWN');
+  assert.equal(b.reason?.code, 'PAGE_BUSY');
+  assert.equal(h.records.filter(r => r.type === 'command-result').length, 1);
+});
+
 test('browse is explicit, idempotent and cannot silently reclassify normal or guarded actions', async t => {
   const h = harness(); t.after(() => h.session.dispose());
   const click = { type: 'click', target: { ref: 'r1' } };
@@ -600,6 +706,19 @@ test('no observation, stale references and changed authorization cannot mutate',
   await h.session.dispose();
 });
 
+test('failed readback of an unrelated action cannot clear a pending effect', async t => {
+  const h = harness();
+  t.after(() => h.session.dispose());
+  await h.session.execute(h.command('observe', {}));
+  const verify = [{ target: { selector: '#proof' }, text: 'fail' }];
+  assert.equal((await h.session.execute(h.batch({ verify }))).status, 'unknown');
+  const actions = [{ type: 'read', target: { selector: '#other' } }];
+  assert.equal((await h.session.execute(h.batch({ actions, verify }))).reason, 'RESULT_UNVERIFIED');
+  assert.equal(h.session.unresolved, true);
+  assert.equal((await h.session.execute(h.batch())).reason, 'RECONCILE_REQUIRED');
+  assert.deepEqual(h.effects, ['a1']);
+});
+
 test('failed final verification becomes unknown and blocks retry until reconciliation', async () => {
   const h = harness();
   await h.session.execute(h.command('observe', {}));
@@ -663,13 +782,21 @@ test('local wait times out and quiet watchers produce no main-Agent event', asyn
   await h.session.dispose();
 });
 
-test('run loop resumes commands on the same runtime without re-launching', async () => {
+test('run loop accepts commands on the same runtime without re-launching', async () => {
   const h = harness();
   await h.session.dispose();
-  const values = [h.command('observe', {}), h.command('control', { action: 'stop' })];
-  h.runtime.wait = async (value) => { assert.equal(value.reason, 'operations-command'); return values.shift(); };
+  const controller = new AbortController();
+  h.runtime.signal = controller.signal;
+  const values = [h.command('observe', {}), h.command('observe', {}, {commandId:'second'})];
+  h.runtime.nextCommand = async () => values.shift();
+  const commit = h.runtime.durable;
+  h.runtime.durable = async (type, payload) => {
+    const result = await commit(type, payload);
+    if (type === 'command-result' && payload.commandId === 'second') controller.abort();
+    return result;
+  };
   assert.equal((await runFastSession(h.runtime)).status, 'stopped');
-  assert.ok(h.records.some((r) => r.type === 'command-result'));
+  assert.equal(h.records.filter(r => r.type === 'command-result').length, 2);
 });
 
 for (const mismatch of ['origin']) {

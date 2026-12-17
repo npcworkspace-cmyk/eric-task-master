@@ -1,152 +1,60 @@
 <p align="center">
-  <img src="docs/assets/task-master-banner.png" alt="Eric Task Master" width="100%">
+  <img src="docs/assets/task-master-banner.png" alt="NPC 核子力开发的 Eric 任务大师" width="100%">
 </p>
 
-# Eric Task Master · 任务大师
+# Eric 任务大师
 
-**Agent 负责判断，任务大师是它在浏览器里的眼睛和手。** 告诉 Agent 目标和限制，它就能在本机 Chrome 或指定的比特 Profile 里查看页面、操作控件、核对结果。无需打开面板，也不用先选实时或脚本模式。
+**让你的 AI 助手看得懂网页，也能动手把事做完。**
 
-[English](README.md) · 简体中文 · [源码部署](docs/SOURCE-DEPLOY.md) · [交互与采集指南](docs/AGENT-RUNTIME.md) · [Agent Skill](skills/eric-task-master/SKILL.md) · [Skill 社区](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill/blob/main/README.zh-CN.md) · **[NPC 官网 ↗](https://www.npctech.site/)**
+Eric 任务大师由 **NPC 核子力文化科技（Nuclear Power Creative）** 开发，是一款在你电脑上运行的浏览器工具。你用自然语言交代任务，桌面 Agent 就能打开网页、找按钮、填表、采集数据，再核对结果。日常使用不用写脚本，也不用先选什么模式。
 
-## 直接把这句话发给 Agent
+[English](README.md) · [怎么安装](#怎么安装) · [能做什么](#能做什么) · [NPC 官网](https://www.npctech.site/) · [访问媒介桥](https://npcpressbridge.com/)
 
-> 请从 https://github.com/npcworkspace-cmyk/eric-task-master 的 main 分支按 docs/SOURCE-DEPLOY.md 用纯源码部署 Eric 任务大师，给当前 Agent 安装同一提交的 Skill，验收后告诉我提交号和启动器路径。不下载 Release，不打包，保留现有任务和 Profile。
+## 认识 NPC 核子力和媒介桥
 
-适用于能运行本机命令并读取 JSON 的桌面 Agent，如 Codex、Antigravity、Claude Code、WorkBuddy、Hermes 和 Pi。需要仓库读取权限、Git、Node.js 22+（内置 WebSocket）、npm 和稳定版 Google Chrome。使用比特桥接还需启用比特本机 API。需要替换旧版时，请明确说「升级」；仅安装 Skill 不会切换运行中的后台。
-
-## 一个浏览器会话，四条常用命令
-
-**[7.0 更新要点](CHANGELOG.md)** · 打开页面就能看到可用控件。几个字段可以一起读，确定的操作可以在一条 `do` 里完成。长任务能复用连接，批采也能沿用当前会话。已有脚本照常运行，见[可直接跑的离线 .mjs 样例](skills/eric-task-master/references/scripts.md)。
-
-把 URL 换成获准访问的网址，OP_ID 换成 `open` 返回的 `id`，REF 换成当前 `items` 里的元素编号 `ref`。只有缺少信息或页面发生变化时，才需要 `see`。
-
-```sh
-taskmaster open URL
-taskmaster do OP_ID read REF
-taskmaster see OP_ID find "价格"
-taskmaster close OP_ID
-```
-
-查看 `state`，再核对 `result.actions` 里的文字。**`ready` 只表示能继续，不代表目标已完成。** 用 `taskmaster do OP_ID read r2 r4` 一次最多读 16 个字段。断线后用 `taskmaster see OP_ID receipt COMMAND_ID` 查原回执，不重复点击。
-
-**一次发完「填筛选词 → 点筛选 → 读新结果」。** 假设当前页的本地筛选框是 `r3`、按钮是 `r5`、可见的结果数量是 `r7`。先换成实际编号；找不到控件时，可用 `taskmaster see OP_ID probe 筛选 结果` 缩小范围。
-
-```sh
-echo '[["fill","r3","Desk"],["click","r5"],["read","r7","changed"]]' | taskmaster do OP_ID --input -
-```
-
-任务大师在点击前读取旧值，等同一节点的文字变化并稳定后返回。Agent 核对文字是否符合目标。若新旧数量可能相同，改验具体商品。一次可发 1–16 步已核实、可撤销的公开页面操作。结果不明就停下检查，不整组重跑。授权同意、提交和其他写入需要单独授权及受保护指令。同一会话可连续探索和批量读取，详见 `taskmaster do --help` 或[操作指南](docs/AGENT-RUNTIME.md)。
-
-[Site Operation Map（站点操作地图）](docs/SITE-OPERATION-MAP.md) 记录已访问的页面状态、控件依赖和变化，需要时用 `ops map` 查看。跨任务学习默认关闭。历史提示和点击回执都不能替代结果核验。
-
-**同一台电脑，只装一次。** 新 Agent 可以单独补 Skill，不必停任务或重启后台。明确要求升级时，任务大师从 GitHub `main` 获取新源码，先在独立 Chrome 里验证实时操作和批采，空闲时再切换。每一步有耗时，迁移有进度，旧数据保留。
-
-**你继续打字，Agent 在后台操作。** 本机 Chrome 的实时任务和批采默认不显示桌面窗口，网页输入和弹窗留在浏览器里。需要亲手登录或接管时，先告诉 Agent「这次显示窗口」。Windows 手动打开 Profile 时默认最小化到任务栏，点开才接管。比特由官方客户端开窗，任务使用后台标签，不能承诺第三方窗口永远不抢焦点。[窗口与接管说明](docs/AGENT-RUNTIME.md#window-focus)
-
-**例如：「从这家商店的首页找到折叠桌，列出所有缺货款的名称、颜色和商品链接。只查看，不改库存。」**
-
-| 遇到的情况 | 任务大师和 Agent 怎么处理 |
+| [**媒介桥 Press Bridge｜全球媒体自助发稿**](https://npcpressbridge.com/) | [**NPC 核子力｜全球公关与品牌传播**](https://www.npctech.site/) |
 | --- | --- |
-| 不知道从哪里进入 | **公开网页探索**：在本机 Chrome 上，Agent 可以从首页和问题出发，根据当前目录挑选入口。返回的正文片段带有来源，Agent 可核对答案是否对应所问的商品。 |
-| 筛选器被遮住，或者多行都有「详情」 | **实时交互**：先检查遮挡、弹窗和目标所在行，再操作。支持授权范围内的跨域框架、Shadow DOM、浮层下拉框和虚拟表格。页面变了就重新定位。 |
-| 点完以后页面迟迟没反应 | **结果核验**：可预先指定要出现的商品名和库存状态，再从对应区域读回。点击回执只说明执行情况；如果无法确认是否生效，先检查现场，不盲目重发。 |
-| 几十个商品页结构相同 | **同一会话批采**：先实时核实样本，再分批只读采集，每批 1–40 个已知页面。读到空值时保留进度，回原标签核实字段，只补剩余页。 |
-| 下周还要查，网站又换了菜单 | **Site Skill 自进化**：按需开启私有学习，审核 1–3 次点击的同源路线。能比较已验证路径、试验更短入口，或只修复改名的一步。下次仍要核对当前页面，失效的路线可以撤回。 |
-| 多个 Agent 同时工作 | **多 Profile 与比特桥接**：不同 Profile 可并行，同一 Profile 同时只允许一个任务写入。比特通过官方本机 API 打开指定的空闲环境，不改代理或指纹；停止时先清理任务标签，只关闭能确认归属且没有外来标签的窗口。 |
+| 给品牌和代理商用的媒体采购与发布平台。按市场、语种找媒体，比较合作选项，整理提案、跟进发稿和交付。不用在多份表格和聊天记录里来回找信息。 | 我们是一支做过甲方操盘的公关与品牌团队。帮助品牌做全球公关、创作者合作、搜索与 AI 可见度，以及本土线下活动。官网有服务介绍和实际案例。 |
 
-长任务可以用 `open URL --stream` 或 `do OP_ID --stream` 复用 CLI 进程，每行发一条 JSON，收到回执再继续。断开管道不会结束浏览器会话。[命令参考](docs/AGENT-RUNTIME.md#getting-started)
+[去媒介桥找媒体 →](https://npcpressbridge.com/) · [上 NPC 官网认识团队、查看案例 →](https://www.npctech.site/)
 
-[公开网页探索](docs/AGENT-RUNTIME.md#fast-public-exploration) · [Site Skill 审核与回滚](docs/AGENT-RUNTIME.md#site-skills) · [比特窗口归属](docs/AGENT-RUNTIME.md#bitbrowser-window-ownership) · [长任务诊断](docs/AGENT-RUNTIME.md#long-sessions)
+## 能做什么
 
-## 从源码部署
+- **找资料、查网页。** 让 Agent 找到售后条款、对比几款商品，或者从一个陌生网站找出你需要的信息，并把原始链接给你。
+- **批量采集。** 先核对一页样本，再读剩下的页面。商品价格、文章标题、目录字段都可以采；已有链接和明确字段时，一批可处理最多 40 页。中途哪页读不到，已核对的数据会保留，也能查到从哪一页接着做。
+- **操作复杂页面。** 点菜单、筛选、切标签、处理弹窗或填表。比如：「把这些字段填好，停在提交前，让我最后看一眼。」执行后还能让 Agent 检查结果，不只告诉你“点过了”。
+- **长任务和多人并行。** 不同浏览器 Profile 可以同时干活。中断后先查最后确认的一步，结果不明的动作不会自动重做。
 
-**先检查 Manager，缺少时才安装。** 有兼容的运行环境时，保留原有数据，只给新 Agent 安装或更新 Skill。若找不到已运行的 Manager 对应的启动器，或数据位置有冲突，先报告，不重装、不迁移、不重建 Profile。详细步骤见[源码部署指南](docs/SOURCE-DEPLOY.md)。
+支持**本机 Chrome** 和**指定的比特浏览器 Profile**。接入比特只需要它的本地 API，不改代理和指纹；任务结束时只关确认归自己管理的窗口，不动你原本开着的窗口。
 
-在可信的源码根目录里运行。首次安装从 `main` 克隆到独立的长期目录；已有 5.1 或更高版本时直接使用当前启动器所在的源码。把示例路径换成当前 Agent 的 **skills 父目录**。
+## 怎么安装
+
+**准备好这几样：**能运行本机命令的桌面 Agent（例如 Codex、Antigravity、Claude Code、WorkBuddy）、本仓库的访问权限、Git、Node.js 22 或更新版本（含 npm），以及 Google Chrome。想用比特再开启它的本地 API。支持 Windows、macOS 和 Linux。
+
+**最简单的办法：把下面这段话发给你的桌面 Agent。**
+
+> 帮我在这台电脑安装 Eric 任务大师。用 [npcworkspace-cmyk/eric-task-master](https://github.com/npcworkspace-cmyk/eric-task-master) 的最新 `main` 源码，按 [docs/SOURCE-DEPLOY.md](docs/SOURCE-DEPLOY.md) 安装，为检测到的受支持 Agent 更新任务大师 Skill，然后做一次安装自检。告诉我装的是哪个提交、怎么启动。保留原有的浏览器 Profile 和正在跑的任务。
+
+**直接从源码安装，不用下载安装包，也不用自己打包。** 第一次安装也可以自己打开终端，依次运行：
 
 ```sh
-node scripts/bootstrap.mjs --skill-dir "/absolute/path/to/skills"
+git clone --depth 1 --branch main https://github.com/npcworkspace-cmyk/eric-task-master.git
+cd eric-task-master
+node scripts/bootstrap.mjs
 ```
 
-- **同机加 Agent**：追加 `--skill-only`，只装 Skill，不启动或替换后台。
-- **明确升级最新版**：追加 `--latest --upgrade`。获准同步其他已安装的官方 Skill 时再加 `--sync-existing-skills`。自定义内容不会被覆盖。
-- **排错和验收**：用返回的绝对启动器执行 `taskmaster doctor --json` 只读检查，或 `taskmaster smoke --json` 做独立本地自检。普通任务不需要先执行它们。
+安装检查和升级见[源码安装指南](docs/SOURCE-DEPLOY.md)。电脑上已经装过？只更新 Skill 不会替换正在跑的程序；要升级，就让 Agent 在当前任务做完后切换。
 
-**首次使用**：已有默认 Profile 就继续用。否则可用 `taskmaster panel` 创建或选择默认 Profile。需要登录时，由用户在该 Profile 的原生 Chrome 窗口中完成登录并关闭窗口。看到 `Recovered profile_<id>` 时先核对身份，参见[状态恢复说明](docs/STATE-BACKUP-RECOVERY.md)。
+## 安装好，先试一件事
 
-## 发挥你的想象力
+不用背命令，给 Agent 一个网址和一个清楚的目标。例如：
 
-**NPC 核子力文化科技**：甲方操盘手出身的全球公关与品牌团队，也是媒体资源平台「媒介桥」和 AI 工具「任务大师」的打造者。
+> 打开这个商品目录，整理 100 元以内的商品名称、标价和链接。先核对一页样本。不下单，也不要提交任何表单。
 
-[了解 NPC ↗](https://www.npctech.site/) · [媒介桥 · media.npctech.site ↗](https://media.npctech.site/)
+喜欢用命令行的话，记住四个词就行：`open` 打开、`do` 操作、`see` 查看、`close` 收尾。已有脚本也可以继续用，没必要为每个新任务写一个脚本。
 
-| 告诉 Agent | 建议做法 |
-| --- | --- |
-| 「打开这份目录，找到售后条款并标明出处。」 | 从当前页面的链接中选择入口，读取对应章节，保留来源网址。 |
-| 「采集这些商品页，每页的型号和价格都要能复核。」 | 优先使用获准的原生导出。否则先核对样本，再用同一会话的 `do OP_ID --input '@pages.json'` 读取剩余页面。 |
-| 「接下来三天，每天看一次这几页有没有变化。」 | `ops queue-create` 安排有限次数的只读任务。后台保留各次结果，Agent 再进行比对。 |
-| 「接着上次没做完的任务。」 | `ops handoff` 查找现场，核对目标、Profile 和最后回执后再决定下一步。 |
+[Agent 使用说明](skills/eric-task-master/SKILL.md) · [网页操作与批采指南](docs/AGENT-RUNTIME.md) · [脚本示例](skills/eric-task-master/references/scripts.md) · [现成工作流与 Skill](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill/blob/main/README.zh-CN.md)
 
-## 工作方式
+**你定目标，Agent 做判断，任务大师负责看网页和动手。** 工具在本机运行。发帖、提交表单、付款等操作需要明确授权；只运行你信任的 Agent 和脚本。脚本以你的本机用户权限运行，不是隔离沙箱。
 
-```text
-自然语言目标 + Skill
-        ↓
-桌面 Agent → taskmaster CLI → 本机 Manager → Worker → Chrome / 比特 Profile
-                                   ├── 进度、回执、结果文件
-                                   └── 可选面板：任务与 Profile 管理
-```
-
-- **谁做判断？** 桌面 Agent 理解限制、挑选操作并复核结果。交互中遇到新分支，需要 Agent 在线。已提交的脚本和定时队列可在本机 Manager 运行期间继续工作，不依赖聊天窗口。
-- **谁保存状态？** 同一系统用户下的 Agent 默认共享一个 Manager 和 Profile 池。Manager 只监听 `127.0.0.1`，无需 MCP 注册、浏览器插件或配对码。独立项目在每条命令都指定相同的 `--state-dir 绝对目录`。
-- **谁负责收尾？** Agent 完成任务后发送 `close OP_ID`，检查清理结果和 Profile 是否释放。需要人工接管或状态不明时保留现场。已保存的成果可以继续读取。
-- **已有脚本怎么办？** 本机 Chrome 仍支持用 `taskmaster run ./job.mjs` 运行可信的现成脚本。它会启动独立任务；不要为了处理页面上的阻挡而反复改写脚本。[脚本参考](skills/eric-task-master/references/scripts.md)
-
-## 长任务、验证和结果
-
-- 任务脚本应把有价值的数据持续写入 `outputDir`，不要等到最后才一次保存。
-- `progress()` 用于报告当前动作和已处理数量；`follow` 可在 Agent 重连后从事件游标继续读取。
-- 脚本检测到验证页面时可以调用 `wait({ reason: 'verification' })`。Manager 保留 Chrome 和 Worker，通知用户、保存诊断截图，并在限定时间后保留现场自动暂停。
-- 任务可以由 Agent 或人在面板恢复；截图探测期间，Agent 按 `follow` 返回的当前 `probeId` 恢复。Task Master 不自动识别或破解验证码。
-- 面板只显示排队、运行、等待和停止中的当前任务。任务结束后卡片自动消失，但记录和结果仍可通过 CLI 读取或显式清理。
-- 面板的「清理空间」可删除闲置 Profile 缓存和已结束任务的临时脚本；历史结果需要单独选择，登录态、扩展数据和正在使用的任务不会被清理。
-
-## 复用脚本和 Skill
-
-- **站点经验与权限分开：**业务规则写在脚本或专业 Skill 里。私有 Site Skill 可以提示读法和路径，不会扩大授权范围。
-- **升级边界清楚：**应用程序与用户 Profile、登录态、任务记录分开存放，升级 Manager 不需要重建业务能力。
-- **依赖版本固定：**源码部署通过 `npm ci` 按仓库锁文件安装依赖。脚本可直接导入 `playwright`，无需自行选版本。
-- **脚本无需注册：**新任务不进入资产库，不用维护 Task Type；一次性脚本提交后即可运行。
-- **Skill 独立演进：**网站适配、行业知识和结果验收在各自 Skill 中维护，可以单独发布、替换和复用。
-- **跨平台一致：**Windows、macOS 和 Linux 使用同一 CLI 合约与同一种任务文件。
-
-## Task Master Skills 社区
-
-想先用现成工作流，可以到 [Task Master Skills 社区库](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill/blob/main/README.zh-CN.md)寻找红人开发、社群调研等能力。配套 Skill 提供具体工作的操作说明、执行脚本和结果检查方法；Skill 按需安装，也可以继续直接运行自己的脚本。
-
-有一套已经帮你节省时间的工作流？欢迎把有用部分整理成 Skill。可以先[提交想法](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill/issues/new?template=skill-proposal.md)，改进已有 Skill，或者按照[贡献指南](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill/blob/main/CONTRIBUTING.md)提交 PR。审核通过后，它就能成为其他人可以下载、安装和使用的版本。
-
-我们希望一个人和自己的 Agent 也能组织大批量、有结果的工作。每一个共享工作流、经过验证的修复和更清楚的说明，都在帮助下一个人多自动化一部分工作，让个人与小团队的规模化自动化逐步成为可能。
-
-**两个项目的分工：**
-
-- [Eric Task Master 任务大师](https://github.com/npcworkspace-cmyk/eric-task-master)：安装在本机的长期任务执行基座。
-- [Task Master Skills](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill)：寻找、开发和分享可复用的专业工作流。
-
-## 信任模型
-
-任务脚本以当前操作系统用户权限运行，属于可信本地代码。Task Master 不假装为脚本提供安全沙箱；只运行你信任的 Agent、Skill 和脚本。
-
-Manager 控制面只监听本机 `127.0.0.1`，对自己的诊断信息进行凭据脱敏，不会自动重放整份失败脚本，也不会让两个浏览器同时写入同一个 Profile。任务脚本本身拥有网络和文件能力，其实际行为由脚本作者负责。
-
-## 项目第一原则
-
-> **先看现场，核实结果，再把可以重复的部分交给自动化。**
-
-如果一个功能不能让任务更快启动、更稳定运行或更容易收尾，却让 Agent 在第一次浏览器操作前多走一步，它就不应该进入 Manager。
-
-## License
-
-MIT
-
-关键词：AI Agent 浏览器自动化、AI 自动化平台、Playwright、Chrome 自动化、长期任务、无人值守自动化、多 Agent、浏览器 Profile、CLI 自动化、RPA、网页调研、数据采集、工作流 Skill、跨平台 Agent 工具。
+[MIT 许可证](LICENSE) · 由 [NPC 核子力文化科技](https://www.npctech.site/) 开发

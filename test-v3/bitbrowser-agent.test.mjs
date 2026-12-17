@@ -11,7 +11,7 @@ import { openBitBrowserTask } from '../src/runtime/bitbrowser-agent.mjs';
 import { createTaskService } from '../src/runtime/task-service.mjs';
 import { removeTestTree } from './test-fs.mjs';
 
-function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal = true, loseCreateReply = false, replace = false, alreadyOpen = false, lostCloseReply = false, lateTab = false, cold = false } = {}) {
+function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal = true, loseCreateReply = false, replace = false, alreadyOpen = false, lostCloseReply = false, lateTab = false, cold = false, delayedInventory = false, failConnect = false, disconnectOnClose = false, invalidInventoryAt = 0 } = {}) {
   const apiCalls = [];
   const cdpCalls = [];
   const connectCalls = [];
@@ -22,9 +22,13 @@ function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal
   const ownerIds = new Map();
   let pid = 12000;
   let nextTarget = 0;
+  let inventories = 0;
   function addTarget(targetId, url, visible = true) {
     const state = { closed: false, visible };
-    const page = { url: () => url, isClosed: () => state.closed, async goto(next) { url = next; } };
+    const page = Object.assign(new EventEmitter(), {
+      url: () => url, isClosed: () => state.closed, async goto(next) { url = next; },
+      close() { state.closed = true; this.emit('close'); }
+    });
     targets.set(targetId, { page, state });
     return page;
   }
@@ -47,6 +51,7 @@ function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal
       async connectOverCDP(transport, options) {
         assert.equal(typeof transport.send, 'function');
         connectCalls.push({ options });
+        if (failConnect) throw Error('test CDP connection failed');
         let connected = true;
         const owner = [...windows.keys()].at(-1);
         const previousClose = transport.close;
@@ -62,6 +67,7 @@ function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal
               async send(method, data) {
                 assert(connected);
                 cdpCalls.push({ method, data });
+                if (method === 'Target.getTargets' && ++inventories === invalidInventoryAt) return { targetInfos: [{type:'page'}] };
                 if (method === 'Target.getTargets' && cold) { cold = false; return { targetInfos: [] }; }
                 if (method === 'Target.getTargets') return { targetInfos: [...targets].filter(([targetId, x]) => !x.state.closed && (targetId === 'manual' || ownerIds.get(targetId) === owner)).map(([targetId, x]) => ({ type: 'page', targetId, url: x.page.url() })) };
                 if (method === 'Target.createTarget') {
@@ -74,11 +80,13 @@ function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal
                 if (method === 'Target.closeTarget') {
                   const target = targets.get(data.targetId);
                   if (!target || data.targetId === 'manual') assert.fail('attempt to close an unowned target');
-                  target.state.closed = true;
+                  if (delayedInventory) target.page.emit('close');
+                  else target.state.closed = true;
                   if (lateTab) {
                     addTarget('late', 'https://example.com/new');
                     ownerIds.set('late', owner);
                   }
+                  if (disconnectOnClose) client.disconnect();
                   return { success: true };
                 }
                 assert.fail(`unexpected CDP call: ${method}`);
@@ -131,6 +139,28 @@ function fixture({ ws = 'ws://127.0.0.1:9222/devtools/browser/browser-1', reveal
     addForeignTab(owner) { ownerIds.set('foreign', owner); return addTarget('foreign', 'https://example.com/foreign'); } };
 }
 
+test('closed BitBrowser pages are evicted from the active tab set without another CDP close', async () => {
+  const f = fixture();
+  const task = await openBitBrowserTask(f.playwright, { profileId: 'key-1', ...f.options });
+  const page = await task.context.newPage();
+  page.close();
+  page.isClosed = () => assert.fail('a retired Page must not be retained or consulted');
+  assert.deepEqual(task.context.pages(), [task.page]);
+  assert.deepEqual(await task.close(), { windowClosed: true, tabClosed: true });
+  assert.deepEqual(f.cdpCalls.filter(call => call.method === 'Target.closeTarget').map(call => call.data.targetId), ['tab-1']);
+});
+
+test('a close notification can overtake CDP inventory, but an unrelated new target still vetoes vendor close', async () => {
+  for (const lateTab of [false, true]) {
+    const f = fixture({delayedInventory:true, lateTab});
+    const task = await openBitBrowserTask(f.playwright, {profileId:'key-1', ...f.options});
+    const result = await task.close();
+    assert.equal(result.windowClosed, !lateTab);
+    assert.equal(result.tabClosed, !lateTab);
+    assert.equal(f.apiCalls.filter(call => call.url.endsWith('/browser/close')).length, lateTab ? 0 : 1);
+  }
+});
+
 test('uses official lifecycle, cleans five task tabs, and never uses CDP to close a window', async () => {
   const f = fixture();
   const artifactsDir = path.resolve('task-private-artifacts');
@@ -149,6 +179,8 @@ test('uses official lifecycle, cleans five task tabs, and never uses CDP to clos
   assert.equal(task.context.engineVersion, '140.0.0.1');
   assert.equal(task.page.url(), 'about:blank');
   assert.ok(!task.context.pages().includes(f.manual));
+  assert.equal(task.context.isTaskCreatedPage(f.manual), false);
+  assert.equal(task.context.isTaskCreatedPage(task.page), true);
   const readied = [];
   task.context.on('page', (page) => readied.push(page));
   const more = await Promise.all(Array.from({ length: 4 }, () => task.context.newPage()));
@@ -195,15 +227,60 @@ test('rejects missing ID before I/O and validates both Local API and CDP endpoin
   assert.equal(f.connectCalls.length, 0);
 });
 
-test('after CDP disconnect closes only the same verified task-owned window through the API', async () => {
+test('after CDP disconnect leaves an unverified window and unrelated tab open', async () => {
   const f = fixture();
   const task = await openBitBrowserTask(f.playwright, { profileId: 'key-1', ...f.options });
+  const foreign = f.addForeignTab('key-1');
   f.clients[0].disconnect();
-  assert.deepEqual(await task.close(), { tabClosed: true, windowClosed: true });
-  assert.equal(f.apiCalls.filter(({ url }) => url.endsWith('/browser/close')).length, 1);
+  assert.deepEqual(await task.close(), { tabClosed: false, windowClosed: false });
+  await assert.rejects(task.context.close(), { code: 'BITBROWSER_RELEASE_UNCONFIRMED' });
+  assert.equal(f.apiCalls.filter(({ url }) => url.endsWith('/browser/close')).length, 0);
   assert.equal(f.cdpCalls.filter(({ method }) => method === 'Target.closeTarget').length, 0);
   assert.equal(f.manual.isClosed(), false);
-  assert.equal(task.page.isClosed(), true);
+  assert.equal(foreign.isClosed(), false);
+});
+
+test('disconnect during task-tab cleanup cannot promote an older inventory to a window close', async () => {
+  const f = fixture({lateTab:true, disconnectOnClose:true});
+  const task = await openBitBrowserTask(f.playwright, {profileId:'key-1', ...f.options});
+  assert.equal((await task.close()).windowClosed, false);
+  assert.equal(f.targets.get('late').state.closed, false);
+  assert(!f.apiCalls.some(({url})=>url.endsWith('/browser/close')));
+});
+
+test('a failed CDP connection or invalid startup inventory never closes the window by PID alone', async () => {
+  for (const fault of [{failConnect:true}, {invalidInventoryAt:1}]) {
+    const f = fixture(fault);
+    await assert.rejects(openBitBrowserTask(f.playwright, {profileId:'key-1', ...f.options}),
+      {bitBrowserTabCleanupConfirmed:false});
+    assert(!f.apiCalls.some(({url})=>url.endsWith('/browser/close')));
+    assert(!f.cdpCalls.some(({method})=>method==='Target.createTarget'));
+  }
+});
+
+test('an invalid final inventory refuses the vendor close', async () => {
+  const f = fixture({invalidInventoryAt:3});
+  const task = await openBitBrowserTask(f.playwright, {profileId:'key-1', ...f.options});
+  assert.equal((await task.close()).windowClosed, false);
+  assert(!f.apiCalls.some(({url})=>url.endsWith('/browser/close')));
+});
+
+test('a stale vendor PID after CDP has gone is rechecked without sending close', async () => {
+  const f = fixture();
+  let shuttingDown = false;
+  let reads = 0;
+  const task = await openBitBrowserTask(f.playwright, { profileId:'key-1', ...f.options,
+    fetchImpl(url, options) {
+      if (shuttingDown && url.pathname === '/json/version') throw Object.assign(new Error('gone'), {code:'ECONNREFUSED'});
+      if (shuttingDown && url.pathname === '/browser/pids' && ++reads > 1) return Response.json({success:true,data:{}});
+      return f.options.fetchImpl(url, options);
+    }
+  });
+  shuttingDown = true;
+  f.clients[0].disconnect();
+  assert.deepEqual(await task.close(), {tabClosed:true,windowClosed:true});
+  assert.ok(reads > 1);
+  assert.ok(!f.apiCalls.some(({url})=>url.endsWith('/browser/close')));
 });
 
 test('a replacement PID forbids window closure even if task tabs were cleaned', async () => {

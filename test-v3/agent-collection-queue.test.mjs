@@ -137,6 +137,72 @@ test('bounded read-only queue persists its schedule, prior receipts and cancella
   } finally { await queue.close(); }
 });
 
+test('scheduled reads refuse mismatched Worker identity and never dispatch a command or a repeat', async t => {
+  const stateDir = await temporary(t);
+  const stopped = [];
+  let sent = 0;
+  const queue = await createAgentCollectionQueue({ stateDir,
+    profileStore: { get: async id => ({ id }) },
+    operations: {
+      start: async ({ profileId }) => ({ id: 'session', taskId: 'task',
+        browserSelection: { profileId }, task: { id: 'task', profileId: 'different' } }),
+      command: async () => { sent++; },
+      action: async id => { stopped.push(id); return { status: 'stopped', task: { state: 'stopped' } }; }
+    }
+  });
+  t.after(() => queue.close());
+  const submit = url => queue.create({ queueId: 'binding', repeat: { count: 2, intervalMs: 60000 },
+    jobs: [{ id: 'read', profileId: 'expected', pages: [{ url, selector: 'h1' }] }] });
+  await assert.rejects(submit('http://localhost/item#token=not-a-secret'), { code: 'INVALID_COLLECTION_PAGE' });
+  await submit('http://localhost/item');
+  const view = await waitFor(() => queue.get('binding'), result => result.counts.failed === 1);
+  assert.equal(view.jobs[0].error, 'EXACT_PROFILE_REQUIRED');
+  assert.equal(view.jobs[1].status, 'cancelled');
+  assert.deepEqual(stopped, ['session']);
+  assert.equal(sent, 0);
+});
+
+test('restart preserves a committed first page, fences its repeat, and runs the unrelated job', async t => {
+  const stateDir = await temporary(t), started = [], sent = [];
+  let clock = Date.parse('2031-01-01T00:00:00Z');
+  const url = name => 'http://localhost/' + name;
+  const pages = (...names) => names.map(name => ({url:url(name),selector:'h1'}));
+  const options = {stateDir, now:()=>clock, profileStore:{get:async id=>({id})}, operations:{
+    start: async ({profileId}) => {
+      started.push(profileId);
+      return {id:'op-'+profileId,taskId:'task-'+profileId};
+    },
+    command: async (id,command) => { sent.push([id,command.commandId,command.payload.actions[0].value]); },
+    waitCommand: async (id,commandId) => {
+      const [, ,address] = sent.find(x=>x[0]===id && x[1]===commandId);
+      if (address===url('second')) { await delay(20); return {status:'pending',operationStatus:'running'}; }
+      return pageReceipt(commandId,address);
+    },
+    action: async () => ({status:'stopped',task:{state:'stopped'}})
+  }};
+  let queue = await createAgentCollectionQueue(options);
+  t.after(()=>queue.close());
+  await queue.create({queueId:'interrupted-series',repeat:{count:2,intervalMs:60000},jobs:[
+    {id:'affected',profileId:'A',pages:pages('first','second')},
+    {id:'independent',profileId:'B',pages:pages('other')}
+  ]});
+  const read = () => queue.get('interrupted-series');
+  await waitFor(read,v=>v.jobs[0].receipts.length===1 && v.jobs[1].status==='completed' &&
+    sent.some(([, ,address])=>address===url('second')));
+  await queue.close({abandonState:true});
+  queue = await createAgentCollectionQueue(options);
+  const {jobs} = await read();
+  assert.deepEqual(jobs.map(j=>j.status),['interrupted','completed','cancelled','queued']);
+  assert.deepEqual(jobs[0].recovery,{next:'inspect-live',nextIndex:1,operationId:'op-A'});
+  assert.equal(jobs[0].receipts[0].commandId,'page-1-read');
+  assert.equal(jobs[2].blockedBy,jobs[0].key);
+  clock += 60000;
+  await queue.tick();
+  await waitFor(read,v=>v.jobs[3].status==='completed');
+  assert.equal(started.filter(p=>p==='A').length,1);
+  assert.equal(sent.filter(([id])=>id==='op-A').length,2);
+});
+
 test('queue keeps the verified prefix and stops dispatch on a mismatched document', async t => {
   const stateDir = await temporary(t);
   const pages = ['a', 'b', 'c'].map(name => ({ url: 'http://localhost/' + name, selector: 'h1' }));

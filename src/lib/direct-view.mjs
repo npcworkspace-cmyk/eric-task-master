@@ -1,4 +1,4 @@
-import { publicControlLabel, publicText } from './map-plan.mjs';
+import { publicControlLabel, publicText } from './public-labels.mjs';
 
 // One affordance per displayed ref, never a plan, supplied value or permission.
 // A role alone cannot distinguish a submit button or a custom dropdown.
@@ -19,21 +19,13 @@ function hint(item) {
       ['textbox', 'searchbox', 'combobox'].includes(role)) return 'fill';
 }
 
-function duplicates(keys) {
-  const seen = new Set(), repeated = new Set();
-  for (const key of keys) {
-    if (seen.has(key)) repeated.add(key);
-    seen.add(key);
-  }
-  return repeated;
-}
-
 // One gate for the CLI, hints and stream. "ready" never claims a business outcome.
 export function directState(reply, closing = false) {
   const { result, status } = reply;
   // scopes/pageIds return separate scenes. A stop in any one must gate
   // the whole stream; never merge their (possibly overlapping) refs.
-  const parts = Array.isArray(result) ? [reply, ...result] : [reply, result, result?.observation, reply.observation];
+  const parts = [reply, reply.observation];
+  for (const scene of Array.isArray(result) ? result : [result]) parts.push(scene, scene?.observation);
   if (['unknown','pending','reconcile-required'].includes(status) || reply.pending || reply.unresolvedActions?.length ||
       closing && reply.commands?.some(c => c.status === 'unknown' || c.status === 'pending') ||
       reply.unresolvedActionCount || result?.priorDelivery || result?.delivery?.doNotReplay ||
@@ -51,7 +43,7 @@ export function directState(reply, closing = false) {
   if (status !== 'confirmed' && !(status === 'completed' && Array.isArray(reply.records)) ||
       reply.operationStatus && reply.operationStatus !== 'running' ||
       parts.some(p => p && (p.accessBarrier || p.unreadable || p.restricted || p.blockerPanel ||
-        p.blockers?.includes('dialog') || p.newTabs?.length || p.omittedTabs || p.progress ||
+        p.readiness?.state === 'blocked' || p.blockers?.includes('dialog') || p.newTabs?.length || p.omittedTabs || p.progress ||
         p.partialSearch || p.ambiguous || p.matches?.some?.(m => m.ambiguous || m.truncated)))) return 'blocked';
   if (parts.some(p => p && (p.loading || p.stability && p.stability.state !== 'stable' ||
       p.readiness && !['ready','empty'].includes(p.readiness.state)))) return 'waiting';
@@ -61,27 +53,31 @@ export const canStream = reply => directState(reply) === 'ready';
 
 // Keep all original facts, including omissions.
 // Only fixed ASCII keys and canonical refs may spend remaining compact space.
-export function directView(reply) {
+export function directView(reply, state = directState(reply)) {
   const result = reply.result, scene = result?.observation ?? result;
   const items = reply.items ?? scene?.items;
-  if (!Array.isArray(items) || !items.length || !scene || reply.hints || !canStream(reply) ||
+  if (!Array.isArray(items) || !items.length || !scene || reply.hints || state !== 'ready' ||
       reply.reason || result.reason || scene.reason ||
       !reply.pageId || !reply.pageVersion || scene.pageId && scene.pageId !== reply.pageId ||
       scene.pageVersion && scene.pageVersion !== reply.pageVersion) return reply;
   // A stream adds "ok":true, outside the receipt.
   let room = Math.min(384, 4000 - JSON.stringify(reply).length - (reply.ok === undefined ? 10 : 0)) - ',"hints":{}'.length;
   if (room < 13) return reply;
-  const names = items.map(i => typeof i?.name === 'string' && i.role + ':' +
-    i.name.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase());
-  const repeated = duplicates(names), refs = duplicates(items.map(i => i?.ref));
+  const names = new Map(), refs = new Map();
+  const labels = items.map(item => {
+    const label = typeof item?.name === 'string' && item.role + ':' + item.name.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLowerCase();
+    if (label) names.set(label, names.has(label));
+    if (item?.ref) refs.set(item.ref, refs.has(item.ref));
+    return label;
+  });
   const hints = {};
   let count = 0;
   for (const [i, item] of items.entries()) {
     const ref = item?.ref;
-    if (typeof ref !== 'string' || !/^r[1-9]\d{0,15}$/u.test(ref) || refs.has(ref) || reply.siteWarnings?.some(w => w.ref === ref) ||
+    if (typeof ref !== 'string' || !/^r[1-9]\d{0,15}$/u.test(ref) || refs.get(ref) || reply.siteWarnings?.some(w => w.ref === ref) ||
         item.private || item.sensitive || item.dataPrivate || [item.name, item.text, item.value].some(s => /redacted/iu.test(s))) continue;
     const key = hint(item);
-    if (!key || key !== 'blocked' && names[i] && repeated.has(names[i])) continue;
+    if (!key || key !== 'blocked' && names.get(labels[i])) continue;
     const cost = ref.length + 2 + (hints[key] ? 1 : key.length + 5 + Number(count > 0));
     if (cost > room) continue;
     (hints[key] ??= []).push(ref);

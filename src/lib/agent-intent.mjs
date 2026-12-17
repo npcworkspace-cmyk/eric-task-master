@@ -66,7 +66,8 @@ export function articleHeading(records, documentTitle='', goal='') {
   const primary=headings.filter(row=>row.level===1);
   if (primary.length<2) return primary[0] || headings.find(h=>
     !/^(?:page[- ]level feedback|feedback|related (?:links|articles)|breadcrumb|navigation|menu|share|更多链接|页面反馈)$/iu.test(h.text.trim()));
-  const exact=primary.filter(h=>normalize(h.text)===normalize(documentTitle||''));
+  const title=normalize(documentTitle||'');
+  const exact=primary.filter(h=>normalize(h.text)===title);
   if (exact.length===1) return exact[0];
   const parts=(documentTitle||'').split(/\s+[|–—-]\s+/u).map(normalize);
   // In a collection of equal-rank headings, the page name can follow
@@ -80,11 +81,19 @@ export function articleHeading(records, documentTitle='', goal='') {
   // the document title AND the user's subject, not the first h1 or logo.
   if (!documentTitle || !goal) return;
   const subject=relevance(goal), byTitle=relevance(documentTitle);
-  const eligible=primary.filter(row=>subject(row.text)>=4 && byTitle(row.text)>=4);
-  // No weighting trade-off between subject and title: a winner has to
-  // strictly outrank every other candidate on both independent signals.
-  return eligible.find(row=>primary.every(other=>row===other ||
-    subject(row.text)>subject(other.text) && byTitle(row.text)>byTitle(other.text)));
+  // Score each heading once per signal. Only a unique maximum shared by
+  // both signals is evidence, never a weighted trade-off or DOM-order tie.
+  function winner(score) {
+    let best, high = 3;
+    for (const row of primary) {
+      const value = score(row.text);
+      if (value > high) { best = row; high = value; }
+      else if (value === high) best = undefined;
+    }
+    return best;
+  }
+  const best = winner(subject);
+  if (best && best === winner(byTitle)) return best;
 }
 
 // Unknown terms (proper names, technical terms, etc.) need literal matches

@@ -104,8 +104,9 @@ finally {
   else failure ||= new Error('Profile still belongs to a Chrome process; temporary data was preserved');
   report.ok = !failure;
   if (failure) report.error = failure.message;
-  await mkdir('artifacts', { recursive: true });
-  await writeFile('artifacts/native-profile-acceptance.json', `${JSON.stringify(report, null, 2)}\n`);
+  const reportDir = path.resolve(process.env.TASKMASTER_ACCEPTANCE_DIR || 'artifacts');
+  await mkdir(reportDir, { recursive: true });
+  await writeFile(path.join(reportDir, 'native-profile-acceptance.json'), `${JSON.stringify(report, null, 2)}\n`);
 }
 process.stdout.write(`${JSON.stringify(report)}\n`);
 if (failure) throw failure;

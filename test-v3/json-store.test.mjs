@@ -6,6 +6,46 @@ import test from 'node:test';
 import { JsonStore, replaceFileWithRetry } from '../src/lib/json-store.mjs';
 import { removeTestTree } from './test-fs.mjs';
 
+test('project is queued, read-only, returns detached values and fences replaced state', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-project-'));
+  t.after(() => removeTestTree(root));
+  const file = path.join(root, 'rows.json');
+  const store = new JsonStore(file, { rows: [{ name: 'first' }] });
+  await store.init();
+  const writing = store.update(data => { data.rows[0].name = 'second'; }, { returnValue: false });
+  const row = await store.project(data => data.rows[0]);
+  assert.equal(await writing, undefined);
+  assert.equal(row.name, 'second');
+  row.name = 'detached';
+  await assert.rejects(store.project(data => { data.rows[0].name = 'illegal'; }), TypeError);
+  await store.update(data => { data.rows.length = 0; return JsonStore.unchanged; });
+  assert.deepEqual(await store.read(), { rows: [{ name: 'second' }] });
+  await writeFile(file, '{}');
+  await assert.rejects(store.project(data => data.rows), { code: 'STATE_STORE_EXTERNALLY_MODIFIED' });
+});
+
+test('the launcher locator tolerates a 575 ms Windows sharing lock within its 620 ms budget', async () => {
+  let elapsed = 0;
+  await replaceFileWithRetry('a','b',{
+    attempts:6, baseDelayMs:20, maxDelayMs:320,
+    delay:async ms=>{elapsed+=ms;},
+    replace:async()=>{if(elapsed<575) throw Object.assign(new Error('busy'),{code:'EBUSY'});}
+  });
+  assert.equal(elapsed,620);
+});
+
+test('locator replacement may finish on a verified concurrent winner only after a transient error', async () => {
+  let checks=0;
+  const replace = code => replaceFileWithRetry('a','b',{
+    attempts:1,
+    replace:async()=>{throw Object.assign(new Error(code),{code});},
+    alreadyReplaced:async()=>{checks++;return true;}
+  });
+  await replace('EBUSY');
+  await assert.rejects(replace('ENOENT'),{code:'ENOENT'});
+  assert.equal(checks,1);
+});
+
 test('JSON store replacement retries bounded Windows sharing failures', async () => {
   let calls = 0;
   const delays = [];

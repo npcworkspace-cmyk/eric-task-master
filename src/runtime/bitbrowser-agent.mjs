@@ -97,46 +97,44 @@ async function bounded(run, timeoutMs) {
   }
 }
 
-async function openProfileEndpoint({ apiUrl, profileId, apiKey, fetchImpl, timeoutMs }) {
-  let response;
-  let body;
+async function windowApi(config, route, body) {
+  const { apiUrl, apiKey, fetchImpl, timeoutMs } = config;
+  const opening = route === '/browser/open';
+  // Profile detail may involve remote metadata, unlike the local PID checks.
+  const limit = opening || route === '/browser/detail' ? timeoutMs
+    : Math.min(timeoutMs, route === '/browser/close' ? 1600 : 1100);
+  let result;
   try {
-    response = await fetchImpl(new URL('/browser/open', apiUrl), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...(apiKey ? { 'x-api-key': apiKey } : {}) },
-      body: JSON.stringify({ id: profileId, queue: true, args: ['--start-minimized',
-        '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'] }),
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
+    const response = await fetchImpl(new URL(route, apiUrl), {
+      method: 'POST', headers: { 'content-type': 'application/json', ...(apiKey ? { 'x-api-key': apiKey } : {}) },
+      body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(limit)
     });
-    if (response.ok) body = await response.json();
+    if (response.ok) result = await response.json();
   } catch (error) {
+    if (!opening) throw error;
     if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
       throw bitError('BITBROWSER_TIMEOUT', 'BitBrowser did not acknowledge this Profile open request in time');
     }
     throw bitError('BITBROWSER_UNAVAILABLE', 'BitBrowser Local API could not be reached');
   }
-  if (!response.ok || body?.success !== true) {
-    throw bitError('BITBROWSER_OPEN_FAILED', 'BitBrowser rejected the Profile open request; check its local API and login');
-  }
-  const ws = loopbackUrl(body.data?.ws, { cdp: true });
-  const pid = body.data?.pid;
+  if (result?.success === true) return result.data;
+  if (opening) throw bitError('BITBROWSER_OPEN_FAILED', 'BitBrowser rejected the Profile open request; check its local API and login');
+  throw bitError('BITBROWSER_WINDOW_UNVERIFIED', 'Could not verify the selected BitBrowser window');
+}
+
+async function openProfileEndpoint(config) {
+  const data = await windowApi(config, '/browser/open', {
+    id: config.profileId, queue: true, args: ['--start-minimized', '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding']
+  });
+  const ws = loopbackUrl(data?.ws, { cdp: true });
+  const pid = data?.pid;
   if (!Number.isSafeInteger(pid) || pid <= 0) {
     throw bitError('BITBROWSER_WINDOW_UNVERIFIED', 'BitBrowser did not identify the browser process it opened');
   }
   return { ws, pid };
 }
 
-async function windowApi(config, route, body) {
-  const { apiUrl, apiKey, fetchImpl, timeoutMs } = config;
-  const response = await fetchImpl(new URL(route, apiUrl), {
-    method: 'POST', headers: { 'content-type': 'application/json', ...(apiKey ? { 'x-api-key': apiKey } : {}) },
-    body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(Math.min(timeoutMs, route === '/browser/close' ? 1600 : 1100)),
-  });
-  const result = response.ok ? await response.json() : null;
-  if (result?.success !== true) throw bitError('BITBROWSER_WINDOW_UNVERIFIED', 'Could not verify the selected BitBrowser window');
-  return result.data;
-}
 
 async function windowPid(config) {
   const { profileId } = config;
@@ -155,7 +153,7 @@ async function windowPid(config) {
 export async function bitWindowInactive({ endpoint, apiKey, profileId, fetchImpl = fetch }) {
   if (typeof profileId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(profileId)) return false;
   try {
-    const config = { apiUrl: normalizeBitBrowserEndpoint(endpoint), apiKey, profileId, fetchImpl, timeoutMs: 1100 };
+    const config = { apiUrl: normalizeBitBrowserEndpoint(endpoint), apiKey, profileId, fetchImpl, timeoutMs: 5000 };
     const detail = await windowApi(config, '/browser/detail', { id: profileId });
     if (detail?.id !== profileId) return false;
     const opened = await windowApi(config, '/browser/opened/ids', {});
@@ -178,23 +176,30 @@ async function windowIdentity(config, ws) {
   }
 }
 
-async function closeWindow(config, { ws, pid }) {
-  try {
-    const current = await windowPid(config);
+async function closeWindow(config, { ws, pid }, canClose) {
+  let requested = false;
+  let deadline = Date.now() + Math.min(config.timeoutMs, 2400);
+  do {
+    // PID removal and CDP shutdown need not happen in the same observation.
+    // A stale PID or transient read error is not proof of an active window.
+    const active = await windowPid(config).catch(() => undefined);
+    if (active != null && active !== pid) return false;
     const identity = await windowIdentity(config, ws);
-    if (current === null && ['gone', 'different'].includes(identity)) return true;
-    if (current !== pid || identity !== 'same') return false;
-    // BitBrowser accepts only an ID, so check ownership immediately before
-    // the one close request. Never re-open, force-kill or blindly repeat it.
-    await windowApi(config, '/browser/close', { id: config.profileId }).catch(() => {});
-    const deadline = Date.now() + Math.min(config.timeoutMs, 2400);
-    do {
-      const active = await windowPid(config);
-      if (active !== null && active !== pid) return false;
-      if (active === null && ['gone', 'different'].includes(await windowIdentity(config, ws))) return true;
-      if (Date.now() < deadline) await delay(50);
-    } while (Date.now() < deadline);
-  } catch { /* Never infer clean shutdown from an unavailable vendor API. */ }
+    if (active === null && ['gone', 'different'].includes(identity)) return true;
+    if (active === pid && identity === 'different') return false;
+    if (!requested && active === pid && identity === 'same') {
+      // Window identity does not prove the current tabs are ours. With no
+      // current CDP inventory this path can only confirm an already-gone window.
+      if (!canClose || !await canClose()) return false;
+      requested = true;
+      // Verify ownership immediately before the single write. A missing
+      // ACK does not authorize retrying a profile-ID-only close.
+      await windowApi(config, '/browser/close', { id: config.profileId }).catch(() => {});
+      deadline = Date.now() + Math.min(config.timeoutMs, 2400);
+      continue; // The first confirmation is immediate, even on a small budget.
+    }
+    if (Date.now() < deadline) await delay(75);
+  } while (Date.now() < deadline);
   return false;
 }
 
@@ -294,6 +299,8 @@ export async function openBitBrowserTask(playwright, {
   }
 
   const tabs = new Map();
+  const createdPages = new WeakSet();
+  const retired = new Set();
   const openingMarkers = new Set();
   const opening = new Set();
   const events = new EventEmitter();
@@ -307,8 +314,22 @@ export async function openBitBrowserTask(playwright, {
 
   async function listPages() {
     const reply = await bounded(() => cdp.send('Target.getTargets'), Math.min(timeoutMs, 1500));
-    if (!Array.isArray(reply?.targetInfos)) throw bitError('BITBROWSER_TAB_UNAVAILABLE', 'Could not verify the current BitBrowser tabs');
-    return reply.targetInfos.filter((info) => info.type === 'page' && typeof info.targetId === 'string');
+    const infos = reply?.targetInfos;
+    if (!Array.isArray(infos) || infos.some(info => typeof info?.type !== 'string' || !info.type ||
+        typeof info.targetId !== 'string' || !info.targetId) || new Set(infos.map(info=>info.targetId)).size !== infos.length) {
+      throw bitError('BITBROWSER_TAB_UNAVAILABLE', 'Could not verify the current BitBrowser tabs');
+    }
+    return infos.filter(info => info.type === 'page');
+  }
+
+  // Retain the target ID for descendant ownership, never the closed Page graph.
+  function trackPage(targetId, page) {
+    tabs.set(targetId, page);
+    page.once?.('close', () => {
+      if (tabs.get(targetId) !== page) return;
+      tabs.delete(targetId);
+      retired.add(targetId);
+    });
   }
 
   function collectOwnedPages(pages) {
@@ -318,7 +339,7 @@ export async function openBitBrowserTask(playwright, {
     do {
       changed = false;
       for (const { targetId, openerId, url } of pages) {
-        if (!startupPages.has(targetId) && !tabs.has(targetId) && (tabs.has(openerId) || openingMarkers.has(url))) {
+        if (!startupPages.has(targetId) && !tabs.has(targetId) && (tabs.has(openerId) || retired.has(openerId) || openingMarkers.has(url))) {
           tabs.set(targetId, null);
           changed = true;
         }
@@ -342,29 +363,40 @@ export async function openBitBrowserTask(playwright, {
     closing ??= (async () => {
       await bounded(() => Promise.allSettled([...opening]), Math.min(timeoutMs, 500)).catch(() => {});
       let foreign = false;
+      let inventoryKnown = false;
       if (startupPages && browser.isConnected()) {
         try {
           foreign = collectOwnedPages(await listPages());
+          inventoryKnown = browser.isConnected();
           if (foreign) releaseIssue = 'another tab appeared after startup';
-        } catch { foreign = browser.isConnected(); releaseIssue = 'tab inventory unavailable'; }
+        } catch { /* Only a successful inventory may authorize a window close. */ }
       }
-      const closed = await Promise.all([...tabs].map(([targetId, page]) => closeOwnedTab(targetId, page)));
-      // A user or extension can open another tab while our targets are
-      // closing. Never take a successful closeTarget ACK as proof of ownership
-      // of this new tab. Keep the window when the second inventory is unclear.
-      if (!foreign && startupPages && browser.isConnected()) {
+      if (!inventoryKnown) releaseIssue = 'tab inventory unavailable';
+      // Freeze the exact inventory for this close attempt. Playwright can
+      // emit "close" and evict the Page before CDP retires the target ID.
+      const closingIds = new Set(tabs.keys());
+      const closed = await Promise.all([...closingIds].map(id => closeOwnedTab(id, tabs.get(id))));
+      const windowClosed = await closeWindow(connection, ownedWindow, inventoryKnown ? async () => {
+        // Check after closing task tabs and checking PID/WS, immediately
+        // before the vendor write; a new foreign tab or lost CDP vetoes it.
         try {
+          if (!browser.isConnected()) throw bitError('BITBROWSER_DISCONNECTED', 'Tab inventory unavailable');
           const remaining = await listPages();
-          foreign = remaining.some(({ targetId }) => !startupPages.has(targetId) && !tabs.has(targetId));
-          if (foreign) releaseIssue = 'another tab appeared during cleanup';
-          if (foreign && remaining.some(({ targetId }) => tabs.has(targetId))) closed.push(false);
-        } catch { foreign = browser.isConnected(); }
-      }
-      const windowClosed = !foreign && await closeWindow(connection, ownedWindow);
+          if (!browser.isConnected()) throw bitError('BITBROWSER_DISCONNECTED', 'Tab inventory unavailable');
+          if (!foreign && remaining.some(({ targetId }) => !startupPages.has(targetId) && !closingIds.has(targetId))) {
+            foreign = true; releaseIssue = 'another tab appeared during cleanup';
+          }
+          if (foreign && remaining.some(({ targetId }) => closingIds.has(targetId))) closed.push(false);
+          return !foreign;
+        } catch {
+          inventoryKnown = false; releaseIssue = 'tab inventory unavailable';
+          return false;
+        }
+      } : undefined);
       // A verified gone window cannot retain a live task tab. On failure only
       // detach the client; never use Playwright / CDP to close the window.
       transport.close();
-      return { windowClosed, tabClosed: windowClosed || !unconfirmedCreate && closed.every(Boolean) };
+      return { windowClosed, tabClosed: windowClosed || inventoryKnown && !unconfirmedCreate && closed.every(Boolean) };
     })();
     return closing;
   }
@@ -387,7 +419,8 @@ export async function openBitBrowserTask(playwright, {
         while (browser.isConnected() && !closing && Date.now() < deadline) {
           const page = borrowed.pages().find((candidate) => !candidate.isClosed() && candidate.url() === marker);
           if (page) {
-            tabs.set(targetId, page);
+            trackPage(targetId, page);
+            createdPages.add(page);
             // Keep the unique marker only for attach. The Agent's first authorized
             // navigation starts on an exact, empty about:blank document.
             await bounded(() => page.goto('about:blank', { waitUntil: 'domcontentloaded', timeout: timeoutMs }), timeoutMs);
@@ -432,6 +465,7 @@ export async function openBitBrowserTask(playwright, {
     const page = await newPage();
     const context = Object.assign(events, {
       engineVersion: browser.version?.(),
+      isTaskCreatedPage: page => createdPages.has(page) && !closing && browser.isConnected() && !page.isClosed(),
       isConnected: () => browser.isConnected(),
       pages: () => [...tabs.values()].filter((tab) => tab && browser.isConnected() && !tab.isClosed()),
       newPage,
@@ -445,10 +479,12 @@ export async function openBitBrowserTask(playwright, {
         try {
           const { targetInfo } = await session.send('Target.getTargetInfo');
           if (targetInfo?.type !== 'page' || typeof targetInfo.targetId !== 'string' || candidate.isClosed() || closing ||
+              startupPages.has(targetInfo.targetId) || retired.has(targetInfo.targetId) ||
               (tabs.has(targetInfo.targetId) && tabs.get(targetInfo.targetId) !== candidate)) {
             throw bitError('BITBROWSER_POPUP_NOT_OWNED', 'Could not confirm the exact popup target');
           }
-          tabs.set(targetInfo.targetId, candidate);
+          if (tabs.has(targetInfo.targetId)) return;
+          trackPage(targetInfo.targetId, candidate);
           events.emit('page', candidate);
         } finally { await session.detach().catch(() => {}); }
       },

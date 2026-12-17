@@ -5,6 +5,30 @@ import path from 'node:path';
 import test from 'node:test';
 import { removeTestTree } from './test-fs.mjs';
 import { ProfileStore } from '../src/lib/profile-store.mjs';
+import { JsonStore } from '../src/lib/json-store.mjs';
+
+test('atomic lease admission has a single winner; stale and duplicate operations leave disk untouched', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-lease-admission-'));
+  t.after(() => removeTestTree(root));
+  const filePath = path.join(root, 'profiles.json');
+  const store = new ProfileStore({ filePath, profilesRoot: path.join(root, 'profiles') });
+  await store.init();
+  const { id } = await store.create({ name: 'Concurrent' });
+  const outcomes = await Promise.allSettled(['a', 'b'].map(ownerId => store.acquireLease(id, {
+    ownerId, kind: 'manual', pid: process.pid, nonce: 'nonce-' + ownerId.repeat(8)
+  })));
+  const [winner] = outcomes.filter(result => result.status === 'fulfilled');
+  assert.equal(outcomes.filter(result => result.reason?.code === 'PROFILE_LEASED').length, 1);
+  const { lease } = winner.value;
+  await store.confirmLeaseCleanup(id, lease);
+  const observer = new JsonStore(filePath, {});
+  await observer.init();
+  assert.equal(await store.renewLease(id, { ...lease, generation: lease.generation + 1 }), false);
+  assert.equal(await store.confirmLeaseCleanup(id, lease), true);
+  assert.equal(await observer.assertUnchanged(), true, 'there must not be a redundant atomic replacement');
+  await store.releaseLease(id, lease);
+  assert.equal((await store.get(id)).state, 'idle');
+});
 
 test('reinstall keeps registered Profiles and adopts retained directories without changing login data', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-profile-reinstall-'));

@@ -1,4 +1,4 @@
-import { ACTION_TYPES, MAX_BATCH_ACTIONS, validateChangedRead } from './operations-actions.mjs';
+import { ACTION_TYPES, MAX_BATCH_ACTIONS, MAX_CONTAINER_DELTA, gestureForm, needsTupleValue, validateChangedRead } from './operations-actions.mjs';
 import { directState, directView } from './direct-view.mjs';
 export { canStream } from './direct-view.mjs';
 import { opsError } from './operations-contracts.mjs';
@@ -9,10 +9,11 @@ export const directHelp = {
     'taskmaster see OP_ID receipt COMMAND_ID  (saved evidence only, no browser action)',
     'Use id, state and items. Optional hints group gestures, not priority or consent.'],
   do: ['taskmaster do OP_ID click|hover|locate|read REF | fill|select|key REF VALUE',
-    '  read REF ... (1-16) | scroll Y | scroll REF Y [X] | wait text TEXT | wait visible|actionable REF',
+    `  read REF ... (1-${MAX_BATCH_ACTIONS}) | scroll Y | scroll REF Y [X] | wait text TEXT | wait visible|actionable REF`,
     '  navigate URL | new-tab URL | back | forward | reload | select-tab PAGE_ID | read-selection REF',
-    '  --input JSON_OR_@FILE_OR_- | --stream (one JSON request per line)',
-    'Local group (1-16): [["fill",1,"Bath"],["click",2],["read",3,"changed"]]',
+    '  --input JSON_OR_@FILE_OR_- | --stream (one JSON request per line; wait for each reply)',
+    'do OP_ID --stream: send first (no opening receipt). Only open URL --stream sends an opening receipt.',
+    `Local group (1-${MAX_BATCH_ACTIONS}): [["fill",1,"Bath"],["click",2],["read",3,"changed"]]`,
     'A final changed read compares stable text across one click/key. Not proof of submission.',
     'Known pages: {"key":"sample","pages":[{"url":"https://your-site.example/","selector":"main"}]}',
     'Advanced: [ACTION,OPTIONS] is one regular batch action, never a local shortcut for a write.',
@@ -41,26 +42,25 @@ function delta(value, limit) {
 function gesture(tuple) {
   if (!Array.isArray(tuple)) invalid();
   const [type, ref, value] = tuple;
-  if (tuple.length === 1 && ['back','forward'].includes(type)) return { type };
-  if (tuple.length === 2 && ['navigate','new-tab'].includes(type) && safeText(ref, 4096) && URL.canParse(ref)) {
-    const url = new URL(ref);
-    if (!/^https?:$/u.test(url.protocol) || url.username || url.password) invalid();
+  const form = gestureForm(type);
+  if (form === 'history' && tuple.length === 1) return { type };
+  if (form === 'url' && tuple.length === 2 && safeText(ref, 4096)) {
+    const url = URL.parse(ref);
+    if (!url || !/^https?:$/u.test(url.protocol) || url.username || url.password) invalid();
     return { type, value: url.href };
   }
-  if (type === 'scroll') {
+  if (form === 'scroll') {
     if (tuple.length === 2) return { type, value: { y: delta(ref, 10000) } };
     if (tuple.length === 3 || tuple.length === 4) return { type, target: { ref: reference(ref) },
-      value: { y: delta(value, 4000), x: delta(tuple.length === 4 ? tuple[3] : 0, 4000) } };
+      value: { y: delta(value, MAX_CONTAINER_DELTA), x: delta(tuple.length === 4 ? tuple[3] : 0, MAX_CONTAINER_DELTA) } };
   }
-  if (type === 'wait' && tuple.length === 3) {
+  if (form === 'wait' && tuple.length === 3) {
     if (ref === 'text' && safeText(value, 256)) return { type, value: { target: { text: value }, state: 'visible' } };
     if (['visible','actionable'].includes(ref)) return { type, value: { target: { ref: reference(value) }, state: ref } };
   }
   if (tuple.length === 3 && type === 'read' && value === 'changed') return { type, target: { ref: reference(ref) }, changed: true };
-  if (tuple.length === 2 && ['click','hover','read','locate'].includes(type)) {
-    return { type, target: { ref: reference(ref) } };
-  }
-  if (tuple.length === 3 && ['fill','select','key'].includes(type) && typeof value === 'string' &&
+  if (tuple.length === 2 && form === 'ref') return { type, target: { ref: reference(ref) } };
+  if (tuple.length === 3 && form === 'value' && typeof value === 'string' &&
       (type !== 'key' || value) && redactSensitiveText(value) === value) {
     return { type, target: { ref: reference(ref) }, value };
   }
@@ -91,8 +91,7 @@ export function directCommand(input) {
     if (ACTION_TYPES.includes(type) && input.length === 2 && params && typeof params === 'object' && !Array.isArray(params)) {
       if (!Object.keys(params).length || ['type','kind','effect','changed','payload','actions','commandId'].some(k => Object.hasOwn(params,k))) invalid();
       if (type === 'close-tab' && (typeof params.pageId !== 'string' || !/^page_[\w-]{1,64}$/u.test(params.pageId))) invalid();
-      if (['type','key','fill','select','set-checked','paste-content'].includes(type) &&
-          (!params.target || params.value === undefined)) invalid();
+      if (needsTupleValue(type) && (!params.target || params.value === undefined)) invalid();
       return {kind:'batch', payload:{actions:[{type,...params}]}};
     }
     if (type === 'reload' && input.length === 1) return {kind:'batch',payload:{actions:[{type}]}};
@@ -147,5 +146,5 @@ export function directReceipt(reply, detail, sessionId, closing = false) {
     else if (scene === reply.observation) receipt.observation = metadata;
     else receipt.result = metadata;
   }
-  return state === 'ready' ? directView(receipt) : receipt;
+  return directView(receipt, state);
 }

@@ -11,25 +11,48 @@ import { operationsSchema } from '../src/lib/operations-schema.mjs';
 import { validateFastCommand } from '../src/runtime/fast-session.mjs';
 import { publicTask } from '../src/contracts.mjs';
 import { removeTestTree } from './test-fs.mjs';
-import { jsonTransport } from '../src/runtime/single-send-transport.mjs';
+import { bodySha256, SINGLE_SEND_MAX_BYTES, validateTransport } from '../src/runtime/single-send-transport.mjs';
+
+function jsonTransport(url, body, maxBodyBytes = SINGLE_SEND_MAX_BYTES) {
+  const bytes = Buffer.from(JSON.stringify(body));
+  return validateTransport({ url, method: 'POST', bodySha256: bodySha256(bytes), maxBodyBytes });
+}
 
 async function setup(t, options = {}) {
   const stateDir = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-ops-service-'));
-  const tasks = new Map(); const resumes = []; const controls = []; let sequence = 0; let clock = Date.now();
-  const taskService = { createOperation: async (body) => { const task = { id: `task${++sequence}`, state: 'waiting', waiting: { reason: 'operations-command', id: `wait${sequence}` }, input: body.input }; tasks.set(task.id, task); return task; },
-    get: async (id) => tasks.get(id), resume: async (id, value, envelope) => { resumes.push({ id, value, envelope }); tasks.get(id).state = 'running'; },
+  const tasks = new Map(); const deliveries = []; const controls = []; let sequence = 0; let clock = Date.now();
+  const taskService = {
+    createOperation: async (body) => {
+      const task = { id: `task${++sequence}`, state: 'running', commandSlot: 1, input: body.input };
+      tasks.set(task.id, task);
+      return task;
+    },
+    get: async (id, { internal = false } = {}) => {
+      if (!tasks.has(id)) return;
+      const { commandSlot, ...task } = tasks.get(id);
+      if (internal && task.state === 'running' && commandSlot) task.commandSlot = commandSlot;
+      return task;
+    },
+    sendOperation: async (id, value, slot) => {
+      const task = tasks.get(id);
+      assert.equal(task.state, 'running');
+      assert.ok(slot && slot === task.commandSlot);
+      task.commandSlot = null;
+      deliveries.push({ id, value, slot });
+    },
     stop: async (id) => { tasks.get(id).state = 'stopped'; }, operationControl: async (id, control) => { controls.push({ id, control }); return control.action === 'cursor' ? { applied: true, cursorEnabled: control.visible } : true; },
+    setOperationSignalHandler: handler => { taskService.signal = handler; },
     setOperationDurableHandler: () => {} };
   const profileStore = { get: async (id) => ({ id, modePolicy: 'auto' }), getDefault: async () => ({ id: 'saved-default', modePolicy: 'auto' }) };
   const service = await createOperationsService({ stateDir, taskService, profileStore, now: () => clock, tickMs: 60000, ...options });
   t.after(async () => { await service.close(); await removeTestTree(stateDir); });
   const input = { goal: 'Local test', mode: 'operations', browserSelection: { kind: 'profile', profileId: 'explicit-test' },
     authorization: { accountId: 'account', resourceIds: ['resource'], origins: ['http://localhost:5555'], allowedActions: ['click', 'ads.adjust'], expiresAt: new Date(clock + 3600000).toISOString() } };
-  return { service, stateDir, taskService, profileStore, tasks, resumes, controls, input, advance: (milliseconds) => { clock += milliseconds; } };
+  return { service, stateDir, taskService, profileStore, tasks, deliveries, controls, input, advance: (milliseconds) => { clock += milliseconds; } };
 }
 
 test('a dead direct session cannot recreate its Worker and reuse stale refs', async t => {
-  const {service,tasks,resumes} = await setup(t);
+  const {service,tasks,deliveries} = await setup(t);
   const op = await service.start({direct:true, mode:'operations'});
   tasks.get(op.taskId).state = 'error';
   await assert.rejects(service.command(op.id, {kind:'browse',payload:{direct:true,actions:[
@@ -37,7 +60,122 @@ test('a dead direct session cannot recreate its Worker and reuse stale refs', as
   ]}}), {code:'LIVE_SESSION_CHANGED'});
   await assert.rejects(service.action(op.id, {action:'resume'}), {code:'LIVE_SESSION_CHANGED'});
   assert.equal(tasks.size, 1);
-  assert.equal(resumes.length, 0);
+  assert.equal(deliveries.length, 0);
+});
+
+test('explicit malformed Profile selection never falls back, even through advanced ops', async t => {
+  const { service, tasks, profileStore } = await setup(t);
+  let defaults = 0;
+  profileStore.getDefault = async () => { defaults++; return {id:'saved-default'}; };
+  for (const input of [
+    {profileId:''}, {profile:'  '}, {profile:null}, {profileId:42},
+    {browserSelection:null}, {browserSelection:{kind:'profile'}},
+    {browserSelection:{kind:'profile',profileId:''}}, {profile:'exact',profileId:null}
+  ]) await assert.rejects(service.start(input,{detail:'compact'}),{code:'INVALID_BROWSER_SELECTION'});
+  assert.equal(tasks.size,0);
+  assert.equal(defaults,0);
+  const fixed=await service.start({browserSelection:{kind:'profile',profileId:'exact'}});
+  assert.equal(fixed.browserSelection.profileId,'exact');
+  assert.equal(defaults,0);
+  assert.equal((await service.start()).browserSelection.profileId,'saved-default');
+  assert.equal(defaults,1);
+});
+
+test('a batch that cannot hold its action receipts is never reserved or sent to a Worker', async t => {
+  const {service,deliveries}=await setup(t,{storeOptions:{maxRecords:2}});
+  const op=await service.start({direct:true,mode:'operations'});
+  await assert.rejects(service.command(op.id,{
+    commandId:'too-many-action-receipts',kind:'browse',
+    payload:{direct:true,actions:[1,2,3].map(i=>({type:'click',target:{ref:'r'+i}}))}
+  }),{code:'COMMAND_CAPACITY_REQUIRED'});
+  assert.equal(deliveries.length,0);
+  const current=await service.get(op.id);
+  assert.equal(current.pending,null);
+  assert.deepEqual(current.commands,[]);
+  assert.equal(current.status,'running');
+});
+
+test('a budget pause remains until admissible resume and clears from fresh direct receipts', async t => {
+  const {service,tasks,deliveries}=await setup(t);
+  const op=await service.start({direct:true,mode:'operations',budgets:{maxRuns:1}});
+  const task=tasks.get(op.taskId);
+  async function observe(commandId) {
+    await service.command(op.id,{commandId,kind:'observe'});
+    await service.durable(task.id,'command-result',{commandId,status:'confirmed'});
+  }
+  await observe('budget-prefix');
+  await service.tick();
+  assert.equal((await service.get(op.id)).pauseReason.code,'OPERATION_BUDGET_EXCEEDED');
+  task.commandSlot=2;
+  await assert.rejects(service.action(op.id,{action:'resume'}),{code:'OPERATION_BUDGET_EXCEEDED'});
+  assert.equal((await service.get(op.id)).status,'paused');
+  assert.equal(deliveries.length,1);
+  await service.action(op.id,{action:'update',budgets:{maxRuns:10}});
+  await service.action(op.id,{action:'resume'});
+  const resumed=(await service.get(op.id)).pending;
+  await service.durable(task.id,'command-result',{commandId:resumed,status:'confirmed'});
+  task.commandSlot=3;
+  await observe('fresh-observe');
+  const read=await service.waitCommand(op.id,'fresh-observe',0);
+  assert.equal(directReceipt(read,'compact',op.id).state,'ready');
+  assert.equal((await service.handoff(op.id)).sessions[0].next,'observe');
+  assert.equal((await service.get(op.id,{commandId:'budget-prefix'})).command.status,'confirmed');
+  assert.deepEqual(deliveries.map(d=>d.value.commandId),['budget-prefix',resumed,'fresh-observe']);
+});
+
+test('takeover and compact close keep an older unknown receipt visible after later commands', async t => {
+  const {service,tasks,deliveries}=await setup(t);
+  const op=await service.start({direct:true,mode:'operations'});
+  await service.command(op.id,{commandId:'interrupted-observe',kind:'observe'});
+  await service.action(op.id,{action:'takeover'});
+  const [held]=(await service.handoff(op.id)).sessions;
+  assert.equal(held.manualLock,true);
+  assert.deepEqual(held.checkpoint,{commandId:'interrupted-observe',next:'inspect-receipt'});
+  tasks.get(op.taskId).commandSlot=2;
+  await service.action(op.id,{action:'resume'});
+  const resumed=(await service.get(op.id)).pending;
+  await service.durable(op.taskId,'command-result',{commandId:resumed,status:'confirmed'});
+  const [inspected]=(await service.handoff(op.id)).sessions;
+  assert.equal(inspected.lastConfirmedCommandId,resumed);
+  assert.deepEqual(inspected.checkpoint,{commandId:'interrupted-observe',next:'inspect-receipt'});
+  const stopped=await service.action(op.id,{action:'stop'},{detail:'compact'});
+  const receipt=directReceipt(stopped,'compact',op.id,true);
+  assert.equal(receipt.state,'uncertain');
+  assert.equal(receipt.commandId,'interrupted-observe');
+  assert.equal(receipt.doNotReplay,true);
+  assert.deepEqual(deliveries.map(d=>d.value.commandId),['interrupted-observe',resumed]);
+});
+
+test('handoff reports a durable prefix and does not authorize replay after losing a Worker', async t => {
+  const {service,tasks,deliveries} = await setup(t);
+  const op = await service.start({direct:true,mode:'operations'});
+  const task = tasks.get(op.taskId);
+  await service.command(op.id,{commandId:'confirmed-prefix',kind:'observe'});
+  await service.durable(op.taskId,'command-result',{commandId:'confirmed-prefix',status:'confirmed'});
+  task.commandSlot=2;
+  await service.command(op.id,{commandId:'uncertain-tail',kind:'observe'});
+  task.state='error';
+  task.cleanup={status:'unconfirmed'};
+  const [pending] = (await service.handoff(op.id)).sessions;
+  assert.equal(pending.lastConfirmedCommandId,'confirmed-prefix');
+  assert.deepEqual(pending.checkpoint,{commandId:'uncertain-tail',next:'inspect-receipt'});
+  await service.store.recover();
+  const [lost] = (await service.handoff(op.id)).sessions;
+  assert.deepEqual(lost.checkpoint,{commandId:'uncertain-tail',next:'reconcile'});
+  assert.equal(deliveries.length,2,'handoff and recovery must never dispatch');
+  // A later read-only diagnosis can commit while an earlier effect remains
+  // unknown. The handoff must point back to that effect, not the newer read.
+  await service.store.update(data => {
+    data.actions.push({operationId:op.id,commandId:'uncertain-tail',actionId:'unresolved-effect',effect:true,status:'unknown'});
+    data.operations.find(item=>item.id===op.id).status='reconcile-required';
+  });
+  task.state='running';
+  task.commandSlot=3;
+  await service.command(op.id,{commandId:'diagnosis',kind:'observe'});
+  await service.durable(op.taskId,'command-result',{commandId:'diagnosis',status:'confirmed'});
+  const [diagnosed] = (await service.handoff(op.id)).sessions;
+  assert.equal(diagnosed.lastConfirmedCommandId,'diagnosis');
+  assert.deepEqual(diagnosed.checkpoint,{commandId:'uncertain-tail',next:'reconcile'});
 });
 
 test('long natural language goals stay intact; only the task label is shortened', async t => {
@@ -59,12 +197,12 @@ test('exploration checks the resolved local Profile even for a saved default', a
 });
 
 test('browse refuses an identity-bound session before reserving or waking a Worker', async t => {
-  const { service, input, resumes } = await setup(t);
+  const { service, input, deliveries } = await setup(t);
   const operation = await service.start(input);
   await assert.rejects(service.command(operation.id, { kind: 'browse', payload: {
     actions: [{ type: 'click', target: { selector: '#item' } }]
   } }), { code: 'BROWSE_SCOPE_REQUIRED' });
-  assert.deepEqual(resumes, []);
+  assert.deepEqual(deliveries, []);
   assert.equal((await service.get(operation.id)).pending, null);
 });
 
@@ -107,14 +245,14 @@ test('single-send fresh authorization rejects takeover/revoke and restart retain
 });
 
 test('operation reuses its own saved default Profile, persists commands and dispatches the same worker once', async (t) => {
-  const { service, input, resumes } = await setup(t);
+  const { service, input, deliveries } = await setup(t);
   const defaultOperation = await service.start({ ...input, browserSelection: undefined });
   assert.equal(defaultOperation.browserSelection.profileId, 'saved-default');
   await assert.rejects(service.start({ ...input, browserSelection: { kind: 'local-browser' } }), { code: 'INVALID_BROWSER_SELECTION' });
   const operation = await service.start(input);
   const command = { commandId: 'observe1', kind: 'observe', payload: {} };
-  const first = await service.command(operation.id, command); assert.equal(first.status, 'pending'); assert.equal(resumes[0].id, operation.taskId);
-  await service.command(operation.id, command); await service.tick(); assert.equal(resumes.length, 1);
+  const first = await service.command(operation.id, command); assert.equal(first.status, 'pending'); assert.equal(deliveries[0].id, operation.taskId);
+  await service.command(operation.id, command); await service.tick(); assert.equal(deliveries.length, 1);
   await assert.rejects(service.command(operation.id, { ...command, payload: { changed: true } }), { code: 'COMMAND_ID_CONFLICT' });
   await service.durable(operation.taskId, 'command-result', { commandId: 'observe1', status: 'confirmed', result: { text: 'summary' } });
   assert.equal((await service.get(operation.id)).pending, null);
@@ -127,7 +265,7 @@ for (const outcome of ['applied', 'not-applied']) {
     const identity = { accountId: op.authorization.accountId, resourceId: 'http://localhost:5555/page' };
     await service.command(op.id, { commandId: 'browser-action', kind: 'batch', payload: { actions: [{ actionId: 'click', type: 'click', target: { selector: '#submit' } }] } });
     for (const status of ['prepared', 'initiated', 'unknown']) await service.durable(op.taskId, 'action', { commandId: 'browser-action', actionId: 'click', kind: 'click', ...identity, status });
-    await service.durable(op.taskId, 'command-result', { commandId: 'browser-action', status: 'unknown' }); tasks.get(op.taskId).state = 'waiting';
+    await service.durable(op.taskId, 'command-result', { commandId: 'browser-action', status: 'unknown' }); tasks.get(op.taskId).commandSlot = 2;
     const verification = [{ target: { selector: '#application-status' }, text: outcome === 'applied' ? 'Accepted with reference 123' : 'Rejected before sending' }];
     const reason = 'Agent reviewed the actual application status and audit evidence for this action';
     await service.command(op.id, { commandId: 'readback', kind: 'reconcile', payload: { actionIds: ['click'], verify: verification, outcome, reason } });
@@ -167,15 +305,40 @@ test('event chain separates delivery receipt from handled decision; expired/revo
   advance(3600001); await assert.rejects(service.command(operation.id, { commandId: 'expired', kind: 'observe' }), { code: 'AUTHORIZATION_INACTIVE' });
 });
 
-test('actual scheduler -> persisted event -> executable receipt -> explicit decision', async (t) => {
-  let deliveries = 0;
-  const { service, input, advance } = await setup(t, { hostDispatch: async (_adapter, event) => { deliveries += 1; return { accepted: true, eventId: event.id, deliveryId: 'receipt', received: true }; } });
-  const operation = await service.start({ ...input, hostAdapter: { executable: process.execPath, args: [] }, schedule: { timezone: 'UTC', nextAt: new Date(Date.now() - 1000).toISOString(), intervalMs: 1000, maxRunsPerWindow: 1, misfire: 'once' } });
-  await service.tick(); const event = (await service.events(operation.id)).events[0];
-  assert.equal(event.state, 'received'); assert.equal(deliveries, 1);
-  await service.action(operation.id, { action: 'decide', eventId: event.id, authorizationVersion: 1, summary: 'Inspect unchanged page', command: { commandId: 'scheduled-observe', kind: 'observe' } });
-  assert.equal((await service.get(operation.id)).commands[0].commandId, 'scheduled-observe');
-  advance(2000); await service.tick(); assert.equal(deliveries, 1);
+test('session-only policy applies before Profile allocation and before changing a live operation', async t => {
+  const { service, input, tasks, stateDir } = await setup(t);
+  const retired = [
+    { schedule: { timezone: 'UTC', nextAt: new Date(Date.now() + 60000).toISOString(), intervalMs: 1000, maxRunsPerWindow: 1, misfire: 'once' } },
+    { hostAdapter: { executable: path.join(stateDir, 'unused'), args: [] } }
+  ];
+  for (const option of retired) {
+    await assert.rejects(service.start({ ...input, ...option }), { code: 'AGENT_SESSION_ONLY' });
+    await assert.rejects(service.start({ profilePool: ['one'], ...option }), { code: 'AGENT_SESSION_ONLY' });
+  }
+  assert.equal(tasks.size, 0);
+  assert.deepEqual(await service.list(), []);
+  const operation = await service.start(input);
+  for (const option of retired) {
+    await assert.rejects(service.action(operation.id, { action: 'update', budgets: { maxRuns: 0 }, ...option }),
+      { code: 'AGENT_SESSION_ONLY' });
+  }
+  assert.deepEqual(await service.get(operation.id), operation);
+  for (const key of ['hostAdapter', 'hostCapability', 'schedule', 'nextTrigger']) assert.equal(Object.hasOwn(operation, key), false);
+  assert.equal(Object.hasOwn(operation.counters, 'hostCalls'), false);
+});
+
+test('live events remain pending until acknowledged and an explicit decision may issue one command', async t => {
+  const { service, input, deliveries, advance } = await setup(t);
+  const operation = await service.start(input);
+  const event = await service.durable(operation.taskId, 'event', { type: 'decision', summary: 'Review the current page' });
+  advance(60000);
+  await service.tick();
+  assert.equal((await service.events(operation.id)).events[0].state, 'pending');
+  assert.equal(deliveries.length, 0);
+  await service.action(operation.id, { action: 'ack', eventId: event.id });
+  await service.action(operation.id, { action: 'decide', eventId: event.id, authorizationVersion: 1, summary: 'Inspect unchanged page', command: { commandId: 'explicit-observe', kind: 'observe' } });
+  assert.equal((await service.events(operation.id)).events[0].state, 'handled');
+  assert.deepEqual(deliveries.map(({ value }) => value.commandId), ['explicit-observe']);
 });
 
 async function waitForWake(condition) {
@@ -185,7 +348,7 @@ async function waitForWake(condition) {
 }
 
 test('a worker ending before handoff releases only its undelivered command and wakes the waiter', async t => {
-  const { service, resumes, tasks } = await setup(t);
+  const { service, deliveries, tasks } = await setup(t);
   const op = await service.start({ goal: 'Queued worker exits' });
   const task = tasks.get(op.taskId);
   task.state = 'queued';
@@ -201,15 +364,15 @@ test('a worker ending before handoff releases only its undelivered command and w
   assert.equal(reply.pending, null);
   assert.equal((await service.command(op.id, command)).reply.reason, reply.reason);
   assert.equal(tasks.size, 1);
-  assert.equal(resumes.length, 0);
+  assert.equal(deliveries.length, 0);
 });
 
 test('closing a session with a delivered but unacknowledged click preserves the unknown command', async t => {
-  const { service, resumes } = await setup(t);
+  const { service, deliveries } = await setup(t);
   const op = await service.start({direct:true, mode:'operations'});
   const body = { ...directCommand(['click','r2']), commandId:'sent-once' };
   await assert.rejects(service.command(op.id,{...body,operationId:'op_different'}),{code:'OPERATION_MISMATCH'});
-  assert.equal(resumes.length,0);
+  assert.equal(deliveries.length,0);
   await service.command(op.id,body);
   const stopped = await service.action(op.id,{action:'stop'},{detail:'compact'});
   const receipt = directReceipt(stopped,'compact',op.id,true);
@@ -218,39 +381,79 @@ test('closing a session with a delivered but unacknowledged click preserves the 
   assert.equal(receipt.commandId,'sent-once');
   assert.equal(receipt.doNotReplay,true);
   assert.equal(receipt.commands[0].status,'unknown');
-  assert.equal(resumes.length,1);
+  assert.equal(deliveries.length,1);
 });
 
 test('a delivered command is never turned into a pre-dispatch failure or sent twice', async t => {
-  const { service, tasks, resumes } = await setup(t);
+  const { service, taskService, tasks, deliveries } = await setup(t);
   const op = await service.start({ goal: 'Lost acknowledgement' });
   const body = { commandId: 'already-sent', kind: 'observe' };
   await service.command(op.id, body);
   tasks.get(op.taskId).state = 'error';
   await service.tick();
   assert.equal((await service.command(op.id, body)).delivered, true);
-  assert.equal(resumes.length, 1);
+  assert.equal(deliveries.length, 1);
   assert.equal((await service.get(op.id)).pending, body.commandId);
+  // A stale task snapshot is not proof of exit. A signal from its actual
+  // Worker closes the pending wait without creating a false non-delivery.
+  const waiting = service.waitCommand(op.id, body.commandId, 2500);
+  await taskService.signal('other-task', 'ended');
+  await taskService.signal(op.taskId, 'ended');
+  const receipt = await waiting;
+  assert.equal(receipt.status, 'unknown');
+  assert.equal(receipt.operationStatus, 'reconcile-required');
+  assert.equal(receipt.pending, null);
+  await service.durable(op.taskId, 'command-result', {commandId:body.commandId, status:'confirmed'});
+  await taskService.signal(op.taskId, 'ended');
+  assert.equal((await service.command(op.id, body)).reply.status, 'confirmed');
+  assert.equal(deliveries.length, 1);
+});
+
+test('an unavailable channel refuses new work, not a receipt lookup; state failures never trigger recreation', async t => {
+  const { service, taskService, tasks, deliveries } = await setup(t);
+  const op = await service.start({goal:'Channel check'});
+  const body = {commandId:'original', kind:'observe'};
+  await service.command(op.id, body);
+  await service.durable(op.taskId, 'command-result', {...body, status:'confirmed'});
+  tasks.get(op.taskId).channelUnavailable = true;
+  assert.equal((await service.command(op.id, body)).reply.status, 'confirmed');
+  await assert.rejects(service.command(op.id, {kind:'observe'}), {code:'OPERATION_CHANNEL_UNAVAILABLE'});
+  taskService.get = async () => { throw Object.assign(Error('fenced'), {code:'MANAGER_STATE_CHANGED'}); };
+  await assert.rejects(service.command(op.id, {kind:'observe'}), {code:'MANAGER_STATE_CHANGED'});
+  await assert.rejects(service.action(op.id, {action:'resume'}), {code:'MANAGER_STATE_CHANGED'});
+  assert.equal(tasks.size, 1);
+  assert.equal(deliveries.length, 1);
+  assert.equal((await service.store.read()).commands.length, 1);
+});
+
+test('control commands cannot bypass the Manager session lifecycle', async t => {
+  const { service, deliveries } = await setup(t);
+  const op = await service.start({goal:'Lifecycle'});
+  for (const action of ['stop','resume','pause','takeover','cursor','outside']) {
+    await assert.rejects(service.command(op.id,{kind:'control',payload:{action}}), {code:'INVALID_OPERATION_ACTION'});
+  }
+  assert.equal(deliveries.length, 0);
+  assert.equal((await service.get(op.id)).pending, null);
 });
 
 test('automatic wake skips dormant sessions and delivered receipts, but retries an undelivered reservation', async (t) => {
-  const { service, tasks, resumes } = await setup(t, { now: Date.now, tickMs: 20 });
+  const { service, tasks, deliveries } = await setup(t, { now: Date.now, tickMs: 20 });
   const operation = await service.start({ goal: 'No timer until needed' });
   let projections = 0;
   const project = service.store.project.bind(service.store);
   service.store.project = (selector) => { projections += 1; return project(selector); };
   await delay(80);
   assert.equal(projections, 0);
-  tasks.get(operation.taskId).state = 'running';
+  tasks.get(operation.taskId).commandSlot = null;
   await service.command(operation.id, { commandId: 'await-worker', kind: 'observe' });
-  assert.equal(resumes.length, 0);
-  tasks.get(operation.taskId).state = 'waiting'; // Deliberately do not emit the worker-ready signal.
-  await waitForWake(() => resumes.length === 1);
+  assert.equal(deliveries.length, 0);
+  tasks.get(operation.taskId).commandSlot = 2; // Deliberately do not emit the worker-ready signal.
+  await waitForWake(() => deliveries.length === 1);
   const afterDelivery = projections;
   await delay(80);
   assert.equal(projections, afterDelivery);
   assert.equal((await service.get(operation.id)).pending, 'await-worker');
-  assert.equal(resumes.length, 1);
+  assert.equal(deliveries.length, 1);
 });
 
 test('authorization expiry and an updated duration budget wake automatically without using the IPC retry interval', async (t) => {
@@ -264,25 +467,36 @@ test('authorization expiry and an updated duration budget wake automatically wit
   assert.equal((await service.get(lease.id)).pauseReason.code, 'AUTHORIZATION_INACTIVE');
 });
 
-test('startup re-arms a persisted schedule and bounded host retry, preserving event identity', async (t) => {
-  const { service, input, stateDir, profileStore, taskService } = await setup(t);
-  const operation = await service.start({ ...input, hostAdapter: { executable: process.execPath, args: [] },
-    schedule: { timezone: 'UTC', nextAt: new Date(Date.now() + 30000).toISOString(), intervalMs: 30000, maxRunsPerWindow: 1, misfire: 'once' } });
+test('restart preserves old schedules and pending receipts as history without triggering or dispatching them', async t => {
+  const { service, input, stateDir, profileStore, taskService, tasks, deliveries, controls } = await setup(t);
+  const scheduled = await service.start(input);
+  const hostOnly = await service.start(input);
+  const event = await service.durable(hostOnly.taskId, 'event', { type: 'decision', summary: 'Existing delivery' });
+  const time = Date.now();
+  const schedule = { timezone: 'UTC', nextAt: new Date(time).toISOString(), intervalMs: 30000, maxRunsPerWindow: 1, misfire: 'once' };
+  const hostAdapter = { executable: path.join(stateDir, 'unused'), args: [] };
+  await service.store.update(data => {
+    data.operations.find(op => op.id === scheduled.id).schedule = schedule;
+    const oldHost = data.operations.find(op => op.id === hostOnly.id);
+    oldHost.hostAdapter = hostAdapter;
+    oldHost.counters.hostCalls = 1;
+    Object.assign(data.events.find(item => item.id === event.id), { attempts: 1, nextAttemptAt: time });
+  });
+  const original = await service.events(hostOnly.id);
   await service.close();
-  const eventIds = [];
-  const recovered = await createOperationsService({ stateDir, taskService, profileStore, now: () => Date.now() + 60000, tickMs: 60000,
-    hostDispatch: async (_adapter, event) => {
-      eventIds.push(event.id);
-      if (eventIds.length === 1) throw new Error('Host temporarily unavailable');
-      return { deliveryId: 'after-retry', received: true };
-    } });
+  tasks.clear();
+  const recovered = await createOperationsService({ stateDir, taskService, profileStore, now: () => time + 60000 });
   try {
-    await waitForWake(() => eventIds.length === 2);
     await recovered.tick();
-    const result = await recovered.events(operation.id);
-    assert.deepEqual(eventIds, [result.events[0].id, result.events[0].id]);
-    assert.equal(result.events[0].state, 'received');
-    assert.equal(result.events[0].attempts, 2);
+    assert.deepEqual((await recovered.get(scheduled.id)).schedule, schedule);
+    assert.deepEqual((await recovered.events(scheduled.id)).events, []);
+    const history = await recovered.get(hostOnly.id);
+    assert.deepEqual(history.hostAdapter, hostAdapter);
+    assert.equal(history.counters.hostCalls, 1);
+    assert.deepEqual(await recovered.events(hostOnly.id), original);
+    assert.equal(tasks.size, 0);
+    assert.deepEqual(deliveries, []);
+    assert.deepEqual(controls, []);
   } finally { await recovered.close(); }
 });
 
@@ -368,7 +582,7 @@ test('restart of an idle session permits explicit resume while uncertain effects
   assert.equal(resumed.task.input.showWindow, true);
   assert.equal(resumed.mode, 'operations'); assert.equal(resumed.status, 'running');
   await recovered.durable(resumed.taskId, 'command-result', { commandId: resumed.pending, status: 'confirmed' });
-  tasks.get(resumed.taskId).state = 'waiting';
+  tasks.get(resumed.taskId).commandSlot = 2;
   const expected = { target: { selector: '#value' }, text: 'Actual value' };
   await recovered.command(idle.id, { commandId: 'uncertain-command', kind: 'batch', payload: { actions: [{ actionId: 'uncertain', expected }] } });
   const record = { commandId: 'uncertain-command', actionId: 'uncertain', authorizationVersion: 1, accountId: 'account', resourceId: 'resource', kind: 'click' };
@@ -384,15 +598,15 @@ test('restart of an idle session permits explicit resume while uncertain effects
   assert.equal((await uncertain.get(idle.id)).actions[0].status, 'confirmed');
 });
 
-test('resume IPC uncertainty releases reservation for read-only diagnosis without resending', async (t) => {
-  const { service, input, taskService, tasks, resumes } = await setup(t);
-  const operation = await service.start(input); const resume = taskService.resume; let attempts = 0;
-  taskService.resume = async () => { attempts += 1; throw Object.assign(new Error('IPC acknowledgement lost'), { code: 'TASK_RESUME_UNCONFIRMED' }); };
+test('operation IPC uncertainty releases reservation for read-only diagnosis without resending', async (t) => {
+  const { service, input, taskService, tasks, deliveries } = await setup(t);
+  const operation = await service.start(input); const send = taskService.sendOperation; let attempts = 0;
+  taskService.sendOperation = async () => { attempts += 1; throw new Error('IPC acknowledgement lost'); };
   await service.command(operation.id, { commandId: 'uncertain-delivery', kind: 'observe' });
   const unknown = await service.get(operation.id); assert.equal(unknown.pending, null); assert.equal(unknown.commands[0].status, 'unknown');
-  taskService.resume = resume; tasks.get(operation.taskId).state = 'waiting';
+  taskService.sendOperation = send; tasks.get(operation.taskId).commandSlot = 2;
   await service.command(operation.id, { commandId: 'read-only-diagnosis', kind: 'observe' });
-  assert.equal(attempts, 1); assert.equal(resumes.length, 1); assert.equal(resumes[0].value.commandId, 'read-only-diagnosis');
+  assert.equal(attempts, 1); assert.equal(deliveries.length, 1); assert.equal(deliveries[0].value.commandId, 'read-only-diagnosis');
 });
 
 test('admission budget pauses durably; hard duration pauses an in-flight effect and watchers', async (t) => {
@@ -416,11 +630,13 @@ test('admission budget pauses durably; hard duration pauses an in-flight effect 
   await service.store.recover(); assert.equal((await service.get(operation.id)).status, 'paused', 'restart recovery must not clear a durable budget pause');
 });
 
-test('unfinished scheduled inspection coalesces; capacity exhaustion visibly pauses without deleting safety evidence', async (t) => {
-  const { service, input, advance, controls } = await setup(t, { storeOptions: { maxRecords: 2 } });
-  const operation = await service.start({ ...input, schedule: { timezone: 'UTC', nextAt: new Date(Date.now() - 1000).toISOString(), intervalMs: 1000, maxRunsPerWindow: 100, misfire: 'once' } });
-  for (let count = 0; count < 10; count += 1) { advance(1001); await service.tick(); }
-  let events = await service.events(operation.id); assert.equal(events.events.length, 1); assert.equal(events.events[0].coalescedTriggers, 10);
+test('unfinished decisions deduplicate; capacity exhaustion visibly pauses without deleting safety evidence', async (t) => {
+  const { service, input, controls } = await setup(t, { storeOptions: { maxRecords: 2 } });
+  const operation = await service.start(input);
+  for (let count = 0; count < 10; count += 1) {
+    await service.durable(operation.taskId, 'event', { type: 'decision', dedupeKey: 'inspect' });
+  }
+  let events = await service.events(operation.id); assert.equal(events.events.length, 1);
   await service.durable(operation.taskId, 'event', { type: 'safety', dedupeKey: 'safety', priority: 'safety' });
   await assert.rejects(service.durable(operation.taskId, 'event', { type: 'third', dedupeKey: 'capacity' }), { code: 'OPERATIONS_STORAGE_LIMIT' });
   const paused = await service.get(operation.id); assert.equal(paused.status, 'paused'); assert.equal(paused.storageFailure.code, 'OPERATIONS_STORAGE_LIMIT');
@@ -433,7 +649,7 @@ test('reconciliation rejects foreign scope and unrelated conditions', async (t) 
   await service.command(operation.id, { commandId: 'effect', kind: 'batch', payload: { actions: [{ actionId: 'write', expected }] } });
   const action = { commandId: 'effect', actionId: 'write', accountId: 'account', resourceId: 'resource', kind: 'click' };
   for (const status of ['prepared', 'initiated', 'unknown']) await service.durable(operation.taskId, 'action', { ...action, status });
-  await service.durable(operation.taskId, 'command-result', { commandId: 'effect', status: 'unknown' }); tasks.get(operation.taskId).state = 'waiting';
+  await service.durable(operation.taskId, 'command-result', { commandId: 'effect', status: 'unknown' }); tasks.get(operation.taskId).commandSlot = 2;
   await service.command(operation.id, { commandId: 'readback-bound', kind: 'reconcile', payload: { actionIds: ['write'], verify: [expected] } });
   const result = { matched: true, verification: [expected], identity: { accountId: 'account', resourceId: 'resource' }, url: 'http://localhost:5555/resource' };
   await assert.rejects(service.durable(operation.taskId, 'reconciliation', { commandId: 'readback-bound', actionIds: ['write'], result: { ...result, identity: { accountId: 'foreign', resourceId: 'resource' } } }), { code: 'ACCOUNT_MISMATCH' });
@@ -441,6 +657,56 @@ test('reconciliation rejects foreign scope and unrelated conditions', async (t) 
   assert.equal((await service.get(operation.id)).actions[0].status, 'unknown');
   await service.durable(operation.taskId, 'reconciliation', { commandId: 'readback-bound', actionIds: ['write'], result });
   assert.equal((await service.get(operation.id)).actions[0].status, 'confirmed');
+});
+
+async function reservedEffects(t, kinds, limits) {
+  const { service, input, advance } = await setup(t);
+  const expiresAt = new Date(Date.now() + 2 * 86400000).toISOString();
+  const op = await service.start({ ...input, authorization: { ...input.authorization, expiresAt, allowedActions: [...new Set(kinds)], limits } });
+  const actions = kinds.map((kind, i) => ({ type: 'click', kind, actionId: 'step-' + i }));
+  await service.command(op.id, { commandId: 'effects', kind: 'batch', payload: { actions } });
+  const request = (i, values) => ({ commandId: 'effects', actionId: actions[i].actionId, kind: kinds[i], effect: true,
+    accountId: 'account', resourceId: 'resource', origin: 'http://localhost:5555', ...values });
+  const authorize = (i, values) => service.durable(op.taskId, 'authorize', request(i, values));
+  const confirm = async (i, values) => {
+    await authorize(i, values);
+    for (const status of ['prepared', 'initiated', 'confirmed']) await service.durable(op.taskId, 'action', { ...request(i, values), status });
+  };
+  return { authorize, confirm, advance };
+}
+
+test('ads.adjust enforces bounds and cumulative absolute changes even without a per-change limit', async t => {
+  const { authorize, confirm } = await reservedEffects(t, ['ads.adjust', 'ads.adjust'], { min: 10, max: 100, maxCumulativeChange: 15 });
+  await confirm(0, { before: 90, proposed: 100 });
+  await authorize(1, { before: 100, proposed: 95 });
+  await assert.rejects(authorize(1, { before: 100, proposed: 94 }), { code: 'CUMULATIVE_LIMIT' });
+  for (const values of [{ before: 100, proposed: 101 }, { before: 10, proposed: 9 },
+    { before: 'invalid', proposed: 95 }, { before: 100, proposed: 'invalid' }]) {
+    await assert.rejects(authorize(1, values), { code: 'ADJUSTMENT_LIMIT' });
+  }
+  const single = await reservedEffects(t, ['ads.adjust'], { maxChange: 5 });
+  await single.authorize(0, { before: 30, proposed: 25 });
+  await assert.rejects(single.authorize(0, { before: 30, proposed: 24 }), { code: 'ADJUSTMENT_LIMIT' });
+});
+
+test('frequency, cooldown and daily limits use the same authorization and expire at their boundaries', async t => {
+  const { authorize, confirm, advance } = await reservedEffects(t, ['click', 'click', 'click'], { maxPerMinute: 1, cooldownMs: 90000, dailyMax: 2 });
+  await confirm(0);
+  await assert.rejects(authorize(1), { code: 'FREQUENCY_LIMIT' });
+  advance(60000);
+  await assert.rejects(authorize(1), { code: 'ACTION_COOLDOWN' });
+  advance(30000);
+  await confirm(1);
+  advance(90000);
+  await assert.rejects(authorize(2), { code: 'DAILY_LIMIT' });
+  advance(86400000 - 180000);
+  await authorize(2);
+});
+
+test('allowlisting a configuration action does not grant destructive permission', async t => {
+  const { authorize } = await reservedEffects(t, ['click', 'delete', 'ownership', 'dns', 'mail-routing']);
+  await authorize(0);
+  for (const i of [1, 2, 3, 4]) await assert.rejects(authorize(i), { code: 'DESTRUCTIVE_NOT_AUTHORIZED' });
 });
 
 test('stable social target/content prevents duplicate replies across decision IDs but permits a new evidenced inbound object', async (t) => {
@@ -452,10 +718,10 @@ test('stable social target/content prevents duplicate replies across decision ID
   const request = (id, object = 'resource') => ({ commandId: id, actionId: id, kind: 'social.reply', accountId: 'account', resourceId: 'resource', origin: 'http://localhost:5555', observedReplyToId: object });
   await service.command(operation.id, make('decision-one')); await service.durable(operation.taskId, 'authorize', request('decision-one'));
   for (const status of ['prepared', 'initiated', 'confirmed']) await service.durable(operation.taskId, 'action', { ...request('decision-one'), status });
-  await service.durable(operation.taskId, 'command-result', { commandId: 'decision-one', status: 'confirmed' }); tasks.get(operation.taskId).state = 'waiting';
+  await service.durable(operation.taskId, 'command-result', { commandId: 'decision-one', status: 'confirmed' }); tasks.get(operation.taskId).commandSlot = 2;
   await service.command(operation.id, make('decision-two', { ...interaction, conversationId: 'changed-unverified-label' }));
   await assert.rejects(service.durable(operation.taskId, 'authorize', request('decision-two')), { code: 'SOCIAL_INTERACTION_DUPLICATE' });
-  await service.durable(operation.taskId, 'command-result', { commandId: 'decision-two', status: 'stopped' }); tasks.get(operation.taskId).state = 'waiting';
+  await service.durable(operation.taskId, 'command-result', { commandId: 'decision-two', status: 'stopped' }); tasks.get(operation.taskId).commandSlot = 2;
   await service.command(operation.id, make('new-inbound', { ...interaction, replyToId: 'comment-2', replyToEvidence: { target: { selector: '#incoming-id' }, text: 'comment-2' } }));
   await assert.rejects(service.durable(operation.taskId, 'authorize', request('new-inbound', 'resource')), { code: 'SOCIAL_OBJECT_MISMATCH' });
   assert.equal((await service.durable(operation.taskId, 'authorize', request('new-inbound', 'comment-2'))).authorization.version, 1);
@@ -476,6 +742,9 @@ test('compact command get excludes history size while retaining all unknown safe
   t.diagnostic(JSON.stringify({ fullBytes, compactBytes, reductionPercent: 100 * (1 - compactBytes / fullBytes), unresolvedSafetyActionsRetained: compact.unresolvedActions.length }));
   assert.equal(compact.command.reply.result.text, 'current summary'); assert.equal(compact.status, 'paused'); assert.equal(compact.pauseReason.code, 'SAFETY_REVIEW'); assert.equal(compact.unresolvedActions[0].actionId, 'unknown-safety'); assert.equal(compact.omitted.otherCommandCount, 100);
   const schema = operationsSchema(); assert.deepEqual(schema.executionModes, ['batch', 'operations']); assert.equal(schema.selectionPolicy, 'auto');
+  assert.equal(Object.hasOwn(schema.examples, 'hostInput'), false);
+  assert.equal(Object.hasOwn(schema.examples, 'hostReceipt'), false);
+  assert.equal(Object.hasOwn(schema.examples.strictIdentityStart.budgets, 'maxHostCalls'), false);
   assert.equal(schema.examples.bootstrap.pageVersion, 'COPY_FRESH_PAGE_VERSION'); assert.equal(schema.examples.batch.pageVersion, 'COPY_FRESH_PAGE_VERSION');
   for (const name of ['observe', 'bootstrap', 'batch', 'reconcile']) validateFastCommand({ schemaVersion: 1, ...schema.examples[name] });
 });
@@ -496,7 +765,7 @@ test('partial reconciliation cannot clear a second uncertain external effect', a
   const expected = { target: { selector: '#result' }, text: 'actual approved value' };
   await service.command(operation.id, { commandId: 'two-effects', kind: 'batch', payload: { actions: [{ actionId: 'one', expected }, { actionId: 'two', expected }] } });
   for (const actionId of ['one', 'two']) for (const status of ['prepared', 'initiated', 'unknown']) await service.durable(operation.taskId, 'action', { commandId: 'two-effects', actionId, kind: 'click', accountId: 'account', resourceId: 'resource', status });
-  await service.durable(operation.taskId, 'command-result', { commandId: 'two-effects', status: 'unknown' }); tasks.get(operation.taskId).state = 'waiting';
+  await service.durable(operation.taskId, 'command-result', { commandId: 'two-effects', status: 'unknown' }); tasks.get(operation.taskId).commandSlot = 2;
   await service.command(operation.id, { commandId: 'partial-readback', kind: 'reconcile', payload: { actionIds: ['one'], verify: [expected] } });
   await assert.rejects(service.durable(operation.taskId, 'reconciliation', { commandId: 'partial-readback', actionIds: ['one'], result: { matched: true, identity: { accountId: 'account', resourceId: 'resource' }, url: 'http://localhost:5555/resource', verification: [expected] } }), { code: 'RECONCILIATION_INCOMPLETE' });
   assert.ok((await service.get(operation.id)).actions.every((action) => action.status === 'unknown'));
@@ -556,7 +825,7 @@ test('operation cursor defaults follow modes; explicit toggles persist without c
   await assert.rejects(service.start({ ...input, showWindow: 'true' }), { code: 'INVALID_WINDOW_PREFERENCE' });
   await assert.rejects(service.action(operations.id, { action: 'update', showWindow: true }), { code: 'WINDOW_POLICY_IMMUTABLE' });
   const batch = await service.start({ ...input, mode: 'batch' }); assert.equal(batch.cursorEnabled, false); assert.equal(batch.task.input.showCursor, false);
-  tasks.get(batch.taskId).state = 'waiting';
+  tasks.get(batch.taskId).commandSlot = 2;
   await service.action(batch.id, { action: 'resume', mode: 'operations' }); assert.equal((await service.get(batch.id)).cursorEnabled, true, 'Mode default changes only when there is no explicit cursor preference');
   const overridden = await service.start({ ...input, mode: 'batch', showCursor: true }); assert.equal(overridden.cursorEnabled, true);
   await assert.rejects(service.start({ ...input, showCursor: 'yes' }), { code: 'INVALID_CURSOR_PREFERENCE' });
@@ -566,12 +835,13 @@ test('operation cursor defaults follow modes; explicit toggles persist without c
   let current = await service.get(operations.id); assert.equal(current.cursorEnabled, false); assert.equal(current.runtimeOptions.showCursor, false);
   assert.equal(current.manualLock, true); assert.equal(current.status, 'paused'); assert.deepEqual(current.authorization, before.authorization); assert.deepEqual(current.counters, before.counters);
   assert.deepEqual(controls.at(-1).control, { action: 'cursor', visible: false });
-  tasks.get(operations.taskId).state = 'waiting';
+  tasks.get(operations.taskId).commandSlot = 2;
   await service.action(operations.id, { action: 'resume', mode: 'batch' });
+  assert.equal(controls.filter(item => item.control.action === 'resume').length, 0);
   current = await service.get(operations.id); assert.equal(current.cursorEnabled, false); assert.equal(current.mode, 'batch');
   const ordinary = publicTask({ id: 'free', mode: 'batch', state: 'queued', operationId: 'untrusted', cursorEnabled: true });
   assert.equal(ordinary.operationId, undefined); assert.equal(ordinary.cursorEnabled, undefined);
-  const controlled = publicTask({ id: 'builtin', builtin: 'fast-operations', operationId: 'op', mode: 'operations', cursorEnabled: false, state: 'waiting' });
+  const controlled = publicTask({ id: 'builtin', builtin: 'fast-operations', operationId: 'op', mode: 'operations', cursorEnabled: false, state: 'running' });
   assert.equal(controlled.operationId, 'op'); assert.equal(controlled.cursorEnabled, false);
 });
 
@@ -581,7 +851,7 @@ test('dialog acknowledgement abandons only effect-free preparation, keeps takeov
   await service.command(operation.id, { commandId: 'interrupted-preparation', kind: 'batch', pageId: 'page-current', pageVersion: '1:current-document:0', payload: { actions: [{ actionId: 'prepare', type: 'fill', effect: false, expected: { text: 'prepared' } }] } });
   for (const status of ['prepared', 'initiated', 'unknown']) await service.durable(operation.taskId, 'action', { commandId: 'interrupted-preparation', actionId: 'prepare', kind: 'click', accountId: 'account', resourceId: 'resource', status });
   await service.durable(operation.taskId, 'command-result', { commandId: 'interrupted-preparation', status: 'unknown' });
-  await service.action(operation.id, { action: 'takeover' }); tasks.get(operation.taskId).state = 'waiting';
+  await service.action(operation.id, { action: 'takeover' }); tasks.get(operation.taskId).commandSlot = 2;
   const acknowledgement = { commandId: 'ack-dialog', kind: 'control', pageId: 'page-current', pageVersion: '2:current-document:3', payload: { action: 'acknowledge-dialog', reason: 'Root inspected a benign dismissed alert and abandons interrupted preparation' } };
   await service.command(operation.id, acknowledgement);
   const evidence = { commandId: acknowledgement.commandId, pageId: acknowledgement.pageId, pageVersion: acknowledgement.pageVersion, reason: acknowledgement.payload.reason, accountId: 'account', resourceId: 'resource', origin: 'http://localhost:5555' };
@@ -592,7 +862,7 @@ test('dialog acknowledgement abandons only effect-free preparation, keeps takeov
   const external = await service.start(input);
   await service.command(external.id, { commandId: 'unknown-submit', kind: 'batch', payload: { actions: [{ actionId: 'submit', type: 'click', expected: { text: 'saved' } }] } });
   for (const status of ['prepared', 'initiated', 'unknown']) await service.durable(external.taskId, 'action', { commandId: 'unknown-submit', actionId: 'submit', kind: 'click', accountId: 'account', resourceId: 'resource', status });
-  await service.durable(external.taskId, 'command-result', { commandId: 'unknown-submit', status: 'unknown' }); tasks.get(external.taskId).state = 'waiting';
+  await service.durable(external.taskId, 'command-result', { commandId: 'unknown-submit', status: 'unknown' }); tasks.get(external.taskId).commandSlot = 2;
   await service.command(external.id, acknowledgement);
   await assert.rejects(service.durable(external.taskId, 'dialog-acknowledgement', evidence), { code: 'RECONCILIATION_REQUIRED' });
   result = await service.get(external.id); assert.equal(result.actions[0].status, 'unknown');
@@ -626,7 +896,7 @@ test('recreated Worker resumes with startup cursor preference without premature 
     assert.equal(resumed.task.input.showCursor, explicit ?? true); assert.equal(resumed.cursorEnabled, explicit ?? true);
     assert.equal(controls.filter((item) => item.id === resumed.taskId && item.control.action === 'cursor').length, 0);
     assert.equal(resumed.commands.at(-1).delivered, false);
-    tasks.get(resumed.taskId).state = 'waiting'; await service.tick();
+    Object.assign(tasks.get(resumed.taskId), { state: 'running', commandSlot: 2 }); await service.tick();
     assert.equal((await service.get(operation.id)).commands.at(-1).delivered, true);
     await service.durable(resumed.taskId, 'command-result', { commandId: resumed.pending, status: 'confirmed' });
     const updated = await service.action(operation.id, { action: 'update', showCursor: !(explicit ?? true) });
@@ -670,7 +940,7 @@ async function navigationReadbackFixture(t, original, { recordKind = original.ki
     commandId: 'navigation-command', actionId: definition.actionId, accountId: 'account', resourceId: 'source-resource',
     expectedIdentity: { accountId: 'account', resourceId: 'source-resource' }, kind: recordKind, effect: requestedEffect, before: 'source-view', proposed: original.value, status
   });
-  await service.durable(operation.taskId, 'command-result', { commandId: 'navigation-command', status: 'unknown' }); tasks.get(operation.taskId).state = 'waiting';
+  await service.durable(operation.taskId, 'command-result', { commandId: 'navigation-command', status: 'unknown' }); tasks.get(operation.taskId).commandSlot = 2;
   await service.command(operation.id, { commandId: 'destination-readback', kind: 'reconcile', payload: { actionIds: [definition.actionId], verify: [original.expected] } });
   const result = { matched: true, identity: { accountId: 'account', resourceId: 'destination-resource' }, url: 'http://localhost:5555/site', verification: [original.expected] };
   const reconcile = (override = {}) => service.durable(operation.taskId, 'reconciliation', { commandId: 'destination-readback', actionIds: [definition.actionId], result: { ...result, ...override } });

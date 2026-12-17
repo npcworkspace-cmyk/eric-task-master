@@ -108,8 +108,8 @@ export function createStructuralLessons(store, now = Date.now, { siteSkillScene,
     return {owner:digest('owner',profileId), site:digest('site',host), origin:scene.url.origin, shape};
   }
   return {
-    async load() {
-      const state = await store.read();
+    async load(snapshot = store.read()) {
+      const state = await snapshot;
       if (state.schemaVersion !== 1 || !Array.isArray(state.rules) || !Array.isArray(state.structures)) return;
       rows = state.structures.slice(-limit).filter(r => fresh(r) && [r.owner,r.site,r.evidence].every(validHash) &&
         ['grid','table','list'].includes(r.kind) && methods.has(r.pattern))

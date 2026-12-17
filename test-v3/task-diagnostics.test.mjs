@@ -126,6 +126,9 @@ function baseTask(overrides = {}) {
 test('script interaction failures recommend live diagnosis, not a blind rewrite', () => {
   const failed = { state: 'error', failureScreenshot: 'failure.png', error: { message: 'locator.click: Timeout after 3000 ms' } };
   assert.equal(publicTask(failed).recovery.retryScript, false);
+  assert.equal(publicTask({...failed,outputClearedAt:'2026-01-01'}).recovery,undefined);
+  assert.equal(publicTask({...failed,failureScreenshot:'unknown.png'}).recovery,undefined);
+  assert.doesNotMatch(publicTask({...failed,progress:{phase:'password=mockSecret123'}}).progress.phase,/mockSecret123/);
   assert.equal(publicTask({ ...failed, builtin: 'fast-operations' }).recovery, undefined);
   assert.equal(publicTask({ ...failed, error: { message: 'disk full' } }).recovery, undefined);
 });

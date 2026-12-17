@@ -9,7 +9,40 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { ProfileStore } from '../src/lib/profile-store.mjs';
 import { createTaskService } from '../src/runtime/task-service.mjs';
 import { runTaskWorker } from '../src/runtime/task-worker.mjs';
+import { defaultWorkerFactory, sendCleanupWithAck } from '../src/runtime/worker-channel.mjs';
 import { removeTestTree } from './test-fs.mjs';
+
+test('embedded manager does not pass inline Node options to the file worker', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'etm-fork-'));
+  t.after(() => removeTestTree(dir));
+  const file = path.join(dir, 'worker.mjs');
+  await writeFile(file, 'process.exitCode = process.execArgv.length ? 1 : 0; process.disconnect();');
+  let child;
+  const saved = process.execArgv;
+  try {
+    process.execArgv = ['--input-type=module'];
+    child = defaultWorkerFactory(file);
+  } finally { process.execArgv = saved; }
+  assert.equal(await new Promise((resolve,reject) => {
+    child.once('error',reject);
+    child.once('exit',resolve);
+  }), 0);
+});
+
+test('shared worker cleanup matches both kind and ID, and releases listeners on disconnect', async () => {
+  const messages = [];
+  const channel = Object.assign(new EventEmitter(), { connected: true, send: message => messages.push(message) });
+  const task = sendCleanupWithAck({ type: 'cleanup' }, 1000, channel);
+  const manual = sendCleanupWithAck({ type: 'closed' }, 1000, channel);
+  channel.emit('message', { type: 'closed_ack', cleanupId: messages[0].cleanupId });
+  channel.emit('message', { type: 'closed_ack', cleanupId: messages[1].cleanupId });
+  assert.equal(await manual, true);
+  assert.equal(channel.listenerCount('message'), 1);
+  channel.emit('disconnect');
+  assert.equal(await task, false);
+  assert.equal(channel.listenerCount('message'), 0);
+  assert.equal(channel.listenerCount('disconnect'), 0);
+});
 
 async function eventually(predicate, label) {
   const deadline = performance.now() + 5_000;

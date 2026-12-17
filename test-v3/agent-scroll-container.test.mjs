@@ -25,6 +25,7 @@ test('real Chrome scrolls only the pinned grid and reports actual positions desp
   <div id="clip" class="test-region"><div></div></div>
   <div id="vertical" class="test-region"><div></div></div>
   <div data-private><div id="private" class="test-region" style="overflow:auto"><div></div></div></div>
+  <div data-secret><div id="secret" class="test-region" style="overflow:auto"><div></div></div></div>
   <script>
     const grid = document.querySelector('#grid');
     const row = document.querySelector('#recycled');
@@ -59,7 +60,7 @@ test('real Chrome scrolls only the pinned grid and reports actual positions desp
   for (const selector of ['#clip', '#vertical']) {
     await assert.rejects(scrollAgentContainer(page.locator(selector), { x: 60 }), { code: 'SCROLL_TARGET_NOT_CONTAINER' });
   }
-  for (const selector of ['body', 'html', '#private']) {
+  for (const selector of ['body', 'html', '#private', '#secret']) {
     await assert.rejects(scrollAgentContainer(page.locator(selector), { y: 60 }), { code: 'SCROLL_TARGET_UNSAFE' });
   }
   await assert.rejects(scrollAgentContainer(grid, { y: Infinity }), { code: 'INVALID_CONTAINER_SCROLL' });

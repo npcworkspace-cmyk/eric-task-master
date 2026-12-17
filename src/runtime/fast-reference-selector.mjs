@@ -1,5 +1,4 @@
 export const FAST_REFERENCE_ENGINE = 'etm_ref';
-const registrations = new WeakMap();
 
 // A native selector resolves the originally observed node on every Playwright
 // actionability poll. No ordinal CSS path, DOM attribute or replacement match.
@@ -20,18 +19,21 @@ export function fastReferenceEngine() {
   return { query: (root, selector) => queryAll(root, selector)[0] || null, queryAll };
 }
 
-export async function registerFastReferenceSelector(playwright) {
-  const selectors = playwright?.selectors;
-  // Worker unit models may implement only Chromium launch. Real bundled
-  // Playwright registers here before context/page creation; refs never fall
-  // back to CSS if an unsupported adapter omits selector-engine support.
-  if (!selectors?.register) return false;
-  let registered = registrations.get(selectors);
-  if (!registered) {
-    registered = Promise.resolve().then(() => selectors.register(FAST_REFERENCE_ENGINE, fastReferenceEngine));
-    registrations.set(selectors, registered);
-    registered.catch(() => { registrations.delete(selectors); });
-  }
-  await registered;
-  return true;
+// Share initialization only inside the same Playwright registry and world.
+// Failed registration never falls back to CSS and can be retried on next launch.
+export function selectorRegistration(...args) {
+  const pending = new WeakMap();
+  return async playwright => {
+    const selectors = playwright?.selectors;
+    if (!selectors?.register) return false;
+    if (!pending.has(selectors)) {
+      const ready = Promise.resolve().then(() => selectors.register(...args));
+      pending.set(selectors,ready);
+      ready.catch(() => pending.delete(selectors));
+    }
+    await pending.get(selectors);
+    return true;
+  };
 }
+
+export const registerFastReferenceSelector = selectorRegistration(FAST_REFERENCE_ENGINE, fastReferenceEngine);

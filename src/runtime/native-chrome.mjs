@@ -94,7 +94,9 @@ export async function createNativeChrome(profile, {
     throw nativeError('PROFILE_PATH_UNAVAILABLE', 'An absolute Chrome Profile path is required');
   }
   if (signal?.aborted) throw signal.reason;
-  const before = await probeProfile(directory).catch(() => 'unknown');
+  const usage = () => probeProfile(directory).catch(() => 'unknown');
+  const before = await usage();
+  if (signal?.aborted) throw signal.reason;
   if (before !== 'inactive') {
     throw nativeError('PROFILE_IN_USE', 'The Profile is already open or its process ownership cannot be confirmed');
   }
@@ -114,7 +116,7 @@ export async function createNativeChrome(profile, {
   child.once('exit', () => { exited = true; });
   child.once('error', (error) => { spawnError = error; exited = true; });
   const hasExited = () => exited || child.exitCode !== null || child.signalCode !== null;
-  const inactive = async () => hasExited() && await probeProfile(directory).catch(() => 'unknown') === 'inactive';
+  const inactive = async () => hasExited() && await usage() === 'inactive';
 
   return {
     get pid() { return supervisor ? supervisor.pid : child.pid; },
@@ -124,8 +126,10 @@ export async function createNativeChrome(profile, {
         if (readySignal?.aborted) throw readySignal.reason;
         if (spawnError || hasExited()) throw nativeError('CHROME_LAUNCH_FAILED', 'Chrome exited before its Profile opened', spawnError);
         if (supervisor && !supervisor.pid) { await pause(pollMs); continue; }
-        const usage = await probeProfile(directory).catch(() => 'unknown');
-        if (usage === 'active' && !hasExited()) return;
+        const state = await usage();
+        if (readySignal?.aborted) throw readySignal.reason;
+        if (now() >= deadline) break;
+        if (state === 'active' && !hasExited()) return;
         await pause(pollMs);
       }
       throw nativeError('CHROME_LAUNCH_FAILED', 'Chrome did not open its Profile in time');

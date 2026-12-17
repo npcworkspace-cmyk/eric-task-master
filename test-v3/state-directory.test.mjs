@@ -113,6 +113,14 @@ test('default discovery reuses a legacy packaged Manager without a host-specific
   assert.equal(JSON.stringify(chosen).includes(packaged.managerToken), false);
 });
 
+test('cold discovery checks for conflicting installations beyond its first I/O group', async t => {
+  const {environment} = await fixture(t);
+  await state(environment.sharedRoot,'x');
+  for (let i=0;i<22;i++) await mkdir(path.join(environment.packageRoot,'Package-'+i),{recursive:true});
+  await state(path.join(environment.packageRoot,'Z','LocalCache','Local','eric-task-master'),'y');
+  await assert.rejects(chooseDefaultState({environment}),{code:'MANAGER_STATE_AMBIGUOUS'});
+});
+
 test('cold ambiguous legacy stores never silently select one or create blank data', async (t) => {
   const { environment } = await fixture(t);
   await state(environment.legacyRoot, 'e');
@@ -145,6 +153,8 @@ test('damaged default locator fails closed instead of replacing or ignoring it',
   await writeFile(environment.locatorFile, '{broken');
   await assert.rejects(chooseDefaultState({ environment }), { code: 'MANAGER_LOCATION_INVALID' });
   assert.equal(await readFile(environment.locatorFile, 'utf8'), '{broken');
+  await writeFile(environment.locatorFile,'null');
+  await assert.rejects(chooseDefaultState({environment}), {code:'MANAGER_LOCATION_INVALID'});
 });
 
 test('a project Manager cannot become the shared default through public health', async (t) => {

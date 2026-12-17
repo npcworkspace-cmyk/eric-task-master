@@ -113,6 +113,18 @@ test('Windows cannot mistake a failed or cancelled supervisor launch for active 
   assert.equal(f.child.stdin.writableEnded, false, 'never signal an exited launcher');
 });
 
+test('a cancellation during a slow process lookup cannot acknowledge readiness', async()=>{
+  const f=fixture();
+  const controller=new AbortController();
+  const browser=await createNativeChrome({userDataDir:f.directory},{...f.options,probeProfile:async()=>{
+    if(!f.spawned) return 'inactive';
+    controller.abort(new Error('cancelled during lookup'));
+    return 'active';
+  }});
+  await assert.rejects(browser.ready({signal:controller.signal}),/cancelled during lookup/);
+  f.exit();
+});
+
 test('pre-existing or unobservable Profile usage never spawns another Chrome', async () => {
   for (const usage of ['active', 'unknown']) {
     const f = fixture(); f.usage = usage;

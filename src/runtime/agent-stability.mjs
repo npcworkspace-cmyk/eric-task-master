@@ -5,9 +5,16 @@ function sampleViewport() {
   if (!root || !body) return [0, 0];
   const w = root.clientWidth || innerWidth, h = root.clientHeight || innerHeight;
   const layout = [performance.timeOrigin, w, h, scrollX, scrollY, root.scrollHeight, body.childElementCount];
+  // Reuse geometry only within this synchronous sample. Each quiet-period
+  // check reads fresh boxes even for a previously seen node.
+  const boxes = new WeakMap(), inspected = new WeakSet();
+  const box = node => {
+    if (!boxes.has(node)) boxes.set(node, node.getBoundingClientRect());
+    return boxes.get(node);
+  };
   const rect = node => {
     if (!node) return layout.push(0, 0, 0, 0);
-    const b = node.getBoundingClientRect();
+    const b = box(node);
     layout.push(Math.round(b.left), Math.round(b.top), Math.round(b.width), Math.round(b.height));
   };
   const main = document.querySelector('main,[role=main]');
@@ -21,7 +28,7 @@ function sampleViewport() {
   const modal = document.querySelector('dialog[open],[aria-modal=true],[role=dialog],[role=alertdialog]');
   let blocked = 0;
   if (modal) {
-    const b = modal.getBoundingClientRect();
+    const b = box(modal);
     if (b.width && b.height && modal.contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2))) blocked = 1;
   }
   for (const [x, y] of [[.5, .5], [.25, .25], [.75, .75]]) {
@@ -30,9 +37,11 @@ function sampleViewport() {
     if (hit?.closest('dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]')) blocked = 1;
     let el = hit;
     for (let i = 0; el && el !== body && el !== root && i < 8; i++, el = el.parentElement) {
+      if (inspected.has(el)) continue;
+      inspected.add(el);
       const style = getComputedStyle(el);
       if (style.position !== 'fixed' && style.position !== 'absolute') continue;
-      const b = el.getBoundingClientRect();
+      const b = box(el);
       if (b.width >= .8 * w && b.height >= .8 * h &&
           (Number(style.opacity) === 0 || !el.firstElementChild || Number(style.zIndex) > 0)) blocked = 1;
     }

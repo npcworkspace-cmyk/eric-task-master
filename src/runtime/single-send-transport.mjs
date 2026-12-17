@@ -15,11 +15,6 @@ export function validateTransport(value, { pageUrl, origins } = {}) {
   return { url: value.url, method: 'POST', bodySha256: value.bodySha256, maxBodyBytes: value.maxBodyBytes };
 }
 
-export function jsonTransport(url, body, maxBodyBytes = SINGLE_SEND_MAX_BYTES) {
-  const bytes = Buffer.from(JSON.stringify(body));
-  return validateTransport({ url, method: 'POST', bodySha256: bodySha256(bytes), maxBodyBytes });
-}
-
 function sensitiveJson(value, depth = 0) {
   if (depth > 12) return true;
   if (!value || typeof value !== 'object') return false;

@@ -239,7 +239,7 @@ export function createSiteLearning(store, { now, siteSkillScene, usable, cleanRo
       current.set(key, current.has(key) ? null : item);
     }
     const pageHash = hashSiteSkillName(url.href);
-    const rules = list(await store.read(), url.hostname, profileId, true);
+    const rules = await store.project(state => list(state, url.hostname, profileId, true));
     const hints = [];
     for (const rule of rules.reverse().sort((a,b)=>Number(b.status==='active')-Number(a.status==='active'))) {
       if (rule.pageHash !== pageHash) continue;
@@ -436,8 +436,11 @@ export function createSiteLearning(store, { now, siteSkillScene, usable, cleanRo
       hash(row.approach.pageHash) && hash(row.approach.nameHash));
   }
 
-  async function approaches(profileId, site, goalHash, pageHash, discover=false) {
-    const state=await store.read();
+  function approaches(profileId, site, goalHash, pageHash, discover = false) {
+    return store.project(state => rankRoutes(state, profileId, site, goalHash, pageHash, discover));
+  }
+
+  function rankRoutes(state, profileId, site, goalHash, pageHash, discover) {
     const rows=privateRoutes(profileId,site,state).filter(r=>r.approach.goalHash===goalHash);
     const sources=rows.filter(r=>r.approach.pageHash===pageHash);
     const denied=sources.filter(r=>semantic(r).review==='rejected');

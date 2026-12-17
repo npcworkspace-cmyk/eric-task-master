@@ -80,9 +80,8 @@ export function armAgentActionEvidence(page, spec, { signal, timeoutMs = 5000, o
   const requests = new WeakMap();
   let timer;
   let settled = false;
-  let resolve, reject;
   let version = 0;
-  const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+  const {promise, resolve, reject} = Promise.withResolvers();
   // An immediate action failure can occur before the caller starts awaiting.
   void promise.catch(() => {});
   const on = (name, callback) => {
@@ -94,7 +93,7 @@ export function armAgentActionEvidence(page, spec, { signal, timeoutMs = 5000, o
     if (settled) return;
     settled = true;
     clearTimeout(timer);
-    for (const [name, callback] of listeners) page.off(name, callback);
+    for (const [name, callback] of listeners.splice(0)) page.off(name, callback);
     for (const clean of popupCleanups) clean();
     signal?.removeEventListener('abort', abort);
     armed.delete(page);
@@ -104,7 +103,12 @@ export function armAgentActionEvidence(page, spec, { signal, timeoutMs = 5000, o
   const abort = () => settle(null, evidenceError('ACTION_EVIDENCE_ABORTED', 'Action evidence was cancelled'));
   const close = () => settle(null, evidenceError('ACTION_EVIDENCE_PAGE_CLOSED', 'The selected page closed before evidence arrived'));
   const navigation = (changed) => {
-    if (changed === source || changed === main) version += 1;
+    if (changed === source || changed === main) {
+      version += 1;
+      // Old about:blank children can no longer prove anything about this
+      // document. Release their listeners and bounded slots immediately.
+      for (const clean of popupCleanups) clean();
+    }
   };
   const sourceDetached = (changed) => {
     if (changed === source) settle(null, evidenceError('ACTION_EVIDENCE_FRAME_DENIED', 'The source frame detached before evidence arrived'));

@@ -57,8 +57,10 @@ export function createAgentNetwork() {
     if (!owner || owner !== active || owner.stopped) return;
     owner.stopped = true;
     clearTimeout(owner.timer);
-    owner.page.off?.('framenavigated', owner.navigate);
-    owner.page.off?.('close', owner.close);
+    for (const [emitter, name, handler] of owner.listeners) emitter.off(name, handler);
+    owner.listeners.length = 0;
+    owner.http.clear();
+    owner.sockets.clear();
     await owner.session.detach().catch(() => {});
   }
   function headersValue(headers, name) {
@@ -102,7 +104,12 @@ export function createAgentNetwork() {
       await session.detach().catch(() => {});
       throw code('The observed page left its authorized origin while starting capture.');
     }
-    const capture = { session, page, stopped: false, origin, rows: [], seq: 0, dropped: 0, http: new Map(), sockets: new Map() };
+    const capture = { session, page, stopped: false, origin, rows: [], seq: 0, dropped: 0,
+      http: new Map(), sockets: new Map(), listeners: [] };
+    const listen = (name, handler, emitter = session) => {
+      emitter.on(name, handler);
+      capture.listeners.push([emitter, name, handler]);
+    };
     const add = (row) => {
       if (capture !== active || capture.stopped) return;
       capture.rows.push({ sequence: ++capture.seq, ...row });
@@ -120,14 +127,18 @@ export function createAgentNetwork() {
       if (typeof request.postData !== 'string' || Buffer.byteLength(request.postData) > maxPostData) return false;
       try { return JSON.parse(request.postData)?.operationName === graphqlOperation; } catch { return false; }
     };
-    session.on('Network.requestWillBeSent', ({ requestId, request }) => {
+    listen('Network.requestWillBeSent', ({ requestId, request }) => {
+      // A redirect reuses requestId. It must never inherit a prior path's
+      // projection, even when we do not track the replacement request.
+      capture.http.delete(requestId);
       const url = matched(request.url);
-      if (!url) { capture.http.delete(requestId); return; }
-      if ((prefix && matchesPath(url.pathname, prefix) || errors) && capture.http.size < 300) {
-        capture.http.set(requestId, { origin: url.origin, route: routeId(url.pathname), interested: Boolean(prefix && matchesPath(url.pathname, prefix) && graphqlMatches(request)), method: request.method, body: false, eventStream: false, encoded: 0, decoded: 0 });
-      }
+      if (!url || capture.http.size >= 300) return;
+      const selected = prefix && matchesPath(url.pathname, prefix);
+      if (!selected && !errors) return;
+      capture.http.set(requestId, { origin: url.origin, route: routeId(url.pathname), method: request.method,
+        interested: Boolean(selected && graphqlMatches(request)), body: false, eventStream: false, encoded: 0, decoded: 0 });
     });
-    session.on('Network.responseReceived', ({ requestId, response, type }) => {
+    listen('Network.responseReceived', ({ requestId, response, type }) => {
       const entry = capture.http.get(requestId);
       if (!entry) return;
       if (matched(response.url)?.origin !== entry.origin) { capture.http.delete(requestId); return; }
@@ -140,15 +151,15 @@ export function createAgentNetwork() {
         /(?:^|[+/])json(?:;|$)/iu.test(response.mimeType || '') &&
         (lengthHeader === undefined || (Number.isSafeInteger(length) && length > 0 && length <= maxJsonBody));
     });
-    session.on('Network.dataReceived', ({ requestId, dataLength, encodedDataLength }) => {
+    listen('Network.dataReceived', ({ requestId, dataLength, encodedDataLength }) => {
       const entry = capture.http.get(requestId);
       if (!entry?.body) return;
       entry.decoded += Math.max(0, Number(dataLength) || 0);
       entry.encoded += Math.max(0, Number(encodedDataLength) || 0);
       if (entry.decoded > maxJsonBody || entry.encoded > maxWireBytes) entry.body = false;
     });
-    session.on('Network.loadingFailed', ({ requestId }) => capture.http.delete(requestId));
-    session.on('Network.loadingFinished', ({ requestId, encodedDataLength }) => {
+    listen('Network.loadingFailed', ({ requestId }) => capture.http.delete(requestId));
+    listen('Network.loadingFinished', ({ requestId, encodedDataLength }) => {
       const entry = capture.http.get(requestId);
       capture.http.delete(requestId);
       if (!entry?.body || capture.stopped || encodedDataLength > maxWireBytes) return;
@@ -158,27 +169,27 @@ export function createAgentNetwork() {
         if (data) add({ type: 'json', route: entry.route, data });
       }).catch(() => {});
     });
-    if (errors) session.on('Runtime.consoleAPICalled', ({ type, stackTrace }) => {
+    if (errors) listen('Runtime.consoleAPICalled', ({ type, stackTrace }) => {
       const first = stackTrace?.callFrames?.[0];
       const url = matched(first?.url);
       if (type === 'error' && url) add({ type: 'console-error', route: routeId(url.pathname), line: first.lineNumber });
     });
-    if (errors) session.on('Runtime.exceptionThrown', ({ exceptionDetails }) => {
+    if (errors) listen('Runtime.exceptionThrown', ({ exceptionDetails }) => {
       const url = matched(exceptionDetails?.url);
       if (url) add({ type: 'uncaught-exception', route: routeId(url.pathname), line: exceptionDetails.lineNumber });
     });
     if (streams) {
-      session.on('Network.eventSourceMessageReceived', ({ requestId, data }) => {
+      listen('Network.eventSourceMessageReceived', ({ requestId, data }) => {
         const entry = capture.http.get(requestId);
         const selected = entry?.eventStream && safeData(data, pick);
         if (selected) add({ type: 'sse', route: entry.route, data: selected });
       });
-      session.on('Network.webSocketCreated', ({ requestId, url: value }) => {
+      listen('Network.webSocketCreated', ({ requestId, url: value }) => {
         const url = matched(value, true);
         if (url && matchesPath(url.pathname, prefix) && capture.sockets.size < 40) capture.sockets.set(requestId, routeId(url.pathname));
       });
-      session.on('Network.webSocketClosed', ({ requestId }) => capture.sockets.delete(requestId));
-      session.on('Network.webSocketFrameReceived', ({ requestId, response }) => {
+      listen('Network.webSocketClosed', ({ requestId }) => capture.sockets.delete(requestId));
+      listen('Network.webSocketFrameReceived', ({ requestId, response }) => {
         const route = capture.sockets.get(requestId);
         if (route && response?.opcode === 1 && pick.length) {
           const data = safeData(response.payloadData, pick);
@@ -186,17 +197,15 @@ export function createAgentNetwork() {
         }
       });
     }
-    capture.navigate = (frame) => {
+    active = capture;
+    listen('framenavigated', frame => {
       // Additional response origins never extend control of the observed page.
       if (frame === page.mainFrame() && pageOrigin(frame.url()) !== origin) {
         capture.rows.length = 0;
         void stop(capture);
       }
-    };
-    capture.close = () => void stop(capture);
-    active = capture;
-    page.on('framenavigated', capture.navigate);
-    page.on('close', capture.close);
+    }, page);
+    listen('close', () => void stop(capture), page);
     try {
       await session.send('Network.enable', { maxTotalBufferSize: maxJsonBody * 4, maxResourceBufferSize: maxJsonBody, maxPostDataSize: graphqlOperation ? maxPostData : 0 });
       if (errors) await session.send('Runtime.enable');

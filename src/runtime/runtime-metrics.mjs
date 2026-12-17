@@ -10,9 +10,8 @@ export function createRuntimeMetrics(clock = () => performance.now()) {
     const now = clock();
     if (now - stage.last > staleMs) { stage.constrained = false; stage.hot = stage.cool = 0; }
     stage.last = now;
-    if (stage.samples.length >= capacity) stage.samples.shift();
-    stage.samples.push(ms);
-    stage.total++;
+    // Quantiles sort a copy, so arrival order costs nothing to discard.
+    stage.samples[stage.total++ % capacity] = ms;
     if (!Object.hasOwn(limits, name)) return;
     // One compaction or navigation spike should not throttle a healthy queue.
     if (ms >= limits[name]) {

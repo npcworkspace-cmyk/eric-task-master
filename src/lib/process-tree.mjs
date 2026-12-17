@@ -123,7 +123,7 @@ function capture(command, args, timeoutMs = 5_000) {
   });
 }
 
-async function probeLinuxProfile(userDataDir) {
+async function probeLinuxProfiles(directories) {
   let entries;
   try {
     entries = await readdir('/proc', { withFileTypes: true });
@@ -148,7 +148,7 @@ async function probeLinuxProfile(userDataDir) {
     }
     const args = source.toString('utf8').split('\0').filter(Boolean);
     const commandLine = args.map((arg) => arg.includes(' ') ? `"${arg}"` : arg).join(' ');
-    if (commandLineUsesProfile(commandLine, userDataDir)) return 'active';
+    if (directories.some(dir => commandLineUsesProfile(commandLine, dir))) return 'active';
   }
   return 'inactive';
 }
@@ -158,16 +158,23 @@ async function probeLinuxProfile(userDataDir) {
  * Only an explicit --user-data-dir argument equal to the resolved Profile path
  * counts as active; ambiguous enumeration failures remain fenced as unknown.
  */
-export async function probeChromeProfileUsage(userDataDir, {
+export function probeChromeProfileUsage(userDataDir, options) {
+  return probeChromeProfiles([userDataDir], options);
+}
+
+// A single point-in-time inventory for an all-or-nothing operation. Never
+// reuse the result for another lease, launch, migration or cleanup attempt.
+export async function probeChromeProfiles(directories, {
   platform = process.platform, captureProcessList = capture
 } = {}) {
-  if (typeof userDataDir !== 'string' || !userDataDir) return 'unknown';
-  if (platform === 'linux') return probeLinuxProfile(userDataDir);
-
+  if (!Array.isArray(directories) || !directories.length ||
+      directories.some(dir => typeof dir !== 'string' || !dir)) return 'unknown';
+  if (platform === 'linux') return probeLinuxProfiles(directories);
+  let source;
   if (platform === 'win32') {
     // Query WMI directly to avoid importing CimCmdlets inside the first probe's
     // five-second budget. Keep one bounded query and request only CommandLine.
-    const source = await captureProcessList('powershell.exe', [
+    source = await captureProcessList('powershell.exe', [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
       "$ErrorActionPreference='Stop'; $OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); "
       + "$profileQuery=[wmisearcher]\"SELECT CommandLine FROM Win32_Process WHERE Name = 'chrome.exe'\"; "
@@ -175,20 +182,14 @@ export async function probeChromeProfileUsage(userDataDir, {
       + 'if ($null -ne $chromeProcess.CommandLine) { $chromeProcess.CommandLine } } } '
       + 'finally { $profileQuery.Dispose() }'
     ]);
-    if (source === null) return 'unknown';
-    return source.split(/\r?\n/u).some((line) => commandLineUsesProfile(line, userDataDir))
-      ? 'active'
-      : 'inactive';
+  } else if (platform === 'darwin') {
+    source = await captureProcessList('ps', ['-Aww', '-o', 'comm=', '-o', 'command=']);
   }
-
-  if (platform === 'darwin') {
-    const source = await captureProcessList('ps', ['-Aww', '-o', 'comm=', '-o', 'command=']);
-    if (source === null) return 'unknown';
-    return source.split(/\r?\n/u).some((line) => (
-      /(?:Google Chrome|Chromium)/u.test(line) && commandLineUsesProfile(line, userDataDir)
-    )) ? 'active' : 'inactive';
-  }
-  return 'unknown';
+  if (typeof source !== 'string') return 'unknown';
+  const lines = source.split(/\r?\n/u).filter(line => /--user-data-dir/iu.test(line) &&
+    (platform !== 'darwin' || /(?:Google Chrome|Chromium)/u.test(line)));
+  return directories.some(dir => lines.some(line => commandLineUsesProfile(line, dir,
+    {caseInsensitive: platform === 'win32'}))) ? 'active' : 'inactive';
 }
 
 function signalProcessGroup(pid, signal) {

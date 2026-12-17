@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { chmod, copyFile, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import {
   ROOT,
   copyApplication,

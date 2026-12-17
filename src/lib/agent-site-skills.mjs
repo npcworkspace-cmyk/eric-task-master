@@ -214,53 +214,66 @@ function cleanRouteUrl(url) {
 // This is a trace of previously observed public navigation, not an executable
 // script. Only the exact current page and unique semantic target can rebind.
 export function siteSkillRoute(route, read, target, text) {
-  const reject = () => fail('A route needs complete, stable, same-origin link scenes and a matching semantic heading read.', 'INVALID_SITE_ROUTE');
+  // Only emit fixed categories and the one-based scene index. URLs, labels,
+  // command IDs and receipt contents stay inside the private evidence store.
+  let step = 0;
+  const reject = reason => fail(`Route evidence rejected ${step ? `at step ${step}` : 'before navigation'}: ${reason}.`, 'INVALID_SITE_ROUTE');
   const { readProof: proof } = read.reply;
   if (target.role !== 'heading' || target.name.length > 160 || !proof || !Array.isArray(route) ||
-      route.length < 2 || route.length > 6 || Object.keys(target).some(key => !['role', 'name'].includes(key))) reject();
+      route.length < 2 || route.length > 6 || Object.keys(target).some(key => !['role', 'name'].includes(key))) reject('invalid-heading-proof');
   const steps = [];
   let previous;
   for (const { command, receipt } of route) {
+    step++;
     const { kind, payload } = command.envelope;
     const reply = command.reply;
     const action = kind === 'batch' && payload.actions?.length === 1 && payload.actions[0];
     const scene = reply && siteSkillScene(reply, kind === 'observe' ? payload : payload.observation);
-    if (!scene || !cleanRouteUrl(scene.url) || scene.url.origin !== proof.origin || reply.pageId !== proof.pageId ||
-        command.status !== 'confirmed' || reply.status !== 'confirmed' || reply.identityStatus?.warning ||
-        reply.needsDecision || reply.commandId !== command.commandId || reply.fullReceiptRequired ||
-        reply.result?.progress || reply.result?.newTabs?.length || reply.result?.omittedTabs ||
-        reply.result?.readiness && reply.result.readiness.state !== 'ready') reject();
+    if (!scene) reject('incomplete-scene');
+    if (!cleanRouteUrl(scene.url) || scene.url.origin !== proof.origin || reply.pageId !== proof.pageId) reject('wrong-page');
+    if (command.status !== 'confirmed' || reply.status !== 'confirmed' || reply.identityStatus?.warning ||
+        reply.needsDecision || reply.commandId !== command.commandId || reply.fullReceiptRequired) reject('unconfirmed-command');
+    if (reply.result.progress || reply.result.newTabs?.length || reply.result.omittedTabs) reject('interrupted-route');
+    if (reply.result.readiness && reply.result.readiness.state !== 'ready') reject('not-ready');
     if (!previous) {
-      if (kind !== 'observe' && !(action?.type === 'navigate' && action.effect === false)) reject();
+      if (kind !== 'observe' && !(action?.type === 'navigate' && action.effect === false)) reject('invalid-entry');
     } else {
       const locator = action?.target;
       if (payload.browse !== true || action?.type !== 'click' || action.effect !== false || !locator ||
-          action.pageId || action.modifiers || action.button && action.button !== 'left' || action.clickCount && action.clickCount !== 1 ||
-          receipt?.status !== 'confirmed' || receipt.effect !== false || receipt.kind !== 'click' ||
-          receipt.actionId !== action.actionId || receipt.origin !== proof.origin ||
-          receipt.pageId !== proof.pageId || receipt.pageVersion !== previous.version || receipt.resourceId !== previous.url.href ||
-          receipt.after?.pageId !== proof.pageId || receipt.after.pageVersion !== reply.pageVersion || receipt.after.url !== scene.url.href) reject();
+          action.pageId || action.modifiers || action.button && action.button !== 'left' ||
+          action.clickCount && action.clickCount !== 1) reject('invalid-gesture');
+      if (receipt?.status !== 'confirmed' || receipt.effect !== false || receipt.kind !== 'click' ||
+          receipt.actionId !== action.actionId || receipt.origin !== proof.origin) reject('unconfirmed-click');
+      if (receipt.pageId !== proof.pageId || receipt.resourceId !== previous.url.href) reject('wrong-source');
+      if (receipt.pageVersion !== previous.version) reject('source-version-changed');
+      if (receipt.after?.pageId !== proof.pageId || receipt.after.url !== scene.url.href) reject('wrong-destination');
+      if (receipt.after.pageVersion !== reply.pageVersion) reject('destination-version-changed');
       const item = locator.ref && Object.keys(locator).length === 1
         ? previous.items.find(i => i.ref === locator.ref)
         : locator.role === 'link' && typeof locator.name === 'string' && Object.keys(locator).length === 2
           ? previous.items.find(i => i.role === 'link' && i.name === locator.name) : null;
+      if (item?.pointer) reject('link-not-actionable');
       if (!usable(item) || item.role !== 'link' || item.tag !== 'a' || !item.name || item.name.length > 160 ||
-          item !== indexScene(previous.items).matches.get('link:' + hashSiteSkillName(item.name))) reject();
+          item !== indexScene(previous.items).matches.get('link:' + hashSiteSkillName(item.name))) reject('unverified-link');
       steps.push({ pageHash: hashSiteSkillName(previous.url.href), nameHash: hashSiteSkillName(item.name) });
     }
     previous = { ...scene, version: reply.pageVersion };
   }
   const nameHash = hashSiteSkillName(target.name);
-  if (previous.version !== proof.pageVersion || proof.pageId !== read.reply.pageId || proof.pageVersion !== read.reply.pageVersion) reject();
+  if (previous.version !== proof.pageVersion || proof.pageId !== read.reply.pageId ||
+      proof.pageVersion !== read.reply.pageVersion) reject('heading-version-changed');
   if (proof.outcome === 'verified') {
     const scene = siteSkillScene(read.reply, read.envelope.payload.observation);
     const heading = items => indexScene(items).matches.get('heading:' + nameHash);
     const before = heading(previous.items), after = scene && heading(scene.items);
-    if (!scene || read.reply.needsDecision || read.reply.identityStatus?.warning || scene.url.href !== previous.url.href ||
-        !usable(before) || !usable(after) || before.ref !== after.ref || hashSiteSkillName(text) !== nameHash) reject();
-  } else if (proof.outcome !== 'failed' || !['AMBIGUOUS_TARGET', 'TARGET_NOT_FOUND'].includes(proof.reason)) reject();
+    if (!scene || read.reply.needsDecision || read.reply.identityStatus?.warning ||
+        scene.url.href !== previous.url.href) reject('incomplete-heading-scene');
+    if (!usable(before) || !usable(after) || before.ref !== after.ref ||
+        hashSiteSkillName(text) !== nameHash) reject('heading-mismatch');
+  } else if (proof.outcome !== 'failed' ||
+      !['AMBIGUOUS_TARGET', 'TARGET_NOT_FOUND'].includes(proof.reason)) reject('unverified-read');
   steps.push({ pageHash: hashSiteSkillName(previous.url.href), nameHash });
-  if (new Set(steps.map(s => s.pageHash)).size !== steps.length) reject();
+  if (new Set(steps.map(s => s.pageHash)).size !== steps.length) reject('repeated-page');
   return steps;
 }
 
@@ -364,10 +377,18 @@ function reviewInput({evidence,url,goal,approach,metrics,sourceNames,observedAt}
 export function createAgentSiteSkills(filePath, { now = Date.now } = {}) {
   const store = new JsonStore(filePath, { schemaVersion: 1, rules: [] });
   const learning = createSiteLearning(store, { now, siteSkillScene, usable, cleanRouteUrl, hashSiteSkillName, roles, fail });
+  const warnings = createSiteWarnings(store, now);
+  const techniques = createStructuralLessons(store, now, { siteSkillScene, siteName });
+  const mapLessons = createMapLessons(store, now);
+  const caches = [warnings, techniques, mapLessons];
   return {
-    warnings: createSiteWarnings(store,now),
-    techniques: createStructuralLessons(store,now,{siteSkillScene,siteName}),
-    mapLessons: createMapLessons(store, now),
+    warnings, techniques, mapLessons,
+    async load() {
+      const snapshot = store.project(({ schemaVersion, rules, warnings, structures, mapLessons }) =>
+        ({ schemaVersion, rules: Array.isArray(rules) ? [] : null, warnings, structures, mapLessons }));
+      await Promise.allSettled(caches.map(cache => cache.load(snapshot)));
+    },
+    flush: () => Promise.all(caches.map(cache => cache.flush())),
     // Only Manager-supplied, exact private reads on eligible sites. This
     // separate bounded pool cannot publish, revise or promote manual rules.
     async evolve(evidence, { url, approach } = {}) {
@@ -397,7 +418,7 @@ export function createAgentSiteSkills(filePath, { now = Date.now } = {}) {
       return learning.approaches(id(profileId), siteName(site, 'public'), digest(goalHash), digest(pageHash),discover);
     },
     async related({profileId,site,pageHash,goal,items}){
-      const rows=learning.neighbors(id(profileId),siteName(site,'public'),digest(pageHash),await store.read());
+      const rows = await store.project(state => learning.neighbors(id(profileId), siteName(site, 'public'), digest(pageHash), state));
       const current=hashSiteSkillName(goal);
       if(rows.length && !rows.some(r=>r.goalHash===current))
         return transferHint(goal,rows,items,hashSiteSkillName);
@@ -405,20 +426,21 @@ export function createAgentSiteSkills(filePath, { now = Date.now } = {}) {
     async list({ site, profileId, includeCandidates = false, includeTemplates = false, includeLearned = false }) {
       const exact = siteName(site);
       id(profileId);
-      const state = await store.read();
-      const rules = rulesOf(state).filter((rule) => rule.site === exact && visible(rule, profileId) &&
-        (rule.status === 'active' || (includeCandidates && rule.status === 'candidate'))).map(rule => {
-        const result = view(rule);
-        if (includeTemplates && rule.scope === 'private' && rule.verifyOnRead && rule.status === 'active' &&
-            rule.recipe.operation === 'read-text' && rule.recipe.locator.role === 'heading' &&
-            rule.origin.templateHash && rule.origin.templateHash === rule.replay?.templateHash &&
-            rule.origin.taskId !== rule.replay.taskId && rule.origin.receiptId !== rule.replay.receiptId &&
-            rule.origin.outcome === 'verified' && rule.replay.outcome === 'verified') {
-          result.templateHash = rule.origin.templateHash;
-        }
-        return result;
+      return store.project(state => {
+        const rules = rulesOf(state).filter((rule) => rule.site === exact && visible(rule, profileId) &&
+          (rule.status === 'active' || (includeCandidates && rule.status === 'candidate'))).map(rule => {
+          const result = view(rule);
+          if (includeTemplates && rule.scope === 'private' && rule.verifyOnRead && rule.status === 'active' &&
+              rule.recipe.operation === 'read-text' && rule.recipe.locator.role === 'heading' &&
+              rule.origin.templateHash && rule.origin.templateHash === rule.replay?.templateHash &&
+              rule.origin.taskId !== rule.replay.taskId && rule.origin.receiptId !== rule.replay.receiptId &&
+              rule.origin.outcome === 'verified' && rule.replay.outcome === 'verified') {
+            result.templateHash = rule.origin.templateHash;
+          }
+          return result;
+        });
+        return includeLearned ? rules.concat(learning.list(state, exact, profileId, includeCandidates)) : rules;
       });
-      return includeLearned ? rules.concat(learning.list(state, exact, profileId, includeCandidates)) : rules;
     },
 
     // A desktop Agent can submit just the Manager-issued read receipt. Match
@@ -430,9 +452,9 @@ export function createAgentSiteSkills(filePath, { now = Date.now } = {}) {
       const read = normalizedRecipe(recipe);
       const proof = normalizedEvidence(evidence, site, 'private', read);
       if (read.steps && verifyOnly) return { learned: false };
-      const matches = rulesOf(await store.read()).filter(rule => rule.owner === profileId && rule.scope === 'private' &&
+      const matches = await store.project(state => rulesOf(state).filter(rule => rule.owner === profileId && rule.scope === 'private' &&
         rule.site === site && ['active', 'candidate'].includes(rule.status) && rule.recipe.operation === read.operation &&
-        rule.recipe.locator.role === read.locator.role && rule.recipe.locator.nameHash === read.locator.nameHash && sameSteps(read, rule.recipe));
+        rule.recipe.locator.role === read.locator.role && rule.recipe.locator.nameHash === read.locator.nameHash && sameSteps(read, rule.recipe)));
       if (matches.length > 1) fail('Select the intended revision by rule ID.', 'SITE_SKILL_STATE_CONFLICT', 409);
       const current = matches[0];
       // Only sites learn opts a private rule into independent verification.

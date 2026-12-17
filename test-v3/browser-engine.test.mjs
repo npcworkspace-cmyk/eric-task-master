@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { chromeLaunchOptions, launchChromeProfile } from '../src/runtime/browser-engine.mjs';
+import { chromeLaunchOptions, launchChromeProfile, registerBrowserSelectors } from '../src/runtime/browser-engine.mjs';
+
+test('concurrent starts share each selector registration; only a failed engine retries',async()=>{
+  const calls=[];
+  let fail=true;
+  const selectors={register:async (name, engine, options)=>{
+    calls.push([name,options?.contentScript]);
+    if(name==='etm_deep' && fail)throw Error('unavailable');
+  }};
+  await assert.rejects(registerBrowserSelectors({selectors}),/unavailable/);
+  fail=false;
+  await Promise.all(Array.from({length:8},()=>registerBrowserSelectors({selectors})));
+  assert.deepEqual(calls,[['etm_ref',undefined],['etm_deep',true],['etm_deep',true]]);
+  await registerBrowserSelectors({selectors:{...selectors}});
+  assert.equal(calls.length,5);
+});
 
 test('stable Chrome enables its sandbox without disabling installed extensions', () => {
   const options = chromeLaunchOptions({ timeout: 60_000 });

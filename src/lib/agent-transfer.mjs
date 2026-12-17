@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { redactSensitiveText } from './redaction.mjs';
-import { uniqueEntrance } from './agent-public-url.mjs';
+import { labelKey, publicEntrance, uniqueEntrance } from './agent-public-url.mjs';
 
 // A private, bounded sketch of a question. Do not index the page body,
 // selectors, URLs, numeric identifiers or the Agent's answer.
@@ -42,13 +42,10 @@ export function transferHint(goal,examples,items,hashName) {
   }
   const [best,second]=[...scores].sort((a,b)=>b[1]-a[1]);
   if(!best || second && best[1]-second[1]<0.15)return;
-  const key=name=>name?.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu,' ');
   const found=items.find(i=>i.name && hashName(i.name)===best[0]);
   if(!found)return;
-  const item=uniqueEntrance(items.filter(i=>key(i.name)===key(found.name)),i=>
-    i.role==='link' && i.ref && i.sameOriginLink && (!i.pointer || i.pointer==='offscreen') &&
-    !i.disabled && !i.private && !i.dataPrivate && !i.warned && !i.sensitive && i.nameExact!==false &&
-    !i.nameRange && !i.nameContinuation && i.name.length<=160 && !/redacted|@|…/iu.test(i.name));
+  const key=labelKey(found.name);
+  const item=uniqueEntrance(items.filter(i=>labelKey(i.name)===key),publicEntrance);
   if(item)return {match:'related-question',scope:'private',operation:'inspect-link',
     currentTarget:{ref:item.ref,name:item.name,role:item.role},requiresVerification:true,verified:false};
 }

@@ -66,13 +66,13 @@ function inspectSignals({ rules, address, query }) {
     const style = getComputedStyle(node);
     return style.visibility === 'visible' && style.opacity !== '0' && !!node.getClientRects().length;
   };
-  const any = (root, selector) => {
-    if (!selector) return false;
-    if (root.matches?.(selector) && visible(root)) return true;
+  function* matches(root, selector) {
+    if (!selector) return;
+    if (root.matches?.(selector) && visible(root)) { yield root; return; }
     const nodes = root.querySelectorAll(selector);
-    for (let i = 0; i < Math.min(64, nodes.length); i++) if (visible(nodes[i])) return true;
-    return false;
-  };
+    for (let i = 0; i < Math.min(64, nodes.length); i++) if (visible(nodes[i])) yield nodes[i];
+  }
+  const any = (root, selector) => !matches(root, selector).next().done;
   try {
     const roots = rules.scope ? document.querySelectorAll(rules.scope) : [document.body];
     const root = roots.length === 1 && roots[0];
@@ -87,22 +87,19 @@ function inspectSignals({ rules, address, query }) {
       inputMatched = box.value === query;
       if (!inputMatched) return { state: 'unknown', reason: 'query-not-applied', inputMatched };
     }
-    const empty = any(root, rules.empty);
-    const ready = any(root, rules.results);
-    if (empty && ready) return { state: 'unknown', reason: 'conflicting-signals', inputMatched };
+    const empty = [...matches(root, rules.empty)];
+    if (empty.length && any(root, rules.results)) return { state: 'unknown', reason: 'conflicting-signals', inputMatched };
     // Transient comparison only. Do not serialize text, inputs or this
     // fingerprint into any receipt. A spinner/URL alone may leave old results.
-    if (!empty && !ready) return { state: 'unknown', inputMatched };
-    const selector = empty ? rules.empty : rules.results;
-    const nodes = root.matches(selector) ? [root] : root.querySelectorAll(selector);
+    const nodes = empty.length ? empty : [...matches(root, rules.results)];
+    if (!nodes.length) return { state: 'unknown', inputMatched };
     let stamp = 2166136261;
-    for (let i = 0; i < Math.min(64, nodes.length); i++) {
-      if (!visible(nodes[i])) continue;
-      const label = (nodes[i].innerText || '').slice(0, 256);
+    for (const node of nodes) {
+      const label = (node.innerText || '').slice(0, 256);
       stamp = Math.imul(stamp ^ label.length, 16777619);
       for (let j = 0; j < label.length; j++) stamp = Math.imul(stamp ^ label.charCodeAt(j), 16777619);
     }
-    return { state: empty ? 'empty' : 'ready', ...(inputMatched !== undefined && { inputMatched }), stamp };
+    return { state: empty.length ? 'empty' : 'ready', ...(inputMatched !== undefined && { inputMatched }), stamp };
   } catch { return { state: 'unknown', reason: 'invalid-signal' }; }
 }
 

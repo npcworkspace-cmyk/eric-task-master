@@ -47,10 +47,10 @@ export function createAgentActionProof({ now = Date.now } = {}) {
       requireCurrent(context, await refresh());
       if (!await verify(guards)) throw fail('PREFLIGHT_GUARD_CHANGED', 'The target changed while it was being bound');
       const id = `proof_${randomUUID().replaceAll('-', '')}`;
-      const expiresAt = now() + 30_000;
-      for (const [key, item] of pending) if (item.expiresAt <= now()) pending.delete(key);
+      const at = now(), expiresAt = at + 30_000;
+      for (const [key, item] of pending) if (item.expiresAt <= at) pending.delete(key);
       while (pending.size >= 16) pending.delete(pending.keys().next().value);
-      pending.set(id, { digest, target, context, guards: structuredClone(guards), expiresAt, dropSignature });
+      pending.set(id, { digest, target, context: {...context}, guards: structuredClone(guards), expiresAt, dropSignature });
       return { preflightId: id, expiry: new Date(expiresAt).toISOString(), pageId: context.pageId,
         pageVersion: context.pageVersion, matchedGuards: guards.length, dispatched: false };
     },
@@ -69,8 +69,13 @@ export function createAgentActionProof({ now = Date.now } = {}) {
       if (entry.dropSignature && entry.dropSignature !== (await loadDropFiles(action.value, { payload: false })).signature) {
         throw fail('DROP_FILE_CHANGED', 'Selected file contents differ from the rehearsed files; nothing was dispatched');
       }
-      return { target: entry.target, guards: entry.guards, context: entry.context,
-        ...(entry.dropSignature ? { dropSignature: entry.dropSignature } : {}), recheck: (fresh) => requireCurrent(entry.context, fresh) };
+      const recheck = fresh => {
+        if (now() >= entry.expiresAt) throw fail('PREFLIGHT_EXPIRED', 'Preflight expired before dispatch');
+        requireCurrent(entry.context, fresh);
+      };
+      recheck(context);
+      return { target: entry.target, guards: entry.guards, context: {...entry.context},
+        ...(entry.dropSignature ? { dropSignature: entry.dropSignature } : {}), recheck };
     },
     clear() { pending.clear(); }
   };

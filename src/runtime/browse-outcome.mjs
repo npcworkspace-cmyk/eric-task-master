@@ -1,7 +1,6 @@
 import { delay, fastError } from './fast-browser.mjs';
 
-const bound = (sample, state) => sample.pageId === state.pageId && sample.url === state.url &&
-  sample.document === state.pageVersion?.split(':')[1];
+import { sameOutcomePage as bound, matchesOutcome } from '../lib/operations-outcome.mjs';
 
 function stop(goal, code, detail, dispatched) {
   throw fastError(code, 'Check the current object and result before deciding the next step', {
@@ -23,14 +22,11 @@ export async function beginOutcome(goal, browser, state) {
   }
 }
 
-const matched = (checks, goal) => checks?.length === goal.checks.length &&
-  checks.every((row, i) => row.matched === true && row.text === goal.checks[i].text);
-
 export async function confirmOutcome(goal, browser, proof, state) {
   const observed = { ...proof, document: proof.pageVersion.split(':')[1] };
   if (!bound(observed, state)) stop(goal, 'OUTCOME_SCOPE_CHANGED', { reason: 'page-changed' }, true);
   const final = await browser.readOutcome(goal, state.url);
-  if (!bound(final, state) || !matched(final.checks, goal)) {
+  if (!bound(final, state) || !matchesOutcome(final, goal)) {
     stop(goal, 'OUTCOME_UNVERIFIED', { reason: 'result-changed-before-receipt' }, true);
   }
   proof.samples++;
@@ -53,7 +49,7 @@ export async function proveOutcome(goal, browser, initial, { remaining, signal, 
       if (performance.now() >= until) stop(goal, 'OUTCOME_UNVERIFIED', detail, true);
       if (bound(sample, state)) {
         const checks = sample.checks;
-        if (matched(checks, goal)) {
+        if (matchesOutcome(sample, goal)) {
           if (match && bound(match, state) && performance.now() - match.at >= 40) {
             return { id: goal.id, mode: goal.mode, verified: true, checks, samples: 2,
               ...(goal.mode === 'change' && { resultMatchedBefore: false }), pageId: state.pageId, pageVersion: state.pageVersion, url: state.url };
@@ -64,7 +60,7 @@ export async function proveOutcome(goal, browser, initial, { remaining, signal, 
           detail = { reason: 'not-stable' };
         } else {
           match = null;
-          detail = sample.reason ? { reason: sample.reason } : { checks: checks.map(row => row.matched ? { matched: true } : row) };
+          detail = sample.reason ? { reason: sample.reason } : { checks: Array.isArray(checks) ? checks.map(row => row?.matched ? { matched: true } : row) : [] };
         }
       } else { match = null; detail = { reason: 'document-changed' }; }
     } catch (error) {

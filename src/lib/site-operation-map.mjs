@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { cleanInformationURL } from './agent-public-url.mjs';
 import { siteSkillScene } from './agent-site-skills.mjs';
-import { fingerprint } from './operations-contracts.mjs';
-import { publicText } from './map-plan.mjs';
+import { publicText } from './public-labels.mjs';
+import { completeSearch, completeGroup, restricted, verifiedRead } from './map-evidence.mjs';
 
 const lifetime = 30 * 60000;
 const hash = (...values) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
@@ -18,12 +18,6 @@ const kinds = new Set([...fields, 'button', 'submit', 'reset', 'tab', 'option', 
 const records = new Set(['heading', 'row', 'cell', 'listitem', 'status', 'article']);
 const roles = new Set([...records, ...kinds, 'dialog', 'alertdialog', 'navigation', 'grid', 'list', 'table',
   'tabpanel', 'form', 'region', 'main', 'section', 'tr', 'td', 'li', 'p']);
-
-function restricted(item) {
-  return item.private || item.dataPrivate || item.sensitive || Object.hasOwn(item, 'data-private') ||
-    ['password', 'file', 'email', 'hidden'].includes(item.control?.kind) ||
-    [item.name, item.text, item.value].some(v => typeof v === 'string' && /redacted/iu.test(v));
-}
 
 // Non-executable positions in the FULL receipt. Never serialize the observed
 // refs, DOM ids, labels, selectors, form values, or page-supplied role names.
@@ -112,12 +106,10 @@ function blocked(reply, scene) {
 // query groups, not the visible DOM prefix, establish unique probe targets.
 function scan(scene, reply) {
   if (!Array.isArray(scene?.matches) || !scene.matches.length || scene.matches.length > 8) return;
-  const { search, matches } = scene;
-  const complete = scene.partialSearch === false && search?.from === 0 && Number.isSafeInteger(search.total) &&
-    search.to === search.total && !scene.probeContinuation && (scene.items || !scene.continuation) &&
-    Array.isArray(scene.blockers) && !scene.blockers.length && ['url', 'pageId', 'pageVersion'].every(k => scene[k] === reply[k]) &&
-    matches.every((g, i) => g?.queryIndex === i && !g.truncated && !g.ambiguous && Array.isArray(g.candidates) &&
-      g.count === g.candidates.length && g.count <= 8);
+  const { matches } = scene;
+  const complete = completeSearch(scene) && !scene.blockers.length &&
+    ['url', 'pageId', 'pageVersion'].every(k => scene[k] === reply[k]) &&
+    matches.every((g, i) => completeGroup(g) && g.queryIndex === i && !g.ambiguous && g.count <= 8);
   const entries = matches.flatMap((group, query) => (Array.isArray(group?.candidates) ? group.candidates : []).slice(0, 8).map((hit, candidate) => ({
     ...hit, query, candidate, name: hit?.label, exact: group.count === 1 && hit?.match === 'exact' &&
       publicText(hit.label) && !hit.warning && hit.region !== 'dialog' && /^r[0-9]+$/u.test(hit.ref)
@@ -224,9 +216,8 @@ function proof({ command, reply, receipt, operationId, mapManaged }, previous, c
   const { origin } = new URL(reply.url);
   if (action.type === 'read') {
     const managed = mapManaged && action.target?.ref && previous?.probe?.complete;
-    const read = reply.readProof, target = resolve(managed ? previous.candidates : current.rows, action.target);
-    if (receipt || payload.outcome || read?.outcome !== 'verified' || read.actionId !== action.actionId ||
-        read.origin !== origin || read.pageId !== reply.pageId || read.pageVersion !== reply.pageVersion ||
+    const target = resolve(managed ? previous.candidates : current.rows, action.target);
+    if (receipt || payload.outcome || !verifiedRead(reply, action.actionId) ||
         !target?.eligible || !records.has(target.role) || actual.textTruncated || actual.textContinuation ||
         !text(actual.text) || hash(target.role, text(actual.text)) !== target.label) return;
     if (managed) {
@@ -374,17 +365,18 @@ export function createSiteOperationMap({ siteSkills, now = Date.now } = {}) {
       if (!graph) return null;
       const { current, edges, metrics } = graph;
       const states = [...graph.states.values()];
-      const site = states.find(s => s.id === current.state)?.site;
-      const routes = edges.filter(e => e.from !== e.to &&
-        states.some(s => s.id === e.from && s.site === site) && states.some(s => s.id === e.to && s.site === site))
-        .slice(-8);
+      const sites = new Map(states.map(state => [state.id, state.site]));
+      const site = sites.get(current.state);
+      const routes = site ? edges.filter(e => e.from !== e.to && sites.get(e.from) === site && sites.get(e.to) === site)
+        .slice(-8) : [];
       return structuredClone({ current, states, edges, metrics, routes,
         workflow: { steps: metrics.commands, sinceProof: graph.sinceProof, next: current.next } });
     },
     async record(input) {
       const { operationId, profileId, command, reply, autoLearn, scope, goal } = input;
       if (!operationId || !profileId || !command?.commandId || command.commandId !== reply?.commandId ||
-          command.operationId && command.operationId !== operationId) return null;
+          command.operationId && command.operationId !== operationId ||
+          reply.operationId !== undefined && reply.operationId !== operationId) return null;
       const at = prune(), owner = hash(profileId, scope, command.authorizationVersion, input.mapManaged, autoLearn, goal, input.direct);
       let graph = sessions.get(operationId);
       if (owner !== graph?.owner) {
@@ -406,6 +398,13 @@ export function createSiteOperationMap({ siteSkills, now = Date.now } = {}) {
       metrics.actions += payload.actions?.length || 0;
       const elapsedMs = Math.min(120000, Math.max(0, Math.round(Number(reply.result?.elapsedMs) || 0)));
       metrics.elapsedMs += elapsedMs;
+      async function publish(summary, scene, result) {
+        graph.current = summary;
+        keep(graph.recent, commandId, summary, 128);
+        if (scene?.source) await advice(siteSkills?.mapLessons, scene, hash(operationId), summary, metrics, result,
+          Math.min(120000, elapsedMs + (result?.edge?.elapsedMs || 0)));
+        return structuredClone(summary);
+      }
       // A targeted read is not a new scene. Never teach an empty page or
       // carry an old navigation edge across a collection boundary.
       if (view?.metadataOnly && !blocker) {
@@ -422,18 +421,15 @@ export function createSiteOperationMap({ siteSkills, now = Date.now } = {}) {
           reply.result?.completed === 1 && reply.result.total === 1 && !reply.result.doNotReplay &&
           Array.isArray(view.items) && !view.items.length && ['pageId', 'pageVersion', 'url'].every(k => view[k] === reply[k]) &&
           previous.page === hash(reply.url) && previous.version === hash(reply.pageVersion) &&
-          reply.readProof?.urlHash === fingerprint(reply.url) && proof(input, previous, previous, action);
+          reply.readProof?.urlHash !== undefined && proof(input, previous, previous, action);
         const summary = { commandId, evidence: linkedRead?.evidence || 'candidate', metadataOnly: true,
           next: linkedRead ? 'review-evidence' : 'observe' };
-        graph.current = summary;
-        keep(graph.recent, commandId, summary, 128);
         if (linkedRead) {
           metrics.verifiedReads++;
           graph.sinceProof = 0;
           if (previous.hint === linkedRead.target) metrics.reused++;
-          await advice(siteSkills?.mapLessons, previous, hash(operationId), summary, metrics, linkedRead, elapsedMs);
         }
-        return structuredClone(summary);
+        return publish(summary, linkedRead && previous, linkedRead);
       }
       const scene = snapshot(input, view, blocker);
       if (scene) {
@@ -487,13 +483,7 @@ export function createSiteOperationMap({ siteSkills, now = Date.now } = {}) {
       graph.active = tab;
       if (scene) keep(graph.tabs, tab, scene, 8);
       else graph.tabs.delete(tab);
-      graph.current = summary;
-      keep(graph.recent, commandId, summary, 128);
-      if (scene?.source) {
-        await advice(siteSkills?.mapLessons, scene, hash(operationId), summary, metrics, result,
-          Math.min(120000, elapsedMs + (result?.edge?.elapsedMs || 0)));
-      }
-      return structuredClone(summary);
+      return publish(summary, scene, result);
     }
   };
 }

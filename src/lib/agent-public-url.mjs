@@ -1,5 +1,16 @@
 import { redactSensitiveText } from './redaction.mjs';
 
+export const labelKey = label => label?.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu,' ');
+
+// Learning, transfer and discovery must agree on what can identify a public link.
+export function publicEntrance(item) {
+  return item.role === 'link' && item.sameOriginLink === true && !!item.ref &&
+    typeof item.name === 'string' && !!item.name.trim() && item.name.length <= 160 &&
+    (!item.pointer || item.pointer === 'offscreen') && !item.disabled && !item.warned &&
+    !item.private && !item.sensitive && !item.dataPrivate && item.nameExact !== false &&
+    !item.nameRange && !item.nameContinuation && !/…|redacted|@|[\p{Cc}\p{Cf}]/iu.test(item.name.replace(/[\n\r\t]/gu,' '));
+}
+
 // linkKey is local to one COMPLETE scan. Only a single visible link can
 // represent identical offscreen copies. Never compare keys across scans.
 export function uniqueEntrance(peers,eligible) {

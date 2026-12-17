@@ -1,152 +1,60 @@
 <p align="center">
-  <img src="docs/assets/task-master-banner.png" alt="Eric Task Master" width="100%">
+  <img src="docs/assets/task-master-banner.png" alt="Eric Task Master by NPC" width="100%">
 </p>
 
 # Eric Task Master
 
-**Your Agent decides what to do. Task Master gives it eyes and hands in the browser.** Open a page, inspect its controls, act and check the result in one session. Use local Chrome or an authorized BitBrowser Profile. No dashboard or mode selection required.
+**Give your AI assistant the ability to see and use a browser.**
 
-English · [简体中文](README.zh-CN.md) · [Deploy from source](docs/SOURCE-DEPLOY.md) · [Agent guide](docs/AGENT-RUNTIME.md) · [Agent Skill](skills/eric-task-master/SKILL.md) · [Task Master Skills](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill) · **[NPC Website ↗](https://www.npctech.site/)**
+Task Master is a local tool developed by **NPC · Nuclear Power Creative**. Tell your desktop AI assistant what you need in plain language. It can open a website, find the right controls, fill fields, collect information and check what actually happened. You don't need to write code to get started.
 
-## Paste this into your desktop Agent
+[简体中文](README.zh-CN.md) · [Install on your computer](#install-on-your-computer) · [What you can do](#what-you-can-do) · [Visit NPC](https://www.npctech.site/en) · [Explore Press Bridge](https://npcpressbridge.com/)
 
-> Deploy Eric Task Master from the main branch of https://github.com/npcworkspace-cmyk/eric-task-master following docs/SOURCE-DEPLOY.md. Use source only, install the Skill from the same commit for this Agent, run the checks and report the commit and launcher path. Don't download a Release, build packages or disturb existing tasks and Profiles.
+## Built by NPC
 
-Use a desktop Agent that can run local commands and read JSON, such as Codex, Antigravity, Claude Code, WorkBuddy, Hermes or Pi. It needs read access to the repository, Git, Node.js 22+ with built-in WebSocket, npm and stable Google Chrome. For BitBrowser, enable its local API. Request an upgrade explicitly if you want to replace an older runtime. Installing a Skill alone won’t switch the running service.
-
-## One browser session, four commands
-
-**[What changed in 7.0](CHANGELOG.md)** · Start with `open`. Read several fields at once, group known steps in `do` or keep a stream open for longer work. The same session can collect a list of pages. Existing scripts still run unchanged: [try the offline .mjs example](skills/eric-task-master/references/scripts.md).
-
-Replace URL with an authorized address and OP_ID with the returned `id`. Pick a `ref` from the current `items`. The opening reply already shows the page, so use `see` only if something is missing or has changed.
-
-```sh
-taskmaster open URL
-taskmaster do OP_ID read REF
-taskmaster see OP_ID find "Price"
-taskmaster close OP_ID
-```
-
-Check the current `state` and the text in `result.actions`. **`ready` means you can continue, not that the goal was met.** Read up to 16 fields with `taskmaster do OP_ID read r2 r4`. If a reply is lost, use `taskmaster see OP_ID receipt COMMAND_ID` to inspect it without repeating the action.
-
-**Filter a catalog in one request.** Suppose a local filter is `r3`, its apply button `r5` and a visible result count `r7`. Use the actual refs. Narrow the view with `taskmaster see OP_ID probe Filter Results` if needed.
-
-```sh
-echo '[["fill","r3","Desk"],["click","r5"],["read","r7","changed"]]' | taskmaster do OP_ID --input -
-```
-
-The Worker samples the count before clicking and waits for stable, different text on that same node. Check the text against the goal. If the count can stay the same, verify a specific result instead. Group up to 16 inspected, reversible public gestures. Stop on uncertainty; never replay the group. Consent, submissions and writes require separate authorization and guarded commands. See `taskmaster do --help` or the [Agent guide](docs/AGENT-RUNTIME.md) for page lists and streaming in the same session.
-
-The [Site Operation Map](docs/SITE-OPERATION-MAP.md) tracks visited states, dependencies and changes. Inspect it with `ops map` if needed. Cross-task learning is opt-in. Neither a hint nor a successful click proves the user's goal.
-
-**One installation for your desktop Agents.** Add another Agent's Skill while tasks keep running. Request the latest source explicitly and Task Master checks GitHub `main`, tests live control and collection in isolated Chrome, and switches only when idle. See stage timings and migration progress while keeping the original data.
-
-**Keep typing while the Agent works.** Local Chrome runs live tasks and batches without showing a desktop window. Web input and popups stay inside Chrome. Say “show the window for this task” before starting if you need to sign in or take over. On Windows, manually opened Profiles start minimized in the taskbar. BitBrowser owns its window; tasks use background tabs, but the vendor may still activate its UI. [Window and handoff details](docs/AGENT-RUNTIME.md#window-focus)
-
-**Try this task: “Start at the store homepage. List every out-of-stock folding table with its name, color and product link. Don't change inventory.”**
-
-| What happens | How the Agent and Task Master handle it |
+| [**Press Bridge · Media sourcing and publishing**](https://npcpressbridge.com/) | [**NPC · Global PR & brand communications**](https://www.npctech.site/en) |
 | --- | --- |
-| You don't know the way to the catalog | **Public site exploration.** In local Chrome, start with a homepage and a question. The Agent can choose among links on the current page, then check the returned passages and their sources against the product you asked about. |
-| A popup covers the filter, or every row has a Details button | **Live interaction.** Inspect the obstruction and narrow the search to the right row. Work with authorized cross-origin frames, Shadow DOM, custom dropdowns and virtual tables. Locate controls again when the page changes. |
-| Nothing seems to happen after a click | **Outcome checks.** Specify the expected product and stock text before acting, then read back the right region. A click receipt alone doesn't prove success. If delivery is uncertain, inspect the result instead of clicking twice. |
-| Dozens of product pages look alike | **In-session collection.** Check a sample live, then collect 1–40 known pages per read-only batch. An empty read keeps earlier results. Verify the intended field in the original tab and continue with only the remaining pages. |
-| Next week the store changes its menu | **Site Skills.** Opt into private learning and review same-origin routes of 1–3 clicks. Compare verified paths, test a shortcut or repair one renamed link. Recheck the live page on reuse and withdraw a route that no longer works. |
-| Several Agents are working at once | **Parallel Profiles and BitBrowser.** Separate Profiles can run concurrently, each with one writer. The bridge opens an authorized idle Profile through the official local API without changing its proxy or fingerprint. On stop, it cleans up task tabs and closes only its own verified window if no unrelated tabs have appeared. |
+| Find relevant media by market and language, compare options, build a proposal and track publishing. Built for brands and agencies that want to manage media buying in one place. | A boutique PR and brand team with in-house brand experience. We work across global PR, creator partnerships, search and AI visibility, and local events. |
 
-For longer visits, `open URL --stream` or `do OP_ID --stream` keeps a CLI process open. Read each reply before sending the next line. Closing the pipe does not close the browser session. [Command reference](docs/AGENT-RUNTIME.md#getting-started)
+[Explore the Press Bridge media library →](https://npcpressbridge.com/) · [Meet the NPC team and see our work →](https://www.npctech.site/en)
 
-[Explore public sites](docs/AGENT-RUNTIME.md#fast-public-exploration) · [Review or roll back a Site Skill](docs/AGENT-RUNTIME.md#site-skills) · [BitBrowser ownership](docs/AGENT-RUNTIME.md#bitbrowser-window-ownership) · [Long sessions](docs/AGENT-RUNTIME.md#long-sessions)
+## What you can do
 
-## Deploy from source
+- **Find answers on a website.** Ask your assistant to locate a warranty, check a policy or compare several products and give you the source links.
+- **Collect information from many pages.** Check one sample, then collect names, prices or other fields from the rest. With known page links and a checked field, you can read up to 40 pages in one batch. If a page fails, keep the verified results and check where to continue.
+- **Handle real browser work.** Use menus, filters, pop-ups, tabs and forms. Ask the assistant to fill a form and stop before submitting, or verify the result of an action you authorized.
+- **Keep tasks running and pick up where you left off.** Separate browser profiles can run in parallel. If a session is interrupted, inspect its last confirmed step. An action with an unknown result is not automatically repeated.
 
-**First, check for the Manager, install only if missing.** If the existing runtime is compatible, preserve its data and install/update only the Agent Skill. If the running Manager's launcher or state location is uncertain, report the conflict. Don't reinstall, migrate data or recreate Profiles. Follow the [source deployment guide](docs/SOURCE-DEPLOY.md).
+Use **local Google Chrome** or an explicitly selected **BitBrowser profile**. Task Master uses BitBrowser's local API without changing your proxies or fingerprints. It closes the windows it has verified as its own; it leaves unrelated windows alone.
 
-Run this in a trusted source tree. For a fresh install clone `main` into a separate permanent directory. On 5.1 or later use the running launcher's own checkout. Substitute the Agent's absolute **skills parent**.
+## Install on your computer
+
+**What you need:** A desktop AI assistant that can run local commands, such as Codex, Antigravity, Claude Code or WorkBuddy; access to this GitHub repository; Git; Node.js 22+ with npm; and Google Chrome. Enable BitBrowser's local API only if you want to use BitBrowser. Windows, macOS and Linux are supported.
+
+**The simplest way:** Copy the following into your desktop assistant:
+
+> Install Eric Task Master on this computer from the latest `main` at [npcworkspace-cmyk/eric-task-master](https://github.com/npcworkspace-cmyk/eric-task-master). Follow [docs/SOURCE-DEPLOY.md](docs/SOURCE-DEPLOY.md). Install from source, update the Task Master Skill for the supported local assistants you detect, and run the smoke test. Tell me which commit is installed and how to launch it. Preserve my browser profiles and active tasks.
+
+Task Master is installed **directly from source**. There is no installer to download or package to build. On a computer where it isn't installed, you can also install it from a terminal:
 
 ```sh
-node scripts/bootstrap.mjs --skill-dir "/absolute/path/to/skills"
+git clone --depth 1 --branch main https://github.com/npcworkspace-cmyk/eric-task-master.git
+cd eric-task-master
+node scripts/bootstrap.mjs
 ```
 
-- **Add another Agent:** append `--skill-only` to require the current service without starting or replacing it.
-- **Explicit latest upgrade:** append `--latest --upgrade`. Add `--sync-existing-skills` only with permission to update other recognized official copies. Custom edits are preserved.
-- **Diagnosis and verification:** use the returned absolute launcher for read-only `taskmaster doctor --json` or isolated `taskmaster smoke --json`. Neither is needed before ordinary tasks.
+Follow the [source installation guide](docs/SOURCE-DEPLOY.md) to verify the installation or upgrade an existing copy. Updating a Skill alone doesn't replace the running app; upgrade it when it is idle.
 
-**First use:** Keep your default Profile if you have one. Otherwise, use `taskmaster panel` to create or select one. If sign-in is needed, sign in yourself in that Profile's native Chrome window and close it afterward. Check the identity of any `Recovered profile_<id>` before selection. See [state recovery](docs/STATE-BACKUP-RECOVERY.md).
+## Try your first task
 
-## Use your imagination
+Give your assistant a website and a result you can check. For example:
 
-Built by **NPC**, a global PR and brand team with client-side experience—the creators of the Media Bridge media-resource platform and Task Master AI tool.
+> Open this catalog. Find the products under $100 and give me their names, listed prices and product links. Start with one sample page. Don't make a purchase.
 
-[Explore NPC ↗](https://www.npctech.site/) · [Media Bridge · media.npctech.site ↗](https://media.npctech.site/)
+If you prefer the terminal, the everyday commands are `open` to start, `do` to act, `see` to inspect and `close` to finish. For ready-made workflows or trusted custom scripts, see the links below.
 
-| Tell your Agent | A useful approach |
-| --- | --- |
-| “Find the return policy in this catalog and cite the source.” | Open the catalog, check the current links and read the relevant section. Keep the source URL. |
-| “Get the model and price for these products. I need to be able to check each one.” | Prefer an authorized native export. Otherwise verify a sample, then pass the remaining pages to `do OP_ID --input '@pages.json'` in the same session. |
-| “Check these pages once a day for the next three days.” | Schedule a finite read-only queue with `ops queue-create`. The Manager records the results for the Agent to compare. |
-| “Pick up where we left off.” | Locate the session with `ops handoff` and check the goal, Profile and latest receipt before acting. |
+[Agent Skill](skills/eric-task-master/SKILL.md) · [Operation and collection guide](docs/AGENT-RUNTIME.md) · [Script example](skills/eric-task-master/references/scripts.md) · [Task Master Skills community](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill)
 
-## How it works
+**You stay in control.** Your assistant decides what to do; Task Master sees and acts in the browser. The manager runs locally. Use assistants and scripts you trust, and explicitly authorize publishing, submissions and other changes. Trusted scripts run with your own computer permissions; they are not sandboxed by Task Master.
 
-```text
-Natural language goal + Skill
-           ↓
-Desktop Agent → taskmaster CLI → local Manager → Worker → Chrome / BitBrowser Profile
-                                      ├── progress, receipts and files
-                                      └── optional Dashboard for tasks and Profiles
-```
-
-- **Decisions:** The Agent interprets limits, chooses actions and verifies outcomes. New decisions require an active Agent. Submitted scripts and scheduled queues can continue without the chat while the local Manager is running.
-- **State:** Agents running as the same OS user share one Manager and Profile pool by default. The Manager binds only to `127.0.0.1`. No MCP registration, browser extension or pairing code is required. For a separate project, pass the same `--state-dir ABSOLUTE_DIRECTORY` on every command.
-- **Cleanup:** End completed sessions with `close OP_ID`. Confirm cleanup and Profile release. Preserve sessions needing human takeover or investigation. Saved files remain available.
-- **Existing routines:** A supplied, trusted local Chrome script can still run via `taskmaster run ./job.mjs`. It starts a separate task; do not rewrite a page interaction as a script to get past a blocker. [Script reference](skills/eric-task-master/references/scripts.md)
-
-## Long work, verification, and results
-
-- Task scripts should write valuable data incrementally under `outputDir` instead of saving everything only at the end.
-- `progress()` reports the current action and processed count; `follow` continues from its event cursor after an Agent reconnects.
-- When a script detects a verification page, it can call `wait({ reason: 'verification' })`. The Manager retains Chrome and the Worker, notifies the user, captures diagnostic screenshots, and automatically pauses with the session retained after a bounded wait.
-- The Agent or human can resume the task; during screenshot probes, the Agent resumes against the current `probeId` returned by `follow`. Task Master does not automatically identify or solve CAPTCHAs.
-- The Dashboard shows only current queued, running, waiting, and stopping work. Terminal cards disappear automatically, while records and outputs remain readable through the CLI or available for explicit cleanup.
-- **Clean space** clears idle Profile caches and finished-task temporary scripts. Historical output is a separate opt-in; signed-in state, extension data, and active work are preserved.
-
-## How scripts and Skills stay portable
-
-- **Site-specific knowledge:** keep business rules in the task or a dedicated Skill. Private Site Skills can suggest verified reading techniques but never grant new permissions.
-- **Clear upgrade boundaries:** application files are stored separately from Profiles, signed-in state, task records, and outputs.
-- **Locked dependencies:** source deployment uses `npm ci` with the repository lockfile. Scripts import `playwright` directly without choosing a second version.
-- **No script registration:** a new one-off task runs directly and does not become an asset or Task Type to maintain.
-- **Skills evolve separately:** website adapters, domain knowledge, and result validation can be released, replaced, and reused independently.
-- **One cross-platform contract:** Windows, macOS, and Linux use the same CLI and task-file model.
-
-## Task Master Skills community
-
-Looking for a workflow an Agent can use now? Visit the [Task Master Skills library](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill) for creator discovery, community research, and other capabilities. A Skill can include the working instructions, task script, and result checks for a specific job. Skills are optional; any trusted script can still run directly.
-
-Have a workflow that saves time? Package its useful parts as a Skill. Start with a [workflow idea](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill/issues/new?template=skill-proposal.md), improve an existing Skill, or follow the [contribution guide](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill/blob/main/CONTRIBUTING.md) to prepare a pull request. Reviewed contributions can become downloadable releases that others can install and use.
-
-Our goal is to let one person and their Agents organize large batches of useful work. Every shared workflow, tested fix, and clearer instruction helps the next person automate more and makes personal or small-team automation increasingly practical.
-
-**The two projects have separate roles:**
-
-- [Eric Task Master](https://github.com/npcworkspace-cmyk/eric-task-master): the durable local task execution foundation.
-- [Task Master Skills](https://github.com/npcworkspace-cmyk/eric-task-master-task-pack-skill): a place to find, build, and share reusable professional workflows.
-
-## Trust model
-
-Task scripts run as trusted local code with the current operating-system user's permissions. Task Master does not pretend to provide a security sandbox. Run only Agents, Skills, and scripts you trust.
-
-The Manager control plane binds to local `127.0.0.1`, redacts credentials from Manager-owned diagnostics, never automatically replays an entire failed script, and never launches two writers against the same Profile directory. Task scripts themselves have network and filesystem access; their actual behavior remains the script author's responsibility.
-
-## Project principle
-
-> **Inspect the live page, verify the result, and automate the repeatable part.**
-
-If a feature cannot make work start faster, run more reliably, or finish more cleanly—but adds a required step before the first browser action—it does not belong in the Manager.
-
-## License
-
-MIT
-
-Keywords: AI agent browser automation, AI automation platform, Playwright automation, Chrome automation, long-running Agent tasks, unattended automation, local AI Agent, multi-Agent automation, browser Profile manager, CLI automation, RPA, web research, data collection, workflow Skills, cross-platform Agent tools.
+[MIT license](LICENSE) · Developed by [NPC · Nuclear Power Creative](https://www.npctech.site/en)

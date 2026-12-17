@@ -40,6 +40,17 @@ test('changed record, action, guard, or expiration rejects without falling back 
   await assert.rejects(commit(proofs, fourth.preflightId), { code: 'PREFLIGHT_EXPIRED' });
 });
 
+test('a preflight cannot expire inside an asynchronous guard or before final dispatch',async()=>{
+  let time=0;
+  const proofs=createAgentActionProof({now:()=>time});
+  const first=await create(proofs);
+  await assert.rejects(commit(proofs,first.preflightId,{verify:async()=>{time=30000;return true;}}),{code:'PREFLIGHT_EXPIRED'});
+  const next=await create(proofs);
+  const entry=await commit(proofs,next.preflightId);
+  time+=30000;
+  assert.throws(()=>entry.recheck(context),{code:'PREFLIGHT_EXPIRED'});
+});
+
 test('a verified existing result never arms a repeat effect', async () => {
   const proofs = createAgentActionProof();
   const result = await create(proofs, { checkExpected: async () => true, pin: () => assert.fail('already satisfied') });

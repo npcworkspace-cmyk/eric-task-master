@@ -1,48 +1,11 @@
-import { fork } from 'node:child_process';
+import { defaultWorkerFactory, send, waitFor as wait, leaseIdentity, workerLifecycle, settleWorker } from './worker-channel.mjs';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { PROFILE_OPEN_TIMEOUT_MS } from '../contracts.mjs';
+import { PROFILE_OPEN_TIMEOUT_MS, TaskServiceError } from '../contracts.mjs';
 import { isProcessAlive, probeChromeProfileUsage, terminateProcessTree } from '../lib/process-tree.mjs';
-import { TaskServiceError } from './task-service-error.mjs';
 
 const DEFAULT_WORKER = fileURLToPath(new URL('./profile-worker.mjs', import.meta.url));
 
-function defaultWorkerFactory(workerPath) {
-  return fork(workerPath, [], {
-    detached: process.platform !== 'win32',
-    serialization: 'advanced',
-    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-    windowsHide: true
-  });
-}
-
-function wait(promise, timeoutMs) {
-  let timer;
-  return Promise.race([
-    promise,
-    new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); })
-  ]).finally(() => clearTimeout(timer));
-}
-
-function send(child, message) {
-  return new Promise((resolve) => {
-    if (!child?.connected) return resolve(false);
-    let settled = false;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(result);
-    };
-    const timer = setTimeout(() => finish(false), 1_000);
-    timer.unref?.();
-    try {
-      child.send(message, undefined, undefined, (error) => finish(!error));
-    } catch {
-      finish(false);
-    }
-  });
-}
 
 export function createProfileRuntime({
   profileStore,
@@ -88,77 +51,29 @@ export function createProfileRuntime({
     return operation.finally(() => pendingStateWrites.delete(operation));
   }
 
-  const leaseIdentity = (entry) => ({
-    ownerId: entry.ownerId,
-    nonce: entry.nonce,
-    generation: entry.generation
+  const lifecycle = workerLifecycle({
+    terminateTree, processAlive, profileUsageProbe, fenced: () => abandoningState, write: writeState
   });
-
-  function confirmCleanup(profileId, entry) {
-    if (abandoningState) return Promise.resolve(false);
-    if (!entry.generation) return Promise.resolve(false);
-    if (entry.cleanupConfirmed) return Promise.resolve(true);
-    entry.cleanupTail = entry.cleanupTail.catch(() => {}).then(async () => {
-      if (abandoningState) return false;
-      if (entry.cleanupConfirmed) return true;
-      entry.cleanupConfirmed = await writeState('confirmLeaseCleanup', profileId, leaseIdentity(entry));
-      return entry.cleanupConfirmed;
-    });
-    return entry.cleanupTail;
-  }
-
-  async function markCleanupError(profileId, entry) {
-    if (abandoningState) return false;
-    if (!entry.generation) return false;
-    if (entry.cleanupErrorMarked) return true;
-    await entry.cleanupTail.catch(() => {});
-    if (abandoningState) return false;
-    entry.cleanupErrorMarked = await writeState('markLeaseError', profileId, leaseIdentity(entry)).catch(() => false);
-    return entry.cleanupErrorMarked;
-  }
-
-  async function terminateOwnedTree(profileId, entry) {
-    if (entry.terminationPromise) return entry.terminationPromise;
-    // Publish the cleanup barrier before termination can synchronously emit exit.
-    const attempt = Promise.resolve().then(async () => {
-      const terminated = await terminateTree(entry.child.pid, { graceMs: 3_000 }).catch(() => false);
-      const usage = terminated === true && !processAlive(entry.child.pid)
-        ? await profileUsageProbe(entry.userDataDir).catch(() => 'unknown')
-        : 'unknown';
-      entry.treeTerminated = terminated === true && !processAlive(entry.child.pid) && usage === 'inactive';
-      return entry.treeTerminated;
-    });
-    entry.terminationPromise = attempt;
-    try {
-      return await attempt;
-    } finally {
-      if (!entry.treeTerminated && entry.terminationPromise === attempt) entry.terminationPromise = null;
-    }
-  }
 
   async function finalize(profileId, entry) {
     if (abandoningState) return false;
     if (entry.finalizePromise) return entry.finalizePromise;
     const attempt = (async () => {
-      clearInterval(entry.watchdog);
-      await entry.terminationPromise?.catch(() => {});
-      await wait(entry.closedPromise, 500);
-      await entry.renewTail.catch(() => {});
-      await entry.cleanupTail.catch(() => {});
+      await settleWorker(entry);
       if (abandoningState) return false;
       if (processAlive(entry.child.pid)) return false;
 
       const cleanupConfirmed = entry.browserClosed === true || entry.treeTerminated === true;
       let released = !entry.generation;
       if (entry.generation && cleanupConfirmed) {
-        if (await confirmCleanup(profileId, entry)) {
+        if (await lifecycle.confirm(entry)) {
           if (abandoningState) return false;
           released = await writeState('releaseLease', profileId, leaseIdentity(entry)).catch(() => false);
         }
       }
       if (abandoningState) return false;
       if (!released && entry.generation) {
-        await markCleanupError(profileId, entry);
+        await lifecycle.quarantine(entry);
       }
 
       if (released && entries.get(profileId) === entry) {
@@ -176,6 +91,24 @@ export function createProfileRuntime({
     }
   }
 
+  async function closeWorker(entry) {
+    await send(entry.child, { type: 'close' });
+    const closedOrExited = await wait(
+      Promise.race([entry.cleanupPromise, entry.exitPromise]),
+      closeTimeoutMs
+    );
+    if (entry.browserClosed === true && processAlive(entry.child.pid)) {
+      await wait(entry.exitPromise, 1_000);
+    }
+    if (
+      closedOrExited !== true || entry.browserClosed !== true ||
+      processAlive(entry.child.pid)
+    ) {
+      const terminated = await lifecycle.terminate(entry);
+      if (terminated) await wait(entry.exitPromise, 3_000);
+    }
+  }
+
   async function stopEntry(profileId, entry) {
     if (abandoningState) {
       if (await containEntry(profileId, entry)) return { status: 'closed', profileId };
@@ -185,24 +118,10 @@ export function createProfileRuntime({
     entry.stopPromise = (async () => {
       entry.stopping = true;
       clearInterval(entry.watchdog);
-      await send(entry.child, { type: 'close' });
-      const closedOrExited = await wait(
-        Promise.race([entry.closedPromise, entry.exitPromise]),
-        closeTimeoutMs
-      );
-      if (entry.browserClosed === true && processAlive(entry.child.pid)) {
-        await wait(entry.exitPromise, 1_000);
-      }
-      if (
-        closedOrExited !== true || entry.browserClosed !== true ||
-        processAlive(entry.child.pid)
-      ) {
-        const terminated = await terminateOwnedTree(profileId, entry);
-        if (terminated) await wait(entry.exitPromise, 3_000);
-      }
+      await closeWorker(entry);
 
       if (processAlive(entry.child.pid)) {
-        await markCleanupError(profileId, entry);
+        await lifecycle.quarantine(entry);
         throw new TaskServiceError(
           'PROFILE_PROCESS_STILL_ALIVE',
           'Profile browser could not be closed; its lease was retained to prevent concurrent use',
@@ -223,7 +142,7 @@ export function createProfileRuntime({
       return await entry.stopPromise;
     } catch (error) {
       entry.cleanupError = error;
-      await markCleanupError(profileId, entry);
+      await lifecycle.quarantine(entry);
       throw error;
     } finally {
       if (entries.get(profileId) === entry) entry.stopPromise = null;
@@ -238,7 +157,7 @@ export function createProfileRuntime({
       if (!abandoningState) return stopEntry(profileId, entry);
     }).catch(async (error) => {
       entry.cleanupError = error;
-      await markCleanupError(profileId, entry);
+      await lifecycle.quarantine(entry);
       if (abandoningState || entries.get(profileId) !== entry || entry.backgroundDisabled ||
           entry.cleanupAttempts >= maximumCleanupAttempts) return;
       entry.cleanupRetryTimer = setTimeout(() => {
@@ -309,6 +228,7 @@ export function createProfileRuntime({
     let resolveClosed;
     const entry = {
       child,
+      profileId: profile.id,
       userDataDir: profile.userDataDir,
       ownerId,
       nonce,
@@ -320,7 +240,6 @@ export function createProfileRuntime({
       cleanupAttempts: 0,
       cleanupRetryTimer: null,
       cleanupError: null,
-      cleanupErrorMarked: false,
       backgroundStop: null,
       backgroundDisabled: false,
       terminationPromise: null,
@@ -330,7 +249,7 @@ export function createProfileRuntime({
       finalizePromise: null,
       stopPromise: null,
       exitPromise: new Promise((resolve) => { resolveExit = resolve; }),
-      closedPromise: new Promise((resolve) => { resolveClosed = resolve; }),
+      cleanupPromise: new Promise((resolve) => { resolveClosed = resolve; }),
       readyPromise: new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; })
     };
     entry.rejectReady = rejectReady;
@@ -358,7 +277,7 @@ export function createProfileRuntime({
       }
       if (message?.type === 'closed') {
         entry.browserClosed = message.browserClosed === true;
-        if (entry.browserClosed && !abandoningState) await confirmCleanup(profile.id, entry).catch(() => false);
+        if (entry.browserClosed) await lifecycle.confirm(entry).catch(() => false);
         if (typeof message.cleanupId === 'string') {
           await send(entry.child, { type: 'closed_ack', cleanupId: message.cleanupId });
         }
@@ -482,15 +401,7 @@ export function createProfileRuntime({
   async function containEntry(profileId, entry) {
     if (entry.containmentPromise) return entry.containmentPromise;
     const attempt = (async () => {
-      await send(entry.child, { type: 'close' });
-      await wait(Promise.race([entry.closedPromise, entry.exitPromise]), closeTimeoutMs);
-      if (entry.browserClosed === true && processAlive(entry.child.pid)) {
-        await wait(entry.exitPromise, 1_000);
-      }
-      if (processAlive(entry.child.pid) || entry.browserClosed !== true) {
-        const terminated = await terminateOwnedTree(profileId, entry);
-        if (terminated) await wait(entry.exitPromise, 3_000);
-      }
+      await closeWorker(entry);
       if (processAlive(entry.child.pid)) return false;
       // A cleanup acknowledgement belongs to the old runtime. Confirm physical
       // inactivity again before a replacement Manager may use the Profile.

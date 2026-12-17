@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Source-only deployment: verify a clean candidate before touching a shared Manager.
 import { execFile } from 'node:child_process';
-import { readFile, stat, lstat, mkdir, mkdtemp, realpath } from 'node:fs/promises';
+import { stat, lstat, mkdir, mkdtemp, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -113,7 +113,7 @@ async function main() {
   const { values } = parseArgs({ options: {
     'skill-dir': { type: 'string' }, upgrade: { type: 'boolean' }, 'state-dir': { type: 'string' },
     'sync-existing-skills': { type: 'boolean' }, verify: { type: 'boolean' }, latest: { type: 'boolean' },
-    'skill-only': { type: 'boolean' }
+    'skill-only': { type: 'boolean' }, 'no-sync-skills': { type: 'boolean' }
   } });
   const state = values['state-dir'];
   const upgrade = values.upgrade === true;
@@ -123,9 +123,13 @@ async function main() {
   requireThat(Number(process.versions.node.split('.')[0]) >= 22 && typeof WebSocket === 'function',
     'Node.js 22+ with built-in WebSocket is required');
   requireThat(!values.latest || upgrade, '--latest requires an explicit Owner --upgrade');
-  requireThat(!values['skill-only'] || (!upgrade && !values.verify && (values['skill-dir'] || values['sync-existing-skills'])),
-    '--skill-only requires a Skill destination and excludes --upgrade or --verify');
+  requireThat(!(values['no-sync-skills'] && values['sync-existing-skills']),
+    'cannot sync existing Skills with --no-sync-skills');
   requireThat(!state || !values['sync-existing-skills'], 'Project deployments cannot sync other Agents');
+  const only = state || values['no-sync-skills'] || (values['skill-only'] && values['skill-dir']);
+  report.skillMode = values['sync-existing-skills'] ? 'existing' : only ? 'only' : 'auto';
+  requireThat(!values['skill-only'] || (!upgrade && !values.verify && (values['skill-dir'] || report.skillMode !== 'only')),
+    '--skill-only requires a Skill destination and excludes --upgrade or --verify');
   requireThat((await stat(launcher)).isFile(), 'Missing source launcher');
   report.commit = await timed('revision', () => revision());
   if (values.latest && await latest()) return;
@@ -187,8 +191,7 @@ async function main() {
       await timed('idle', () => checkUpgradeReady({ 'state-dir': state }, before));
     }
     if (values['skill-only']) requireThat(owns(before), 'Skill-only requires the matching running Manager; no service was started');
-    plan = await timed('skillsScan', () => planSkills({ root, parent: values['skill-dir'],
-      upgrade: upgrade || values['skill-only'], sync: values['sync-existing-skills'], discover: !state }));
+    plan = await timed('skillsScan', () => planSkills({ root, parent: values['skill-dir'], mode: report.skillMode }));
     report.skill = plan.skill;
     report.skills = plan.skills;
     await timed('skillsPrepare', () => plan.prepare());

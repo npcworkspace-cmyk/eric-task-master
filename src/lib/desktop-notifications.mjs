@@ -230,9 +230,15 @@ export function createVerificationNotifier({
       remove(task.id);
       return;
     }
+    // Never pin task outputs, screenshots, scripts or history for the duration
+    // of a verification wait. Only the public notification label is needed.
+    const notice = {id:task.id, label:task.label || task.name};
     const previous = waiting.get(task.id);
     if (previous?.waitId === task.waiting.id) {
-      previous.task = task;
+      previous.task = notice;
+      const pauseAt = Date.parse(task.waiting.pauseAt);
+      if (pauseAt <= now()) remove(task.id);
+      else if (pauseAt < previous.deadline) previous.deadline = pauseAt;
       return;
     }
     remove(task.id);
@@ -243,7 +249,7 @@ export function createVerificationNotifier({
     const deadline = Math.min(startedAt + timeoutMs, Number.isFinite(parsedDeadline) ? parsedDeadline : Infinity);
     if (timestamp >= deadline) return;
     const entry = {
-      task, waitId: task.waiting.id, startedAt, deadline, timer: null,
+      task: notice, waitId: task.waiting.id, startedAt, deadline, timer: null,
       inFlight: false, controller: new AbortController()
     };
     waiting.set(task.id, entry);

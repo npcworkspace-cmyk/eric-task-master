@@ -35,6 +35,7 @@ test('drop files refuses directories, path aliases, symlink/junctions, duplicate
   }
   await assert.rejects(inspectDropFilePaths(real), { code: 'DROP_FILE_UNSAFE' });
   await assert.rejects(inspectDropFilePaths(path.join(throughLink, 'test.txt')), { code: 'DROP_FILE_UNSAFE' });
+  assert.throws(()=>validateDropFilesAction(drop([selected,selected])),{code:'INVALID_FILE_DROP'});
   await assert.rejects(inspectDropFilePaths([selected, selected]), { code: 'INVALID_FILE_DROP' });
   await truncate(selected, MAX_DROP_BYTES + 1);
   await assert.rejects(inspectDropFilePaths(selected), { code: 'DROP_FILE_TOO_LARGE' });

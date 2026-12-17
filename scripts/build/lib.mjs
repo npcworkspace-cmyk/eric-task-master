@@ -9,7 +9,6 @@ import {
   readFile,
   readdir,
   rm,
-  stat,
   writeFile
 } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
@@ -179,10 +178,4 @@ export async function readJson(path) {
 export async function writeJson(path, value) {
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, `${JSON.stringify(value, null, 2)}\n`);
-}
-
-export async function directorySize(root) {
-  let total = 0;
-  for (const file of await listFiles(root)) total += (await stat(join(root, ...file.split('/')))).size;
-  return total;
 }

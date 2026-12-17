@@ -34,7 +34,7 @@ async function fixture(t, taskServiceFactory) {
     return JSON.parse(stdout);
   };
   const rules = async () => JSON.parse(await readFile(path.join(dataDir,'agent-site-skills.json'),'utf8'));
-  return {manager,call,rules};
+  return {manager,call,rules,dataDir};
 }
 
 test('CLI opt-in rejects invalid and identity-bound requests before launch; native Chrome localhost never teaches automatically',
@@ -82,18 +82,48 @@ function simulated(reply) {
   return async () => ({
     setOperationDurableHandler(handler) { durable = handler; },
     async createOperation({profileId}) {
-      const task = {id:'task_'+(tasks.size+1),accountId:'profile:'+profileId,state:'waiting',waiting:{reason:'operations-command',id:'wait'}};
+      const task = {id:'task_'+(tasks.size+1),accountId:'profile:'+profileId,state:'running', commandSlot:1};
       tasks.set(task.id,task);
       return task;
     },
     async get(id) { return tasks.get(id); },
     async stop(id) { tasks.get(id).state = 'stopped'; },
     async close() {},
-    async resume(taskId,command) {
+    async sendOperation(taskId,command) {
       await durable(taskId,'command-result',reply(tasks.get(taskId),command));
     }
   });
 }
+
+test('compact direct omits only the ready map on the wire, leaving the map and receipt available', async t => {
+  const seen = [], page = {pageId:'page', pageVersion:'1:doc:1', url:'https://archive.example.org/'};
+  const {manager,call,dataDir} = await fixture(t, simulated((_, {commandId}) => {
+    seen.push(commandId);
+    return {commandId, ...page, status:commandId === 'unknown' ? 'unknown' : 'confirmed',
+      identityStatus:{scope:'profile'}, result:{...page, items:[],
+        ...(commandId === 'blocked' && {accessBarrier:{next:'stop'}}),
+        ...(commandId === 'waiting' && {loading:true})}};
+  }));
+  await manager.profileStore.create({name:'Direct view'});
+  const {id} = await call(['open',page.url]);
+  const {managerToken} = JSON.parse(await readFile(path.join(dataDir,'config.json'),'utf8'));
+  const send = async (commandId, query = 'detail=compact&view=direct') => {
+    const response = await fetch(`${manager.baseUrl}/v1/operations/${id}/commands?waitMs=30000&${query}`, {
+      method:'POST', headers:{authorization:'Bearer '+managerToken, 'content-type':'application/json'},
+      body:JSON.stringify({kind:'observe', commandId})
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()).command;
+  };
+  assert.equal((await send('ready')).map, undefined);
+  assert.equal((await call(['ops','map',id])).current.commandId, 'ready');
+  assert.equal((await call(['see',id,'receipt','ready'])).command.commandId, 'ready');
+  assert.equal((await send('ready','detail=compact')).commandId, 'ready');
+  assert.deepEqual(seen, ['open-page','ready']);
+  assert.equal((await send('legacy','detail=compact')).map.commandId, 'legacy');
+  assert.equal((await send('full','detail=full&view=direct')).map.commandId, 'full');
+  for (const state of ['waiting','blocked','unknown']) assert.equal((await send(state)).map.commandId, state);
+});
 
 // Use the real Chrome DOM, Worker command engine, Manager, journal and CLI.
 // Only the HTTP responses and process scheduler are fixtures.
@@ -120,7 +150,7 @@ async function chromePages(t, render) {
   return async()=>({
     setOperationDurableHandler(handler){durable=handler;},
     async createOperation({input}) {
-      const task={id:'task_'+(tasks.size+1),state:'waiting',waiting:{reason:'operations-command',id:'wait'}};
+      const task={id:'task_'+(tasks.size+1),state:'running', commandSlot:1};
       tasks.set(task.id,task);
       const context=await chrome.newContext({serviceWorkers:'block'});
       await context.route('**/*',route=>{
@@ -134,7 +164,7 @@ async function chromePages(t, render) {
       return task;
     },
     async get(id){return tasks.get(id);},
-    async resume(id,command){await sessions.get(id).worker.execute(command);},
+    async sendOperation(id,command){await sessions.get(id).worker.execute(command);},
     stop,
     async close(){for (const id of sessions.keys()) await stop(id);}
   });

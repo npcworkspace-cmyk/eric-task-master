@@ -143,6 +143,20 @@ test('without a predicate only a trusted human confirmation works; a hanging rea
   assert.throws(() => gate.request({ ...page, url: 'data:text/html,blank' }), { code: 'VERIFICATION_DOCUMENT_REQUIRED' });
 });
 
+test('closing verification cancels even a non-cooperative pending read', { timeout:2000 },async()=>{
+  const gate=createAgentVerification();
+  const {requestId}=gate.request(page,{predicate});
+  const started=Promise.withResolvers();
+  const current=gate.probe({requestId,snapshot:async()=>page,check:async()=>{
+    started.resolve();
+    return new Promise(()=>{});
+  }});
+  await started.promise;
+  gate.close();
+  await assert.rejects(current,{code:'VERIFICATION_CLOSED'});
+  assert.equal(gate.status().ready,false);
+});
+
 test('wait cancellation or closing the session cannot produce a handback', async () => {
   const gate = createAgentVerification();
   const request = gate.request(page, { predicate });

@@ -44,12 +44,18 @@ export function sensitiveDescriptorRules() {
 // A redacted span (including its key/header prefix) is atomic. A field chunk
 // target may be exceeded; the containing observation/reply budget stays hard.
 export function sliceRedactedText(value, offset, maxChars) {
+  return redactedChunk(value, offset, maxChars, redactSensitiveText, TEXT_REDACTIONS);
+}
+
+// Self-contained: also injected into the browser's read-only DOM scan.
+export function redactedChunk(value, offset, maxChars, redact, patterns) {
   if (offset >= value.length || maxChars <= 0) return '';
-  const stable = text => redactSensitiveText(text) === text;
+  const stable = text => redact(text) === text;
   if (!stable(value.slice(offset))) throw Object.assign(new Error('Requested source offset would create a new secret boundary; restart from offset 0'), { code: 'UNSAFE_TEXT_OFFSET' });
+  if (offset + maxChars >= value.length) return value.slice(offset);
   const marker = '[REDACTED]';
   const spans = [];
-  for (const pattern of TEXT_REDACTIONS) {
+  if (value.includes(marker)) for (const pattern of patterns) {
     pattern.lastIndex = 0;
     let match;
     while ((match = pattern.exec(value))) if (match[0].includes(marker)) spans.push([match.index, match.index + match[0].length]);

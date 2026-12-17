@@ -37,7 +37,7 @@ test('only an explicitly endorsed unique offscreen item offers scroll, never a l
   assert.equal(await finish(),undefined);
   assert.equal(await session(null).scan(),undefined);
   assert.equal((await session('rejected').scan()).hint,undefined);
-  for(const item of [{pointer:'covered'},{pointer:'hidden'},{sameOriginLink:false},{disabled:true},{private:true},{nameExact:false}])
+  for(const item of [{pointer:'covered'},{pointer:'hidden'},{sameOriginLink:false},{disabled:true},{private:true},{dataPrivate:true},{warned:true},{nameExact:false}])
     assert.equal(await scan([{...link,...item}]),undefined);
   assert.equal(await scan([link,{...link,ref:'r9',name:' CHRONOLOGY ',pointer:null}]),undefined);
   assert.equal(await scan([link,{...link,name:'Other'}]),undefined);

@@ -77,7 +77,7 @@ function Get-TaskMasterManager {
         if ($health.apiVersion -eq 3) {
           return [pscustomobject]@{ state = 'present'; launcher = $launcher; pid = $health.pid; version = $health.version }
         }
-        if ($health.version -cmatch '^\d+\.\d+\.\d+$' -and [version]$health.version -gt [version]'7.0.0') {
+        if ($health.version -cmatch '^\d+\.\d+\.\d+$' -and [version]$health.version -gt [version]'7.1.0') {
           return [pscustomobject]@{ state = 'present'; launcher = $null; reason = 'skill_outdated'; version = $health.version }
         }
       }

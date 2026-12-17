@@ -161,8 +161,8 @@ export function createSiteWarnings(store, now = Date.now) {
   const fresh = row => Number.isSafeInteger(row?.at) && row.at <= now() && row.at > now() - lifetime;
   const goalKey = goal => typeof goal === 'string' && goal.trim() && digest('goal',goal.trim());
   return {
-    async load() {
-      const state = await store.read();
+    async load(snapshot = store.read()) {
+      const state = await snapshot;
       if (state.schemaVersion !== 1 || !Array.isArray(state.rules) || !Array.isArray(state.warnings)) return;
       rows = state.warnings.slice(-limit).filter(r => fresh(r) &&
         hash(r.page) && hash(r.target) && hash(r.evidence) && advice.has(r.reason))

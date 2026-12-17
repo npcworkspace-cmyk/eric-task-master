@@ -5,7 +5,9 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import test from 'node:test';
-import { runTaskWorker, resumeTaskWorker, acknowledgeTaskWorkerResume } from '../src/runtime/task-worker.mjs';
+import { runTaskWorker, acknowledgeTaskWorkerResume } from '../src/runtime/task-worker.mjs';
+
+const resumeTaskWorker = (value, match) => acknowledgeTaskWorkerResume({ value, ...match }, () => {});
 import { removeTestTree } from './test-fs.mjs';
 
 const PROBE_INTERVAL_MS = 5 * 60_000;

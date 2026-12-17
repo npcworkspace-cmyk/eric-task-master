@@ -14,6 +14,7 @@ export function createFastCursor({ enabled = false } = {}) {
   let preference = Boolean(enabled), paused = false, disposed = false, generation = 0;
   let selected = null;
   let lastPosition = null;
+  const captures = new WeakMap();
   const available = () => preference && !paused && !disposed;
   const evaluate = async (page, payload) => {
     if (!page || page.isClosed?.()) return null;
@@ -33,6 +34,7 @@ export function createFastCursor({ enabled = false } = {}) {
       if (action === 'capture-restore') { state.hiddenDepth = Math.max(0, state.hiddenDepth - 1); if (state.host) state.host.style.setProperty('visibility', visible && state.wantedVisible && !state.hiddenDepth ? 'visible' : 'hidden', 'important'); return null; }
       if (action === 'hide') { state.wantedVisible = false; if (state.host) state.host.style.setProperty('visibility', 'hidden', 'important'); return null; }
       if (action !== 'point') return null;
+      if (!point) point = { x: innerWidth / 2, y: innerHeight / 2 };
       if (!state.host?.isConnected) {
         const host = document.createElement('div');
         host.setAttribute('aria-hidden', 'true');
@@ -49,8 +51,8 @@ export function createFastCursor({ enabled = false } = {}) {
       return { x: point.x, y: point.y, rendered: true };
     }, { key, ...payload });
   };
-  const hide = (page = selected) => evaluate(page, { action: 'hide' }).catch(() => {});
-  const remove = (page) => evaluate(page, { action: 'remove' }).catch(() => {});
+  const hide = (page = selected) => touched.has(page) && evaluate(page, { action: 'hide' }).catch(() => {});
+  const remove = page => touched.has(page) && evaluate(page, { action: 'remove' }).catch(() => {});
   return {
     key,
     get enabled() { return preference; },
@@ -64,10 +66,13 @@ export function createFastCursor({ enabled = false } = {}) {
       if (!available()) return { supported: false, reason: 'disabled-or-paused' };
       try {
         if (selected !== page) await this.select(page);
-        const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
-        const box = anchor ? { x: viewport.width / 2 - 1, y: viewport.height / 2 - 1, width: 2, height: 2 } : await locator.boundingBox();
-        const point = cursorPoint(box, viewport);
-        if (!point) { await hide(page); lastPosition = { supported: false, reason: 'no-reliable-visible-box' }; return lastPosition; }
+        let point;
+        if (!anchor) {
+          const viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
+          point = cursorPoint(await locator.boundingBox(), viewport);
+        }
+        if (!anchor && !point) { await hide(page); lastPosition = { supported: false, reason: 'no-reliable-visible-box' }; return lastPosition; }
+        if (captures.has(page)) return { supported: false, reason: 'capture-in-progress' };
         const atGeneration = generation;
         const result = await evaluate(page, { action: 'point', point, click });
         if (!available() || atGeneration !== generation) { await remove(page); return { supported: false, reason: 'state-changed' }; }
@@ -76,6 +81,17 @@ export function createFastCursor({ enabled = false } = {}) {
       } catch { await hide(page); lastPosition = { supported: false, reason: 'position-unavailable' }; return lastPosition; }
     },
     async without(page, capture) {
+      // An untouched page has no cursor to hide. Suppress concurrent paints
+      // locally instead of installing and restoring an empty renderer state.
+      if (!touched.has(page)) {
+        captures.set(page, (captures.get(page) || 0) + 1);
+        try { return await capture(); }
+        finally {
+          const left = captures.get(page) - 1;
+          if (left) captures.set(page, left);
+          else captures.delete(page);
+        }
+      }
       const atGeneration = generation;
       await evaluate(page, { action: 'capture-hide' });
       try { return await capture(); }

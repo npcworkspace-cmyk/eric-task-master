@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { managerStateId, readManagerConfig } from './manager-state.mjs';
@@ -95,13 +95,8 @@ export async function assertStateOutsideApplication(stateDir) {
 export async function inspectStateDirectory(root, { resolveFile = realpath, inspectDirectory = stat } = {}) {
   const identityDir = absoluteDirectory(root);
   const configPath = path.join(identityDir, 'config.json');
-  try {
-    await access(configPath);
-  } catch (error) {
-    if (error.code === 'ENOENT') return null;
-    throw error;
-  }
-  const config = await readManagerConfig(configPath);
+  const config = await readManagerConfig(configPath, {optional:true});
+  if (!config) return null;
   if (typeof config.stateInstanceId !== 'string' || config.stateInstanceId.length < 16) {
     throw locationError('MANAGER_LOCATION_INVALID', 'Retained Manager state has no valid instance identity');
   }
@@ -127,8 +122,15 @@ export async function readDefaultStateLocation(environment = stateEnvironment())
     if (error.code === 'ENOENT') return null;
     throw locationError('MANAGER_LOCATION_INVALID', 'The shared state locator is unreadable or incomplete');
   }
-  if (record.version !== 1 || !Number.isSafeInteger(record.port) || record.port < 1 || record.port > 65_535) {
+  if (record?.version !== 1) {
     throw locationError('MANAGER_LOCATION_INVALID', 'The shared state locator is invalid');
+  }
+  return stateLocation(record);
+}
+
+function stateLocation(record) {
+  if (!Number.isSafeInteger(record?.port) || record.port < 1 || record.port > 65_535) {
+    throw locationError('MANAGER_LOCATION_INVALID', 'The shared Manager port is invalid');
   }
   return {
     stateDir: absoluteDirectory(record.stateDir),
@@ -139,41 +141,17 @@ export async function readDefaultStateLocation(environment = stateEnvironment())
 }
 
 export async function rememberDefaultStateLocation(record, environment = stateEnvironment()) {
-  const value = {
-    version: 1,
-    stateDir: absoluteDirectory(record.stateDir),
-    identityDir: absoluteDirectory(record.identityDir),
-    port: record.port,
-    ...(record.launcher ? { launcher: absoluteDirectory(record.launcher) } : {})
+  const value = {version:1, ...stateLocation(record)};
+  const matches = async () => {
+    const other = await readDefaultStateLocation(environment);
+    return other && samePath(other.stateDir, value.stateDir) && samePath(other.identityDir, value.identityDir) &&
+      other.port === value.port && other.launcher === value.launcher;
   };
-  if (!Number.isSafeInteger(value.port) || value.port < 1 || value.port > 65_535) {
-    throw locationError('MANAGER_LOCATION_INVALID', 'The shared Manager port is invalid');
-  }
-  // A hot CLI invocation should not rewrite the shared launcher locator.
-  const prior = await readDefaultStateLocation(environment);
-  if (prior && samePath(prior.stateDir, value.stateDir) && samePath(prior.identityDir, value.identityDir) &&
-      prior.port === value.port && prior.launcher === value.launcher) return;
+  if (await matches()) return;
   await mkdir(path.dirname(environment.locatorFile), { recursive: true, mode: 0o700 });
-  const temporary = environment.locatorFile + '.' + randomUUID() + '.tmp';
-  try {
-    await writeFile(temporary, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        await rename(temporary, environment.locatorFile);
-        break;
-      } catch (error) {
-        if (!['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
-        const current = await readDefaultStateLocation(environment).catch(() => null);
-        if (current && samePath(current.stateDir, value.stateDir) &&
-            samePath(current.identityDir, value.identityDir) && current.port === value.port &&
-            current.launcher === value.launcher) break;
-        if (attempt === 5) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 20 * (2 ** attempt)));
-      }
-    }
-  } finally {
-    await rm(temporary, { force: true }).catch(() => {});
-  }
+  await writeRecord(environment.locatorFile, JSON.stringify(value, null, 2), {
+    attempts:6, baseDelayMs:20, maxDelayMs:320, alreadyReplaced:() => matches().catch(() => false)
+  });
 }
 
 async function knownDirectories(environment) {
@@ -205,11 +183,14 @@ export async function chooseDefaultState({ environment = stateEnvironment(), man
   const directories = pinned
     ? [pinned.stateDir]
     : [...(manager?.stateDirEffective ? [absoluteDirectory(manager.stateDirEffective)] : []), ...await knownDirectories(environment)];
+  // Inspect cold package candidates in bounded groups, preserving priority
+  // and checking for ambiguity even after the first matching installation.
   const states = [];
-  for (const directory of directories) {
-    const inspected = await inspectStateDirectory(directory);
-    if (!inspected) continue;
-    if (!states.some((state) => samePath(state.stateDir, inspected.stateDir))) states.push(inspected);
+  for (let i = 0; i < directories.length; i += 16) {
+    const batch = await Promise.all(directories.slice(i,i+16).map(dir => inspectStateDirectory(dir)));
+    for (const found of batch) {
+      if (found && !states.some(s => samePath(s.stateDir,found.stateDir))) states.push(found);
+    }
   }
   if (manager) {
     if (manager.stateChanged === true && (pinned || manager.stateDirEffective)) {
@@ -274,11 +255,14 @@ export async function readStateEndpoint(stateDir) {
 }
 
 export async function writeStateEndpoint(stateDir, record) {
-  const destination = path.join(stateDir, 'manager.json');
+  await writeRecord(path.join(stateDir, 'manager.json'), JSON.stringify(record));
+}
+
+async function writeRecord(destination, json, options) {
   const temporary = destination + '.' + randomUUID() + '.tmp';
   try {
-    await writeFile(temporary, JSON.stringify(record) + '\n', { flag: 'wx', mode: 0o600 });
-    await replaceFileWithRetry(temporary, destination);
+    await writeFile(temporary, json + '\n', { flag: 'wx', mode: 0o600 });
+    await replaceFileWithRetry(temporary, destination, options);
   } finally {
     await rm(temporary, { force: true }).catch(() => {});
   }

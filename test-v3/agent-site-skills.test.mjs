@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createAgentSiteSkills, hashSiteSkillName, matchingSiteSkillHints } from '../src/lib/agent-site-skills.mjs';
+import { JsonStore } from '../src/lib/json-store.mjs';
 import { removeTestTree } from './test-fs.mjs';
 
 const site = 'example.com';
@@ -30,6 +31,22 @@ async function addVerified(skills, recipe, origin, replay) {
   await skills.replay({ ruleId: proposed.ruleId, evidence: replay });
   return skills.promote({ ruleId: proposed.ruleId, profileId: origin.profileId });
 }
+
+test('lesson caches share one projection; callers cannot mutate a stored rule or query another Profile', async t => {
+  const { skills, filePath } = await fixture(t);
+  for (const n of [1, 2]) await skills.learn(receipt(n, firstProfile, { scope: 'private' }));
+  const restarted = createAgentSiteSkills(filePath);
+  const projected = t.mock.method(JsonStore.prototype, 'project');
+  t.mock.method(JsonStore.prototype, 'read', () => assert.fail('full sidecar read'));
+  await restarted.load();
+  assert.equal(projected.mock.callCount(), 1);
+  const options = { site, profileId: firstProfile };
+  const [rule] = await restarted.list(options);
+  rule.recipe.locator.role = 'link';
+  assert.deepEqual((await restarted.list(options))[0].recipe, firstRecipe);
+  assert.deepEqual(await restarted.list({site, profileId: secondProfile}), []);
+  await restarted.flush();
+});
 
 test('private learning requires independent evidence, invalidates failed reads and never publishes', async t => {
   const { skills } = await fixture(t);

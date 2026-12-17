@@ -1,6 +1,6 @@
 # Release gate
 
-Eric Task Master publishes only artifacts that were built and exercised by CI from the exact commit being released. For new publication, a green branch, pull request, manual run, older `main` commit, or different commit is not release evidence.
+Native packages are optional and separate from [source deployment](SOURCE-DEPLOY.md). Publishing requires source CI, CodeQL and an all-target native build for the same current `main` commit. A green pull request or a manual run alone is insufficient.
 
 ## Routine checks and previews
 
@@ -31,7 +31,7 @@ Every native job runs `npm run check`, stages a self-contained Manager with bund
 | Linux x64 | `ubuntu-24.04` | `release-linux-x64` |
 | Linux arm64 | `ubuntu-24.04-arm` | `release-linux-arm64` |
 
-Each job also extracts the target's portable ZIP after native uninstall, then runs its launcher and a real Chrome task using bundled Node in isolated state. Payload hashes, POSIX executable permissions, paths containing spaces, host Node environment isolation, and process/Profile cleanup must pass.
+Each job also extracts the target's portable ZIP after native uninstall, then runs its launcher and a real Chrome task using bundled Node in isolated state. Payload hashes, POSIX executable permissions, paths containing spaces, host Node environment isolation, and process/Profile cleanup must pass. The Linux jobs also package the same staged tree as `.tar.gz`; CI does not separately extract or launch those tarballs.
 
 Each artifact contains its native packages, portable ZIP, bundle manifest, SPDX inventory, target checksum file, and acceptance evidence. A new release also requires a successful manual build on the same main SHA. The workflow validates the run ID, actor, workflow path, event, branch, SHA and conclusion. The collector requires all five complete sets of assets.
 

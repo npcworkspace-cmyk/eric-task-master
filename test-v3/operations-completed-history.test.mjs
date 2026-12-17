@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { OperationsStore, safeOperationsValue } from '../src/lib/operations-store.mjs';
@@ -16,6 +17,25 @@ async function fixture(t, options = {}) {
   await store.update(d => { d.operations.push({ id:'op', completedActionIds:ids }); });
   return { store, open, ids };
 }
+
+test('long replay guards append only a bound tail and refuse an inconsistent prefix after restart', async t => {
+  const { store, open, ids } = await fixture(t);
+  await store.update(d => { d.operations[0].completedActionIds.push('new'); }, active);
+  await store.update(d => { d.operations[0].note = 'ready'; }, active);
+  const lines = (await readFile(store.store.journalPath, 'utf8')).trimEnd().split('\n');
+  for (const line of lines.slice(-2)) {
+    assert.ok(Buffer.byteLength(line) < 1024);
+    assert.ok(!line.includes('old-'));
+  }
+  assert.deepEqual((await (await open()).read()).operations[0], {
+    id: 'op', completedActionIds: [...ids, 'new'], note: 'ready'
+  });
+  const { checksum, ...entry } = JSON.parse(lines.pop());
+  entry.patch.collections.operations.set[0][2]--;
+  entry.checksum = createHash('sha256').update(JSON.stringify(entry)).digest('hex');
+  await writeFile(store.store.journalPath, [...lines, JSON.stringify(entry), ''].join('\n'));
+  await assert.rejects(open(), /replay guard prefix/);
+});
 
 test('action ID history shares only a sanitized prefix, preserving old snapshots and detaching all drafts', async t => {
   const { store, open, ids } = await fixture(t, {journalOptions:{ compactBytes:1024 }});

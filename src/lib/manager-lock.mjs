@@ -2,26 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { isProcessAlive } from './process-tree.mjs';
 
 const INCOMPLETE_LOCK_GRACE_MS = 5_000;
 const LEGACY_PID_REUSE_GRACE_MS = 60_000;
 const MAX_ACQUIRE_ATTEMPTS = 8;
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function processAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    if (error?.code === 'EPERM') return true;
-    if (error?.code === 'ESRCH') return false;
-    return false;
-  }
-}
 
 function windowsProcessStartedAt(pid) {
   if (process.platform !== 'win32') return Promise.resolve(null);
@@ -83,7 +69,7 @@ export class ManagerLock {
   }
 
   async #ownerAlive(owner) {
-    if (!processAlive(owner.pid)) return false;
+    if (!isProcessAlive(owner.pid)) return false;
     const startedAt = await this.#processStartedAt(owner.pid);
     if (!Number.isFinite(startedAt)) return true;
     if (Number.isFinite(owner.processStartedAt)) return startedAt === owner.processStartedAt;

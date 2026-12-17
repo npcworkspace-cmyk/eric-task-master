@@ -1,4 +1,4 @@
-import { ACTION_TYPES, MAX_BATCH_ACTIONS, actionHasEffect, AGENT_PAGE_COMMANDS } from './operations-actions.mjs';
+import { ACTION_TYPES, MAX_BATCH_ACTIONS, MAX_COMMAND_BYTES, actionCatalog, COMMAND_KINDS } from './operations-actions.mjs';
 
 export function operationsSchema({ now = Date.now(), section } = {}) {
   const expected = { target: { selector: '#current-value' }, text: 'approved-new-value' };
@@ -67,13 +67,13 @@ export function operationsSchema({ now = Date.now(), section } = {}) {
       'ops pause|takeover OP_ID prevents automation. Resume is explicit and requires fresh observation; revoked/expired permission cannot resume.',
       'ops stop OP_ID stops only that operation. Original finite script run/follow commands remain supported.'
     ],
-    commandKinds: ['observe', 'batch', 'browse', 'wait', 'screenshot', 'tabs', 'select-tab', 'reconcile', 'control', ...AGENT_PAGE_COMMANDS],
+    commandKinds: [...COMMAND_KINDS, 'browse'],
     browse: 'Explicit declaration for inspected local interactions on public pages in a general Profile only. Not a sandbox: never use for writes, submissions or uncertain effects. Actions become effect:false; regular batch defaults are unchanged. Prefer action.expected.',
     collectionQueue: { cli: ['ops queue-create', 'ops queue-list', 'ops queue-get', 'ops queue-cancel'],
       plan: { queueId: 'practice', jobs: [{ id: 'catalog', profileId: 'COPY_EXACT_PROFILE_ID', pages: [{ url: 'https://example.com/', selector: 'h1' }] }] },
       boundary: 'Local Manager queue for exact named read-only pages and Profiles. Optional runAt with timezone and bounded repeat; interrupted jobs are never automatically replayed.' },
     actionTypes: ACTION_TYPES,
-    actionCatalog: Object.fromEntries(ACTION_TYPES.map((type) => [type, { defaultEffect: actionHasEffect({ type }), target: ['navigate', 'back', 'forward', 'reload', 'new-tab', 'close-tab'].includes(type) ? 'none' : ['key', 'type', 'scroll'].includes(type) ? 'optional; omitted uses focused page/viewport' : 'required', ...(type === 'drag' ? { destination: 'to: target object' } : {}), ...(type === 'upload' ? { value: 'absolute path or path array for user-authorized files' } : {}), ...(type === 'download' ? { result: 'Completed file saved in task artifacts; evidenceRef returned' } : {}) }])),
+    actionCatalog: actionCatalog(),
     targets: { selector: { selector: '#unique-control' }, role: { role: 'button', name: 'Exact visible name' }, text: { text: 'Exact visible text' }, ref: { ref: 'COPY_SELECTED_PAGE_REF' },
       deep: { deepRef: 'COPY_INSPECTED_NODE_REF', frameId: 'COPY_AUTHORIZED_FRAME_ID' },
       coordinates: { captureId: 'COPY_CURRENT_CAPTURE_ID', x: 300, y: 200 }, tabSelection: { titleIncludes: 'Unique business page' } },
@@ -97,7 +97,7 @@ export function operationsSchema({ now = Date.now(), section } = {}) {
     verification: { value: 'Exact scalar input/select/textarea or contenteditable value; a multi-select requires values', values: 'Exact complete selected-value multiset', checked: 'Actual native/ARIA checked state: true, false or mixed', text: 'Exact trimmed inner text', includes: 'Text substring', url: 'Exact URL', attribute: 'attribute plus equals', states: ['visible', 'hidden', 'absent', 'attached', 'actionable'], combination: 'All supplied predicates are ANDed; unknown or malformed conditions reject before any action', businessResult: 'Supply positive expected/verify for the actual result, not just a click or the existence of body. Per-action expectedMatched and final groupMatched reflect checks actually performed; unchecked effects are not business verified.' },
     agentCompatibility: { interface: 'CLI JSON only; no model-specific tools or second model', input: 'UTF-8 JSON via --input @absolute-path or --input - (stdin); inline JSON is optional', output: 'Parse JSON, status/reason and unresolvedActions; do not infer success from exit code alone', hostIdentity: 'Use one stable ERIC_TASK_MASTER_AGENT_ID per known non-Codex Agent session, not per command. Unknown/manual CLI callers can read the bundled guide without any Codex installation.', idle: 'ops listen suppresses empty intervals; actual host process-wait limits still apply. It cannot by itself restart a closed host or wake the original desktop chat.', hermes: 'Use terminal for CLI calls and background=true with notify=true for ops listen (legacy notify_on_complete is host-version-dependent). No heartbeat or model polling is needed. Host notifications must be enabled; the CLI must be reachable from the selected terminal backend.' },
     envelope: { kind: 'observe', payload: {} },
-    bounds: { commandBytes: 131072, maxBatchActions: MAX_BATCH_ACTIONS, maxActionGroupTimeoutMs: 60000, eventLongPollMaxMs: 30000, readOnlyParallelScopes: 4 },
+    bounds: { commandBytes: MAX_COMMAND_BYTES, maxBatchActions: MAX_BATCH_ACTIONS, maxActionGroupTimeoutMs: 60000, eventLongPollMaxMs: 30000, readOnlyParallelScopes: 4 },
     examples: {
       start: { goal: 'Complete the authorized browser task in the selected/default Profile', mode: 'operations' },
       pool: { profilePool: ['Authorized Chrome A', 'Authorized Chrome B'], profileWaitMs: 3000 },
@@ -129,7 +129,7 @@ export function operationsSchema({ now = Date.now(), section } = {}) {
         browserSelection: { kind: 'profile', profileId: 'REPLACE_WITH_EXPLICIT_PROFILE_ID' },
         authorization: { accountId: 'account-1', resourceIds: ['config-1'], origins: ['http://127.0.0.1:8800'], allowedActions: ['navigate', 'site.prepare', 'site.configure'], expiresAt: new Date(now + 86400000).toISOString() },
         identity: { account: { selector: '[data-account-id]', attribute: 'data-account-id' }, resource: { selector: '[data-resource-id]', attribute: 'data-resource-id' } },
-        budgets: { maxRuns: 100, maxDurationMs: 3600000, maxHostCalls: 10 } },
+        budgets: { maxRuns: 100, maxDurationMs: 3600000 } },
       observe: { commandId: 'observe-1', kind: 'observe', payload: { scope: 'body', maxChars: 3000, maxItems: 30 } },
       bootstrap: { commandId: 'open-test-site-1', kind: 'batch', pageId: 'COPY_OBSERVATION_PAGE_ID', pageVersion: 'COPY_FRESH_PAGE_VERSION', payload: {
         preconditions: [{ url: 'about:blank' }], stopConditions: [], actions: [{ actionId: 'open-test-site-1:navigate', type: 'navigate', effect: false, value: 'http://127.0.0.1:8800/site', expected: { url: 'http://127.0.0.1:8800/site' } }], verify: [{ url: 'http://127.0.0.1:8800/site' }] } },
@@ -148,9 +148,7 @@ export function operationsSchema({ now = Date.now(), section } = {}) {
       cursorUpdate: { showCursor: false },
       singleSendTransport: { operationStart: { singleSendTransport: true }, action: { transport: { url: 'http://127.0.0.1:8800/api/config', method: 'POST', bodySha256: 'REPLACE_WITH_SHA256_OF_EXACT_JSON_UTF8_BODY', maxBodyBytes: 65536 } }, boundary: 'Guard matches the existing UI request, never creates a second submission. An initiated durable ACK and a fresh scoped transport-forward ACK precede its sole fetch(maxRetries:0,maxRedirects:0). Stop can abort in-flight transport but cannot withdraw an effect already accepted by the server. Use current-resource readback; never retry an unknown submission.' },
       cursorBoundary: 'Agent CLI default is off. ops update --input toggles only this operation, never account/permission/pause. Free-form scripts do not claim full action tracking.',
-      hostInput: { schemaVersion: 1, event: { id: 'event_example', operationId: 'op_example', type: 'decision', summary: 'Main Agent review required' } },
-      hostReceipt: { accepted: true, eventId: 'event_example', deliveryId: 'host_delivery_example', received: true },
-      decisionVersusReceipt: 'Receipt establishes delivery/reception only. Explicit ops decide is required to handle the event and continue.'
+      decisionVersusReceipt: 'ops ack confirms receipt only. Explicit ops decide is required to handle the event and continue.'
     }
   };
   const sections = ['start', 'actions', 'output', 'recovery', 'compatibility', 'all'];

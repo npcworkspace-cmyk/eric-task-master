@@ -1,23 +1,17 @@
 import { articleHeading, formatWitnesses, missingFormatEvidence, rankLinks, rankPassages } from './agent-intent.mjs';
 import { hashSiteSkillName } from './agent-site-skills.mjs';
-import { cleanInformationURL, uniqueEntrance } from './agent-public-url.mjs';
+import { cleanInformationURL, labelKey as normalized, publicEntrance, uniqueEntrance } from './agent-public-url.mjs';
 import { sameDocument } from './operations-actions.mjs';
 import { redactSensitiveText } from './redaction.mjs';
 export { cleanInformationURL };
-
-const normalized = label => label.normalize('NFKC').toLowerCase().trim().replace(/\s+/gu,' ');
 
 const unsafe = /\b(?:log ?in|log ?out|sign ?(?:in|out|up)|delete|account|purchase|subscribe|register|download|checkout|pay|donate|contact|install|upload|submit|accept|confirm|password|order now)\b|重置|删除|注销|登录|提交|购买|付款|同意|下载|注册|[\p{Cc}\p{Cf}@…]|redacted/iu;
 const safe = r => r.status==='confirmed' && !r.fullReceiptRequired && !r.needsDecision &&
   !r.storageFailure && !r.manualLock && !r.unresolvedActionCount && !r.identityStatus?.warning &&
   !r.result?.accessBarrier && !r.result?.observation?.accessBarrier &&
   !r.result?.newTabs?.length && !r.result?.omittedTabs && !r.result?.observation?.blockerPanel;
-const clean = item => item.ref && item.name && item.name.length<=160 && !item.nameRange &&
-  !item.nameContinuation && item.nameExact!==false && !item.disabled && !item.private && !item.sensitive && !item.warned;
-
 function permitted(item,hints) {
-  return clean(item) && item.role==='link' && item.sameOriginLink===true &&
-    (!item.pointer || item.pointer==='offscreen') && !unsafe.test(item.name) &&
+  return publicEntrance(item) && !unsafe.test(item.name) &&
     !unsafe.test(normalized(item.name).replace(/[\p{Pd}_./]+/gu,' ')) &&
     !hints.some(h=>h.match==='avoid-approach' && (h.currentTarget?.ref===item.ref ||
       h.currentTarget?.name && normalized(h.currentTarget.name)===normalized(item.name)));
@@ -25,10 +19,6 @@ function permitted(item,hints) {
 
 // The desktop Agent gets original public labels, not URLs, HTML or instructions.
 // A weak match is useful for reasoning but must never dispatch by itself.
-export function navigationBrief(goal,items,hints=[]) {
-  return directoryCard(goal,items,hints).entries;
-}
-
 export function directoryCard(goal,items,hints=[],{focus,offset=0,shortcut}={}) {
   const allowed=items.filter(item=>permitted(item,hints) && /^[a-z]\d+$/u.test(item.ref) &&
     redactSensitiveText(item.name)===item.name);
@@ -296,7 +286,7 @@ async function exploreStep({goal, opened, send, consult=false, selected,expected
       // Hover a uniquely relevant visible menu trigger once. Never simulate
       // visibility, click a hidden link or continue with the old snapshot.
       const reveal=items.filter(i=>i.pointer==='hidden' && permitted({...i,pointer:undefined},hints) && i.revealRef &&
-        i.revealLabel && clean(i) && !unsafe.test(i.revealLabel) && !unsafe.test(i.name));
+        i.revealLabel && !unsafe.test(i.revealLabel));
       const [best,runner]=rankLinks(goal,reveal.map(i=>({...i,pointer:undefined})));
       if (best && best.score>=4 && (!runner || runner.score<best.score || runner.item.revealRef===best.item.revealRef)) {
         const moved=await call('browse',{actions:[{type:'hover',target:{ref:best.item.revealRef}}]},true);

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { isDropFilePath, MAX_DROP_BYTES, MAX_DROP_FILES } from '../lib/operations-actions.mjs';
+import { dropFilePaths, MAX_DROP_BYTES } from '../lib/operations-actions.mjs';
 
 const mimeTypes = new Map(Object.entries({
   '.csv': 'text/csv', '.gif': 'image/gif', '.jpeg': 'image/jpeg', '.jpg': 'image/jpeg',
@@ -25,14 +25,15 @@ async function localRegularFile(file) {
 }
 
 export async function inspectDropFilePaths(value) {
-  const list = Array.isArray(value) ? value : [value];
-  if (!list.length || list.length > MAX_DROP_FILES || !list.every(isDropFilePath) || new Set(list.map(pathKey)).size !== list.length) {
+  const list = dropFilePaths(value);
+  if (!list) {
     throw fail('INVALID_FILE_DROP', 'Select up to four different explicit absolute local files');
   }
   let bytes = 0;
   const candidates = [];
-  for (const file of list) {
-    const candidate = await localRegularFile(file);
+  // Metadata only (at most four paths). Read file bodies in order after
+  // checking the aggregate byte limit and rechecking each open descriptor.
+  for (const candidate of await Promise.all(list.map(localRegularFile))) {
     if (candidate.metadata.size > BigInt(MAX_DROP_BYTES - bytes)) throw fail('DROP_FILE_TOO_LARGE', 'Files may total at most 8 MiB');
     const size = Number(candidate.metadata.size);
     bytes += size;
@@ -74,7 +75,7 @@ export function pageFileDrop(element, { files, checkOnly = false }) {
   const actionable = () => {
     if (!view || view !== view.top || element.ownerDocument !== view.document || !element.isConnected ||
         ['BODY', 'HTML', 'IFRAME'].includes(element.tagName) ||
-        element.closest('[data-private],[data-sensitive],[aria-hidden="true"],[hidden],[inert],input[type="password"],input[autocomplete="one-time-code"]') ||
+        element.closest('[data-private],[data-sensitive],[data-secret],[aria-hidden="true"],[hidden],[inert],input[type="password"],input[autocomplete="one-time-code"]') ||
         element.getRootNode() !== view.document) return false;
     const r = element.getBoundingClientRect();
     if (!r.width || !r.height) return false;
@@ -95,7 +96,8 @@ export function pageFileDrop(element, { files, checkOnly = false }) {
   }
   const data = new view.DataTransfer();
   for (const file of files) {
-    const content = Uint8Array.from(view.atob(file.data), ch => ch.charCodeAt(0));
+    const content = view.Uint8Array.fromBase64 ? view.Uint8Array.fromBase64(file.data) :
+      Uint8Array.from(view.atob(file.data), ch => ch.charCodeAt(0));
     data.items.add(new view.File([content], file.name, { type: file.mime }));
   }
   dispatch('drop', data);

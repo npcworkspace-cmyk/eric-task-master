@@ -78,6 +78,33 @@ async function fixture(t, options = {}) {
 }
 
 for (const changedStore of ['tasks', 'profiles']) {
+  test(`${changedStore} drift cancels a pending grant and prevents live IPC`, async t => {
+    const f = await fixture(t);
+    const operationId = 'op_fenced';
+    const {id} = await f.service.createOperation({profileId:f.first.id, input:{operationId}});
+    await until(() => f.workers[0]?.started);
+    const worker = f.workers[0];
+    const grant = Promise.withResolvers();
+    f.service.setOperationDurableHandler(async (_id, kind, payload) => kind === 'authorize' ? grant.promise : payload);
+    const ask = (recordType, payload) => worker.emit('message', {type:'operations-durable', requestId:recordType, recordType, payload});
+    const ack = key => worker.messages.find(m => m.type === 'operations-durable-ack' && m.requestId === key);
+    ask('event', {type:'session.ready'});
+    await until(() => ack('event')?.ok);
+    worker.emit('message', {type:'operations-ready', slot:1});
+    await until(async () => (await f.service.get(id, {internal:true})).commandSlot === 1);
+    ask('authorize', {kind:'observe'});
+    const target = changedStore === 'tasks' ? f.taskFile : f.profileFile;
+    const replacement = (await readFile(target, 'utf8')) + '\n';
+    await writeFile(target, replacement);
+    grant.resolve({authorized:true});
+    await until(() => ack('authorize'));
+    assert.equal(ack('authorize').ok, false);
+    assert.equal(ack('authorize').error.code, 'STATE_STORE_EXTERNALLY_MODIFIED');
+    await assert.rejects(f.service.sendOperation(id, {operationId, commandId:'read'}, 1), {code:'STATE_STORE_EXTERNALLY_MODIFIED'});
+    assert.ok(!worker.messages.some(m => m.type === 'operations-command'));
+    assert.equal(await readFile(target, 'utf8'), replacement);
+  });
+
   test(`${changedStore} drift fences running and waiting workers without stale cross-store writes`, async (t) => {
     const f = await fixture(t);
     const firstTask = await f.service.create({ modulePath: f.source, profileId: f.first.id });

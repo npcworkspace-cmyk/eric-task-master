@@ -19,7 +19,7 @@ test('local projection retains the replay guard and shares only frozen confirmed
   const stateDir = await directory(t), store = await new OperationsStore({ stateDir }).init();
   const createdAt = new Date().toISOString();
   await store.update(data => {
-    data.operations.push({ id: 'op', taskId: 'task' });
+    data.operations.push({ id: 'op', taskId: 'task', completedActionIds: ['old', 'other'] });
     data.actions = ['old','live','external','unknown'].map((actionId, i) => ({
       operationId: 'op', commandId: actionId, actionId, createdAt,
       status: i === 3 ? 'unknown' : 'confirmed', localReceipt: i !== 2, effect: i === 2,
@@ -29,6 +29,9 @@ test('local projection retains the replay guard and shares only frozen confirmed
   const payload = { actionId:'old', kind:'click', effect:false, localReceipt:true };
   const read = opts => store.readAuthorizationContext('task','live', { ...payload, ...opts });
   assert.deepEqual((await read()).actions.map(a => a.actionId), ['old']);
+  assert.deepEqual((await read()).operations[0].completedActionIds, ['old']);
+  assert.deepEqual((await read({actionId:'missing'})).operations[0].completedActionIds, []);
+  assert.deepEqual((await store.read()).operations[0].completedActionIds, ['old', 'other']);
   assert.equal((await read({actionId:'missing'})).actions.length, 0);
   for (const opts of [{kind:'social.reply'}, {kind:'ads.adjust'}, {effect:true}, {localReceipt:false}]) {
     assert.equal((await read(opts)).actions.length, 4);
@@ -212,7 +215,7 @@ for (const faultStage of ['beforeAppendSync', 'beforeAppendClose']) test(`failed
   assert.equal(recovered.operations[0].pending, null);
   let launched = 0;
   const service = await createOperationsService({ stateDir: root, tickMs: 60000,
-    profileStore: {}, taskService: { createOperation: async () => { launched++; throw new Error('must not launch'); }, setOperationDurableHandler() {}, setOperationReadyHandler() {} } });
+    profileStore: {}, taskService: { createOperation: async () => { launched++; throw new Error('must not launch'); }, setOperationDurableHandler() {}, setOperationSignalHandler() {} } });
   t.after(() => service.close());
   await assert.rejects(service.command('op-uncertain', { commandId: 'replacement-must-not-replay', kind: 'batch', payload: { actions: [{ type: 'click', target: { selector: '#submit' } }] } }),
     error => error.code === 'OPERATION_NOT_RUNNING' || error.code === 'RECONCILIATION_REQUIRED');

@@ -144,7 +144,7 @@ export class ProfileStore {
   async init() {
     await mkdir(this.#profilesRoot, { recursive: true, mode: 0o700 });
     await this.#store.init();
-    await this.#store.update((data) => {
+    await this.#mutate((data) => {
       const source = Array.isArray(data.profiles) ? data.profiles : [];
       const migrated = [];
       const names = new Set();
@@ -239,17 +239,22 @@ export class ProfileStore {
     await this.recoverExpiredLeases();
   }
 
+  #mutate(updater) {
+    return this.#store.update(updater, { returnValue: false });
+  }
+
   async #recoverUnregisteredDirectories() {
-    const data = await this.#store.read();
-    const known = new Set(data.profiles.map((profile) => profile.id));
-    const deleting = new Set(data.deletions.map((record) => record.profileId));
+    const { known, deleting } = await this.#store.project(data => ({
+      known: new Set(data.profiles.map(profile => profile.id)),
+      deleting: new Set(data.deletions.map(record => record.profileId))
+    }));
     const candidates = (await readdir(this.#profilesRoot, { withFileTypes: true }))
       .filter((entry) => PROFILE_ID.test(entry.name) && !known.has(entry.name) && !deleting.has(entry.name))
       .map((entry) => entry.name)
       .sort();
     if (candidates.length === 0) return;
 
-    await this.#store.update(async (draft) => {
+    await this.#mutate(async (draft) => {
       const names = new Set(draft.profiles.map((profile) => profile.name.toLowerCase()));
       for (const id of candidates) {
         if (draft.profiles.some((profile) => profile.id === id)) continue;
@@ -290,8 +295,8 @@ export class ProfileStore {
   }
 
   async #recoverPendingDeletions() {
-    const data = await this.#store.read();
-    for (const record of Array.isArray(data.deletions) ? data.deletions : []) {
+    const deletions = await this.#store.project(data => data.deletions);
+    for (const record of deletions) {
       const sourcePath = safeProfilePath(this.#profilesRoot, record.profileId, record.userDataDir);
       const tombstonePath = safeDeletionPath(
         this.#profilesRoot,
@@ -311,7 +316,7 @@ export class ProfileStore {
         );
       }
       if (source) await rename(sourcePath, tombstonePath);
-      await this.#store.update((draft) => {
+      await this.#mutate((draft) => {
         const current = draft.profiles.find((profile) => profile.id === record.profileId);
         if (current?.lease) {
           throw new ProfileStoreError(
@@ -326,7 +331,7 @@ export class ProfileStore {
         }
       });
       await rm(tombstonePath, { recursive: true, force: true });
-      await this.#store.update((draft) => {
+      await this.#mutate((draft) => {
         draft.deletions = (Array.isArray(draft.deletions) ? draft.deletions : [])
           .filter((deletion) => deletion.id !== record.id);
       });
@@ -345,19 +350,16 @@ export class ProfileStore {
     this.#store.fence();
   }
 
-  async list() {
-    return (await this.#store.read()).profiles;
+  list() {
+    return this.#store.project(data => data.profiles);
   }
 
-  async get(identifier) {
-    const data = await this.#store.read();
-    return structuredClone(findProfile(data, identifier));
+  get(identifier) {
+    return this.#store.project(data => findProfile(data, identifier));
   }
 
-  async getDefault() {
-    const data = await this.#store.read();
-    if (!data.defaultProfileId) return null;
-    return structuredClone(findProfile(data, data.defaultProfileId));
+  getDefault() {
+    return this.#store.project(data => data.defaultProfileId ? findProfile(data, data.defaultProfileId) : null);
   }
 
   async create({ name, modePolicy = 'auto', bitProfileId } = {}) {
@@ -368,14 +370,14 @@ export class ProfileStore {
     const normalizedName = normalizeName(name);
     const id = bitProfileId ? bitLeaseId(bitProfileId) : `profile_${randomUUID().replaceAll('-', '')}`;
     if (bitProfileId) {
-      const existing = (await this.#store.read()).profiles.find((item) => item.bitProfileId === bitProfileId);
-      if (existing) return structuredClone(existing);
+      const existing = await this.#store.project(data => data.profiles.find(item => item.bitProfileId === bitProfileId));
+      if (existing) return existing;
     }
     const userDataDir = safeProfilePath(this.#profilesRoot, id);
     await mkdir(userDataDir, { recursive: false, mode: 0o700 });
     try {
       let created;
-      await this.#store.update((data) => {
+      await this.#mutate((data) => {
         if (data.profiles.some((item) => item.name.toLowerCase() === normalizedName.toLowerCase())) {
           throw new ProfileStoreError('PROFILE_NAME_EXISTS', `Profile ${normalizedName} already exists`, 409);
         }
@@ -410,7 +412,7 @@ export class ProfileStore {
       throw new ProfileStoreError('INVALID_PROFILE_PATCH', `Unsupported fields: ${unknown.join(', ')}`);
     }
     let updated;
-    await this.#store.update((data) => {
+    await this.#mutate((data) => {
       const profile = findProfile(data, identifier);
       if (Object.hasOwn(patch, 'modePolicy')) {
         if (!MODES.includes(patch.modePolicy)) throw new ProfileStoreError('INVALID_MODE', 'Invalid Profile mode policy');
@@ -451,25 +453,19 @@ export class ProfileStore {
       throw new ProfileStoreError('INVALID_LEASE', 'Lease ttlMs must be at least 2000');
     }
 
-    const existing = await this.get(identifier);
-    if (existing.state === 'deleting') {
-      throw new ProfileStoreError('PROFILE_DELETING', `Profile ${existing.name} is being deleted`, 409);
-    }
-    if (existing.lease) {
-      throw new ProfileStoreError(
-        existing.state === 'error' ? 'PROFILE_CLEANUP_UNCONFIRMED' : 'PROFILE_LEASED',
-        existing.state === 'error'
-          ? `Profile ${existing.name} cleanup is not confirmed`
-          : `Profile ${existing.name} is already in use`,
-        409
-      );
-    }
-
     let leased;
-    await this.#store.update((data) => {
-      const profile = findProfile(data, existing.id);
-      if (JSON.stringify(profile.lease) !== JSON.stringify(existing.lease)) {
-        throw new ProfileStoreError('PROFILE_LEASED', `Profile ${profile.name} lease changed`, 409);
+    await this.#mutate(data => {
+      const profile = findProfile(data, identifier);
+      if (profile.state === 'deleting') {
+        throw new ProfileStoreError('PROFILE_DELETING', `Profile ${profile.name} is being deleted`, 409);
+      }
+      if (profile.lease) {
+        const unconfirmed = profile.state === 'error';
+        throw new ProfileStoreError(
+          unconfirmed ? 'PROFILE_CLEANUP_UNCONFIRMED' : 'PROFILE_LEASED',
+          `Profile ${profile.name} ${unconfirmed ? 'cleanup is not confirmed' : 'is already in use'}`,
+          409
+        );
       }
       const timestamp = nowIso(this.#now);
       const generation = Math.max(0, profile.leaseGeneration || 0) + 1;
@@ -493,55 +489,46 @@ export class ProfileStore {
     return structuredClone(leased);
   }
 
-  async renewLease(identifier, { ownerId, nonce, generation, ttlMs = DEFAULT_LEASE_TTL_MS } = {}) {
-    let renewed = false;
-    await this.#store.update((data) => {
+  async #changeLease(identifier, identity, change) {
+    let matched = false;
+    await this.#mutate(data => {
       const profile = findProfile(data, identifier);
-      if (
-        !profile.lease || profile.lease.ownerId !== ownerId || profile.lease.nonce !== nonce ||
-        profile.lease.generation !== generation
-      ) return;
+      if (!sameLease(profile.lease, identity)) return JsonStore.unchanged;
+      matched = true;
       const timestamp = nowIso(this.#now);
-      profile.lease.heartbeatAt = timestamp;
-      profile.lease.expiresAt = new Date(this.#now() + ttlMs).toISOString();
+      if (change(profile, timestamp) === false) return JsonStore.unchanged;
       profile.updatedAt = timestamp;
-      renewed = true;
     });
-    return renewed;
+    return matched;
   }
 
-  async confirmLeaseCleanup(identifier, { ownerId, nonce, generation } = {}) {
-    let confirmed = false;
-    await this.#store.update((data) => {
-      const profile = findProfile(data, identifier);
-      if (!sameLease(profile.lease, { ownerId, nonce, generation })) return;
-      profile.lease.cleanupConfirmedAt ||= nowIso(this.#now);
-      profile.updatedAt = nowIso(this.#now);
-      confirmed = true;
+  renewLease(identifier, { ttlMs = DEFAULT_LEASE_TTL_MS, ...identity } = {}) {
+    return this.#changeLease(identifier, identity, ({ lease }, timestamp) => {
+      const expiresAt = new Date(this.#now() + ttlMs).toISOString();
+      if (lease.heartbeatAt === timestamp && lease.expiresAt === expiresAt) return false;
+      lease.heartbeatAt = timestamp;
+      lease.expiresAt = expiresAt;
     });
-    return confirmed;
   }
 
-  async markLeaseError(identifier, { ownerId, nonce, generation } = {}) {
-    let marked = false;
-    await this.#store.update((data) => {
-      const profile = findProfile(data, identifier);
-      if (!sameLease(profile.lease, { ownerId, nonce, generation })) return;
+  confirmLeaseCleanup(identifier, identity) {
+    return this.#changeLease(identifier, identity, ({ lease }, timestamp) => {
+      if (lease.cleanupConfirmedAt) return false;
+      lease.cleanupConfirmedAt = timestamp;
+    });
+  }
+
+  markLeaseError(identifier, identity) {
+    return this.#changeLease(identifier, identity, profile => {
+      if (profile.state === 'error') return false;
       profile.state = 'error';
-      profile.updatedAt = nowIso(this.#now);
-      marked = true;
     });
-    return marked;
   }
 
-  async releaseLease(identifier, { ownerId, nonce, generation } = {}) {
-    let released = false;
-    await this.#store.update((data) => {
+  async releaseLease(identifier, identity) {
+    await this.#mutate(data => {
       const profile = findProfile(data, identifier);
-      if (!profile.lease) {
-        released = true;
-        return;
-      }
+      if (!profile.lease) return JsonStore.unchanged;
       if (!profile.lease.cleanupConfirmedAt) {
         throw new ProfileStoreError(
           'PROFILE_CLEANUP_UNCONFIRMED',
@@ -549,18 +536,14 @@ export class ProfileStore {
           409
         );
       }
-      if (
-        profile.lease.ownerId !== ownerId || profile.lease.nonce !== nonce ||
-        profile.lease.generation !== generation
-      ) {
+      if (!sameLease(profile.lease, identity)) {
         throw new ProfileStoreError('LEASE_OWNER_MISMATCH', `Profile ${profile.name} lease changed`, 409);
       }
       profile.lease = null;
       profile.state = 'idle';
       profile.updatedAt = nowIso(this.#now);
-      released = true;
     });
-    return released;
+    return true;
   }
 
   // Only called after the Manager verified the original BitBrowser binding.
@@ -568,13 +551,13 @@ export class ProfileStore {
   // invalidates the proof, even if generation and nonce have not changed.
   async releaseInactiveBitLease({ id, bitProfileId, lease }) {
     let released = false;
-    await this.#store.update(data => {
+    await this.#mutate(data => {
       const profile = findProfile(data, id);
       if (!bitProfileId || profile.bitProfileId !== bitProfileId || profile.state !== 'error' ||
           !validLease(lease) || lease.identityUntrusted || lease.kind !== 'task' ||
           lease.generation !== profile.leaseGeneration || lease.ownerId !== `task:${lease.taskId}` ||
           JSON.stringify(profile.lease) !== JSON.stringify(lease) || Date.parse(lease.expiresAt) > this.#now() ||
-          this.#processAlive(lease.pid)) return;
+          this.#processAlive(lease.pid)) return JsonStore.unchanged;
       profile.lease = null;
       profile.state = 'idle';
       profile.updatedAt = nowIso(this.#now);
@@ -584,56 +567,25 @@ export class ProfileStore {
   }
 
   async recoverExpiredLeases() {
-    const data = await this.#store.read();
+    const leased = await this.#store.project(data => data.profiles.filter(profile => profile.lease));
     const recoverable = new Map();
-    for (const profile of data.profiles) {
+    let quarantine = false;
+    for (const profile of leased) {
       const lease = profile.lease;
-      if (!lease) continue;
-      if (lease.identityUntrusted === true) {
-        if (profile.bitProfileId) continue;
-        const usage = await this.#profileUsageProbe(profile.userDataDir).catch(() => 'unknown');
-        if (usage === false || usage === 'inactive') {
-          recoverable.set(profile.id, {
-            ownerId: lease.ownerId,
-            nonce: lease.nonce,
-            generation: lease.generation
-          });
-        }
+      if (!lease.identityUntrusted && this.#processAlive(lease.pid)) continue;
+      if (profile.state !== 'error') quarantine = true;
+      if (!lease.identityUntrusted && lease.cleanupConfirmedAt) {
+        recoverable.set(profile.id, lease);
         continue;
       }
-      if (this.#processAlive(lease.pid)) continue;
-      if (lease.cleanupConfirmedAt) {
-        recoverable.set(profile.id, {
-          ownerId: lease.ownerId,
-          nonce: lease.nonce,
-          generation: lease.generation
-        });
-        continue;
-      }
-      // The directory of a Bit binding is local bookkeeping, never the
-      // external browser's profile. Without Worker proof only a separate
-      // verified external recheck may release a previously ready Bit task.
-      if (profile.bitProfileId || Date.parse(lease.expiresAt) > this.#now()) continue;
+      // Bit's local directory is bookkeeping, never proof that its remote window closed.
+      if (profile.bitProfileId || (!lease.identityUntrusted && Date.parse(lease.expiresAt) > this.#now())) continue;
       const usage = await this.#profileUsageProbe(profile.userDataDir).catch(() => 'unknown');
-      if (usage === false || usage === 'inactive') {
-        recoverable.set(profile.id, {
-          ownerId: lease.ownerId,
-          nonce: lease.nonce,
-          generation: lease.generation
-        });
-      }
+      if (usage === false || usage === 'inactive') recoverable.set(profile.id, lease);
     }
+    if (!recoverable.size && !quarantine) return [];
     const recoveredIds = [];
-    // Do not rewrite a healthy Profile store on every reaper tick. Besides
-    // avoiding unnecessary I/O, this keeps a no-op check from racing an
-    // independently replaced state file before the drift guard observes it.
-    const needsWrite = data.profiles.some((profile) => {
-      const lease = profile.lease;
-      return lease && (recoverable.has(profile.id) || (profile.state !== 'error' && (lease.identityUntrusted === true ||
-        (!lease.cleanupConfirmedAt && !this.#processAlive(lease.pid)))));
-    });
-    if (!needsWrite) return recoveredIds;
-    await this.#store.update((draft) => {
+    await this.#mutate((draft) => {
       for (const profile of draft.profiles) {
         if (!profile.lease) continue;
         const identity = recoverable.get(profile.id);
@@ -676,7 +628,7 @@ export class ProfileStore {
     const profilePath = safeProfilePath(this.#profilesRoot, profile.id, profile.userDataDir);
     const deletionId = `delete_${randomUUID().replaceAll('-', '')}`;
     const tombstonePath = safeDeletionPath(this.#profilesRoot, profile.id, deletionId);
-    await this.#store.update((data) => {
+    await this.#mutate((data) => {
       const current = findProfile(data, profile.id);
       if (current.lease || current.state !== 'idle') {
         throw new ProfileStoreError('PROFILE_LEASED', `Profile ${current.name} is still in use`, 409);
