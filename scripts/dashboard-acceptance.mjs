@@ -1053,7 +1053,10 @@ try {
   const faviconResponse = await page.request.get(new URL(favicon, baseUrl).href);
   assert.equal(faviconResponse.status(), 200);
   assert.match(faviconResponse.headers()['content-type'], /image\/svg\+xml/u);
-  checks.push('NPC vector logo and compact favicon load locally without external image dependencies');
+  const logoResponse = await page.request.get(new URL(await brand.getAttribute('src'), baseUrl).href);
+  assert.equal(logoResponse.status(), 200);
+  assert.match((await logoResponse.text()).replaceAll('\r\n', '\n'), /NPC — Nuclear Power Creative/u);
+  checks.push('Official NPC website wordmark and compact favicon load locally without external image dependencies');
   assert.equal(context.pages().length, 1, 'Website navigation never opens automatically');
   assert.equal(externalRequests.length, 0, 'Panel initialization has no external marketing requests');
   assert.equal(calls.requests.some(({ pathname }) => pathname === '/v1/integrations/bitbrowser'), false,

@@ -23,13 +23,15 @@
 
 每行发一个 JSON（元组、动作组、`["see"]`、页面清单或完整命令），读到对应的一行回执再发下一条，非 ready 就停。断流不等于关窗，结束仍须 close。
 
-先验一页样本，确认可以离开当前页，再将其余 1–40 个已知页面交给 `taskmaster do OP_ID --input -`：
+先验样本页：把 `["read",{"target":{"selector":"#price"}}]` 存到 `sample.json`，运行 `taskmaster do OP_ID --input '@sample.json'`，核对 `result.actions` 的文本是目标字段。确认可以离开当前页，再将其余 1–40 个已知页面交给 `taskmaster do OP_ID --input -`：
 
 ```json
 {"key":"catalog","pages":[{"url":"AUTHORIZED_URL","selector":"VERIFIED_SELECTOR"}]}
 ```
 
-核对 status=completed、records 和条数。partial 时保留成功项和从零开始的 nextIndex。遇 collectionBlocked 按 recovery 在原标签处理，再单发一次仅含目标 read 的 batch，确认非空并用 ops handoff 检查解除。每页只计一次，不换账号或任务绕过限制。独立队列按需查 `taskmaster help all`。
+核对 status=completed、records 和条数。partial 时保留成功项和从零开始的 nextIndex。遇 collectionBlocked 按 recovery 在原标签处理，再单发一次仅含目标 read 的 batch，确认非空并用 ops handoff 检查解除。每页只计一次，不换账号或任务绕过限制。
+
+独立只读队列：将 `{"queueId":"catalog","jobs":[{"id":"prices","profileId":"EXACT_PROFILE_ID","pages":[{"url":"AUTHORIZED_URL","selector":"#price"}]}]}` 存为 `queue.json`，运行 `taskmaster ops queue-create --input '@queue.json'`；用 `taskmaster ops queue-get catalog --json` 查结果。用确切 Profile ID（已绑定的比特用 `bit:ID`），不填昵称；定时和并发参数见 `taskmaster ops schema --json` 的 `collectionQueue`。
 
 ## 停止与接续
 

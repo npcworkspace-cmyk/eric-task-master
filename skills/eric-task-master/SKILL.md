@@ -5,14 +5,14 @@ description: 用 Eric 任务大师操作本机 Chrome 或指定的比特浏览�
 
 # Eric 任务大师
 
-你决定做什么。用已选的 taskmaster 启动器，不选模式，不预检。沿用指定 Profile、--state-dir 和 --port；找不到启动器看[部署](references/deploy.md)。
+用选定的 taskmaster 启动器，不选模式、不预检。沿用 Profile、--state-dir、--port；找不到启动器或报版本/运行时不匹配，看[部署](references/deploy.md)。
 
 1. `taskmaster open URL` → 需要指定环境时加 `--profile NAME_OR_ID`。保存 id（下文 OP_ID）。直接看 items，复制当前 ref，不用猜编号。
 2. `taskmaster do OP_ID click r3` 或 `taskmaster do OP_ID read r2 r4`。读值看 result.actions 中的 text。
 3. 缺信息才用 `taskmaster see OP_ID`，找控件加 `probe 搜索 筛选`。页面变了用新 ref。
 4. 完成后 `taskmaster close OP_ID`，确认 closed。需要人工接管时保留现场。
 
-已看清的本地筛选可合并一次发，换成真实 ref：
+已确认的步骤可合并，换成真实 ref。Windows 优先用 UTF-8 文件：`--input '@steps.json'`。
 ```sh
 echo '[["fill","r2","Bath"],["click","r3"],["read","r4","changed"]]' | taskmaster do OP_ID --input -
 ```

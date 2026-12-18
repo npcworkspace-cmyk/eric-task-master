@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,7 +14,7 @@ const cli = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
 const exec = promisify(execFile);
 
 test('Agent CLI opens a real Chrome task, verifies page reads, learns and replays a private Site Skill', { timeout: 90000 }, async (t) => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'eric-agent-test-'));
+  const dir = await mkdtemp(path.join(await realpath(os.tmpdir()), 'eric-agent-test-'));
   let challengeCleared = false;
   const site = http.createServer((req, res) => {
     if (req.url === '/challenge-status') { res.end(challengeCleared ? 'yes' : 'no'); return; }

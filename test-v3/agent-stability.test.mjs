@@ -99,9 +99,10 @@ test('planning and pre-click checks can verify a slow background pair without tr
   }
   const short = await assessPageStability(page, { phase:'before-click', budgetMs:80 });
   assert.notEqual(short.state,'stable');
-  page.evaluate = async () => [2,0,index++];
-  assert.equal((await assessPageStability(page, { phase:'plan' })).state,'changing');
-  assert.equal((await assessPageStability(page, { phase:'before-click' })).state,'changing');
+  // The short check can leave an evaluation in flight on the original page.
+  const changingPage = { url:page.url, evaluate:async () => [2,0,index++] };
+  assert.equal((await assessPageStability(changingPage, { phase:'plan' })).state,'changing');
+  assert.equal((await assessPageStability(changingPage, { phase:'before-click' })).state,'changing');
 });
 
 test('stale, aborted, failed or hung evaluation is unknown; never stack more work', async () => {

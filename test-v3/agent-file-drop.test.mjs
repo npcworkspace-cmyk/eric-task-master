@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, symlink, truncate, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -10,7 +10,7 @@ import { inspectDropFilePaths } from '../src/runtime/agent-file-drop.mjs';
 import { createFastBrowser } from '../src/runtime/fast-browser.mjs';
 
 async function temporary(t) {
-  const directory = await mkdtemp(path.join(os.tmpdir(), 'etm-drop-'));
+  const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), 'etm-drop-'));
   t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   return directory;
 }

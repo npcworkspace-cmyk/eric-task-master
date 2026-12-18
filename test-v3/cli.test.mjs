@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { writeSync } from 'node:fs';
-import fsPromises, { cp, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import fsPromises, { cp, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
@@ -68,7 +68,7 @@ async function reservePort() {
 }
 
 test('CLI help and the offline Agent schema do not load the Manager graph', async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'taskmaster-cli-offline-'));
+  const root = await mkdtemp(path.join(await realpath(os.tmpdir()), 'taskmaster-cli-offline-'));
   t.after(() => removeTestTree(root));
   const source = path.join(ROOT, 'src');
   const isolated = path.join(root, 'src');

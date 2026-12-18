@@ -14,7 +14,8 @@ const official = new Map([
   ['cfd5c428c17c06bf68c8ef47cbd6256aa06f96a1f902ca65a6984b34e4480883', '5.0.0'],
   ['685c93b2f5f09ef723dba2bf5a4aa710e0696eed4588be6388c385fcab4d5cf5', '5.1.0'],
   ['cce8d57ff610f13513cfee23b06c0a8ddda3862c35e10d101734eda26c2b7746', '6.0.0'],
-  ['0da9aba0ef2eaea26140acaacc7cab92a8ef2b5dca4c98cc65a9e0a630b1cdda', '7.0.0']
+  ['0da9aba0ef2eaea26140acaacc7cab92a8ef2b5dca4c98cc65a9e0a630b1cdda', '7.0.0'],
+  ['4a4f2db5218fb8412725d075358a394028ca2f92ba8ba376c9649bf07ef42748', '7.1.0']
 ]);
 
 // User-level locations only. A settings file's presence can identify a host

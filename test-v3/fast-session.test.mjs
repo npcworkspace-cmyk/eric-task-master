@@ -437,7 +437,9 @@ test('nextProbe overlaps only geometry with outcome proof; changed and blocked s
     const {stability,matches} = r.result.observation;
     assert.equal(stability.state,scenario === 'cover' ? 'blocked' : scenario === 'stalled' ? 'unknown' : 'stable');
     assert.equal(matches[0].recommended, stability.state === 'stable' ? 'r1' : undefined);
-    assert.equal(calls.filter(c => c === 'layout-2').length,scenario === 'stable' ? 1 : scenario === 'stalled' ? 0 : 2);
+    const freshSamples = calls.filter(c => c === 'layout-2').length;
+    if (scenario === 'stable' || scenario === 'stalled') assert.equal(freshSamples, scenario === 'stable' ? 1 : 0);
+    else assert.ok(freshSamples >= 2, `${scenario} must sample fresh geometry twice; an early timer can require another sample`);
     assert.deepEqual(calls.slice(-2),['observe','proof-3']);
   }
 });
