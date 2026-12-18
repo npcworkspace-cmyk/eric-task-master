@@ -1,6 +1,6 @@
 # Deployment and diagnosis
 
-Use only for setup, an explicit upgrade or a launcher problem. Follow `docs/SOURCE-DEPLOY.md` from the same trusted [official main checkout](https://github.com/npcworkspace-cmyk/eric-task-master). Use source, not an installer, Release archive or build. Never edit another user's state, Agent settings, PATH or registry.
+Use only for setup, an explicit upgrade or a launcher problem. Default to the [latest official Release](https://github.com/npcworkspace-cmyk/eric-task-master/releases/latest) installer for the current OS and CPU. Verify `SHA256SUMS` and follow [installation and update instructions](https://github.com/npcworkspace-cmyk/eric-task-master/blob/main/docs/INSTALLERS.md). Never downgrade to an older Latest. Use [source deployment](https://github.com/npcworkspace-cmyk/eric-task-master/blob/main/docs/SOURCE-DEPLOY.md) only for development or when explicitly requested. Never edit another user's state, Agent settings, PATH or registry.
 
 For a new Agent or Skill update, locate the existing application and install/update only this Skill. Never stop the shared Manager to install or update an Agent Skill. Preserve explicit `--state-dir ABSOLUTE_DIRECTORY` and `--port`.
 

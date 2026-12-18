@@ -29,13 +29,11 @@ Use **local Google Chrome** or an explicitly selected **BitBrowser profile**. Ta
 
 ## Install on your computer
 
-**What you need:** A desktop AI assistant that can run local commands, such as Codex, Antigravity, Claude Code or WorkBuddy; access to this GitHub repository; Git; Node.js 22+ with npm; and Google Chrome. Enable BitBrowser's local API only if you want to use BitBrowser. Windows, macOS and Linux are supported.
+**Download the [latest tested installer](https://github.com/npcworkspace-cmyk/eric-task-master/releases/latest)** for your operating system and CPU. Use `setup.exe` on Windows, `.pkg` on macOS or `.deb` on Debian/Ubuntu. Prefer no installer? Choose the matching `*-portable.zip`, not GitHub's “Source code (zip)”. See the [installation and update guide](docs/INSTALLERS.md).
 
-**The simplest way:** Copy the following into your desktop assistant:
+You need Google Chrome and a desktop assistant that can run local commands. The installer includes Node.js; no Git or npm required. For an update, download the newer Release after active tasks finish. If Latest still shows an older version than the one you have, do not downgrade.
 
-> Install Eric Task Master on this computer from the latest `main` at [npcworkspace-cmyk/eric-task-master](https://github.com/npcworkspace-cmyk/eric-task-master). Follow [docs/SOURCE-DEPLOY.md](docs/SOURCE-DEPLOY.md). Install from source, update the Task Master Skill for the supported local assistants you detect, and run the smoke test. Tell me which commit is installed and how to launch it. Preserve my browser profiles and active tasks.
-
-Task Master is installed **directly from the latest `main` source**. Don't use an installer from an older GitHub Release. On a computer where it isn't installed, you can also install it from a terminal:
+**For development or unreleased changes**, you can still [install from source](docs/SOURCE-DEPLOY.md) with Git and Node.js 22+:
 
 ```sh
 git clone --depth 1 --branch main https://github.com/npcworkspace-cmyk/eric-task-master.git
@@ -43,7 +41,7 @@ cd eric-task-master
 node scripts/bootstrap.mjs
 ```
 
-Already installed? Reuse the existing installation. For another Agent, only add or update its Task Master Skill. To get the latest app version, follow the [source installation guide](docs/SOURCE-DEPLOY.md) and upgrade after active tasks finish.
+Already installed? Reuse the existing installation. For another Agent, only add or update its Task Master Skill using the archive from the same Release.
 
 ## Try your first task
 

@@ -2,6 +2,8 @@
 
 ## 7.1.0 - 2026-12-16
 
+- Owner pushes to `main` build native installers and portable bundles. The current version becomes Latest only when exact-commit source, CodeQL and all five native gates pass. Install or update using the matching Release package; source deployment remains available.
+
 - Live commands use a one-use Worker channel instead of staging a script and persisting pause/resume transitions. Keep durable command IDs and receipts. Lost delivery acknowledgements and Worker exits do not trigger replay.
 - Stop streaming on a blocked nested scene or uncertain result. Open streams return a scene first; attached streams wait for a command. Compact ready replies skip unused map summaries without disabling learning.
 - Remove unused workflow templates, host dispatch and unattended scheduling. Historical records stay readable; the bounded collection queue and explicit script waits remain available.

@@ -1,8 +1,8 @@
-# Optional packaged installations
+# Install or update from GitHub Releases
 
-**For current installations, [deploy from the main branch](SOURCE-DEPLOY.md).** These are packaged-build instructions, with historical v3.1.11 asset names. The latest binary release need not match main; do not use it for source deployments.
+**Download an installer or portable ZIP from [GitHub Latest](https://github.com/npcworkspace-cmyk/eric-task-master/releases/latest).** Select the correct platform and verify it with that Release's `SHA256SUMS`. Check the actual tag before updating and never use an older package to downgrade an existing runtime. [Source deployment](SOURCE-DEPLOY.md) remains available for development.
 
-Eric Task Master `v3.1.11` is distributed as a CLI-first Manager. Each platform package contains its own pinned Node.js runtime, the production dependency tree, the Manager, CLI, and local Dashboard. Users do not install Node.js, npm, Playwright, or a Playwright browser.
+Each platform package contains its own pinned Node.js runtime, the production dependencies, Manager, CLI, and local Dashboard. Users do not install Node.js, npm, Playwright, or a Playwright browser.
 
 Google Chrome is intentionally not redistributed. The Manager uses a locally installed stable Chrome channel and reports a direct installation instruction if Chrome cannot be found.
 
@@ -28,21 +28,21 @@ On macOS/Linux check the selected launcher in `~/.eric-task-master/default-state
 | Debian/Ubuntu Linux x64 | `linux-x64.deb`, portable ZIP and tarball | system installer or per-user extraction |
 | Debian/Ubuntu Linux arm64 | `linux-arm64.deb`, portable ZIP and tarball | system installer or per-user extraction |
 
-The Linux binaries use the official glibc Node.js builds and require glibc 2.28 or newer. Alpine/musl is not a supported `v3.1.11` target. Windows arm64 is not a native `v3.1.11` target. The two macOS packages are deliberately separate because Node.js publishes architecture-specific runtimes; they are not described as a universal binary.
+The Linux binaries use the official glibc Node.js builds and require glibc 2.28 or newer. Alpine/musl and native Windows arm64 are not supported targets. Choose the macOS package for your processor; it is not a universal binary.
 
 ## Install
 
 Install stable Google Chrome first. Then use the package matching the operating system and CPU:
 
 - Windows x64: open the `setup.exe`. Start a new terminal after installation and run `taskmaster panel`. The portable ZIP needs no installer; extract it and run `bin\\taskmaster.cmd`.
-- macOS: run `sudo installer -pkg eric-task-master-v3.1.11-macos-<arch>.pkg -target /`, then run `taskmaster panel`. Because this release is unsigned, macOS may require explicit Owner approval.
-- Debian/Ubuntu: run `sudo apt install ./eric-task-master-v3.1.11-linux-<arch>.deb`, then run `taskmaster panel`. The portable tarball can be extracted anywhere and started through `bin/taskmaster`.
+- macOS: run `sudo installer -pkg PACKAGE.pkg -target /`, with the downloaded package filename, then run `taskmaster panel`. The package is unsigned.
+- Debian/Ubuntu: run `sudo apt install ./PACKAGE.deb`, with the downloaded package filename, then run `taskmaster panel`. The portable tarball can be extracted and started through `bin/taskmaster`.
 
 `taskmaster --help` checks that the launcher starts without creating user data. It does not test the Manager or Chrome.
 
 ## Portable ZIP fallback
 
-Every target has `eric-task-master-v3.1.11-<target>-portable.zip`. Choose `windows-x64`, `macos-arm64` (Apple silicon), `macos-x64` (Intel), `linux-arm64`, or `linux-x64`. This is a complete Manager runtime, not the separate `eric-task-master-skill-v3.1.11.zip` instructions archive.
+Every target has `eric-task-master-v<VERSION>-<target>-portable.zip`. Choose `windows-x64`, `macos-arm64` (Apple silicon), `macos-x64` (Intel), `linux-arm64`, or `linux-x64`. This is the complete runtime; neither the separate Skill ZIP nor GitHub's “Source code (zip)” is a portable app.
 
 1. Download the matching ZIP and `SHA256SUMS` from the same Release. Compare SHA-256 using `Get-FileHash` on Windows, `shasum -a 256` on macOS, or `sha256sum` on Linux.
 2. Extract into a permanent, user-writable folder. Preserve the entire `eric-task-master/` tree, including `runtime/` and `app/`. On macOS/Linux, `unzip PACKAGE.zip -d DESTINATION` preserves the launcher's executable permissions.
@@ -60,9 +60,9 @@ Use that same absolute launcher for `run`, `follow`, and other commands. No admi
 
 Before replacing or moving a portable runtime, finish tasks, close Profile windows and explicitly stop its idle Manager with `manager stop --if-idle --json`. Extract updates into a fresh application folder rather than merging files. Keep user Profiles and task data outside the application directory. Installing or updating an Agent Skill requires none of these runtime changes.
 
-## Upgrading from 2.x
+## Updating an existing installation
 
-Run the v3 native installer only after the Owner has explicitly stopped the idle Manager. The installer checks whether its embedded runtime is still in use and refuses rather than stopping any Agent. Failed process inspection also aborts. Once unused, it replaces only the managed application payload so removed v2 files cannot remain. User state is never part of installer cleanup. Do not run an uncoordinated runtime update while Agents can start new work.
+Download the matching newer installer from Latest and verify its checksum. Finish current tasks and stop the idle Manager with the selected launcher (`manager stop --if-idle --json`). The installer refuses to replace an in-use runtime; it replaces application files, not user state. Open a new terminal, run the newly installed launcher's `manager start`, then use `taskmaster doctor --json` to confirm the launcher and Manager match. If switching from a source checkout, verify the new launcher path and preserved shared state instead of assuming that the old source launcher now uses the installed package.
 
 Portable ZIP and tar users must replace the entire extracted `eric-task-master` directory rather than merge v3 files into an older directory. Keep the separate user-state directory unchanged.
 
@@ -122,9 +122,9 @@ Local Windows acceptance proves the Windows package on the maintainer's machine.
 
 After native uninstall, each target also extracts its portable ZIP into a path containing spaces, verifies its payload hash and executable permissions, and invokes the extracted launcher with an isolated state directory. A real stable Chrome task must pass using bundled Node and Playwright, followed by verified Worker, Manager, Profile, and temporary-directory cleanup. This is separate evidence for the installer-free route.
 
-## Unsigned `v3.1.11` boundary
+## Unsigned packages
 
-The repository currently has no Apple Developer ID or Windows Authenticode signing secrets. Therefore `v3.1.11` packages produced by this workflow are explicitly marked `signed: false` in their manifests:
+Native packages produced by this workflow are marked `signed: false` in their manifests:
 
 - Windows may display Microsoft Defender SmartScreen guidance.
 - macOS may require the Owner to approve an unidentified developer package.

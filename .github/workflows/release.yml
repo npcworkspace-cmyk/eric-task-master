@@ -1,14 +1,18 @@
 name: publish-tested-native-installers
 
 on:
+  workflow_run:
+    workflows: [cross-platform-release-gate, code-scanning]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
     inputs:
       native_run_id:
-        description: Successful manual all-target CI run ID on main. Omit only to verify a legacy release.
+        description: Successful main push or owner-dispatched all-target CI run ID. Omit only to verify a legacy release.
         required: false
         type: string
       release_sha:
-        description: Exact SHA. New releases require source CI, CodeQL and a manual all-target build.
+        description: Exact SHA. New releases require source CI, CodeQL and a five-platform build.
         required: true
         type: string
       confirm_version:
@@ -31,78 +35,139 @@ on:
 
 permissions:
   actions: read
-  contents: write
+  contents: read
 
 concurrency:
   group: native-release-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
+  gate:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && !inputs.verify_existing &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.actor.login == github.repository_owner)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+      sha: ${{ steps.check.outputs.sha }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      source: ${{ steps.check.outputs.source }}
+      codeql: ${{ steps.check.outputs.codeql }}
+      native: ${{ steps.check.outputs.native }}
+    steps:
+      # workflow_run is privileged. Use only GitHub metadata and package.json
+      # as data until the exact current main push and both gates are verified.
+      - name: Admit only a verified unpublished main release
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_SHA: ${{ github.event.workflow_run.head_sha }}
+          MANUAL_SHA: ${{ inputs.release_sha }}
+          MANUAL_NATIVE: ${{ inputs.native_run_id }}
+          MANUAL_VERSION: ${{ inputs.confirm_version }}
+          MANUAL_UNSIGNED: ${{ inputs.confirm_unsigned }}
+          MANUAL_IMMUTABLE: ${{ inputs.confirm_immutable }}
+        run: |
+          set -euo pipefail
+          SHA="${AUTO_SHA:-${MANUAL_SHA}}"
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ -z "$AUTO_SHA" ]]; then
+            test "$MANUAL_UNSIGNED:$MANUAL_IMMUTABLE" = true:true
+          fi
+          MAIN_SHA="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          if [[ "$SHA" != "$MAIN_SHA" ]]; then
+            [[ -n "$AUTO_SHA" ]] && { echo 'Skip superseded main push'; exit 0; }
+            exit 1
+          fi
+          push_run() {
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs?branch=main&event=push&status=completed&head_sha=$SHA" \
+              | jq -r --arg sha "$SHA" --arg repo "$GITHUB_REPOSITORY" --arg owner "$GITHUB_REPOSITORY_OWNER" \
+                '.workflow_runs[] | select(.head_sha == $sha and .head_branch == "main" and .event == "push" and
+                  .status == "completed" and .conclusion == "success" and .head_repository.full_name == $repo and
+                  .actor.login == $owner and .triggering_actor.login == $owner) | .id' | awk 'NR == 1 { print }'
+          }
+          SOURCE="$(push_run ci.yml)"
+          CODEQL="$(push_run codeql.yml)"
+          if [[ -z "$SOURCE" || -z "$CODEQL" ]]; then
+            [[ -n "$AUTO_SHA" ]] && { echo 'Wait for the other successful main-push workflow'; exit 0; }
+            echo 'No successful exact-SHA owner main CI and CodeQL runs' >&2
+            exit 1
+          fi
+          NATIVE="${MANUAL_NATIVE:-$SOURCE}"
+          [[ "$NATIVE" =~ ^[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$NATIVE" \
+            | jq -e --arg sha "$SHA" --arg repo "$GITHUB_REPOSITORY" --arg owner "$GITHUB_REPOSITORY_OWNER" \
+              '.head_sha == $sha and .head_branch == "main" and .head_repository.full_name == $repo and
+                .path == ".github/workflows/ci.yml" and (.event == "workflow_dispatch" or .event == "push") and
+                .actor.login == $owner and .triggering_actor.login == $owner and
+                .status == "completed" and .conclusion == "success"' >/dev/null
+          VERSION="$(gh api "repos/$GITHUB_REPOSITORY/contents/package.json?ref=$SHA" --jq .content \
+            | base64 --decode | jq -er .version)"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ -z "$AUTO_SHA" ]]; then
+            test "$VERSION" = "$MANUAL_VERSION"
+          fi
+          TAG="v$VERSION"
+          if DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            [[ -n "$AUTO_SHA" && "$DRAFT" == false ]] && { echo "Skip published version: $TAG"; exit 0; }
+            echo "Release already exists (draft=$DRAFT): $TAG" >&2
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            [[ -n "$AUTO_SHA" ]] && { echo "Skip version with an existing tag: $TAG"; exit 0; }
+            exit 1
+          fi
+          printf '%s\n' ready=true "sha=$SHA" "tag=$TAG" "version=$VERSION" \
+            "source=$SOURCE" "codeql=$CODEQL" "native=$NATIVE" >> "$GITHUB_OUTPUT"
+
   release:
-    if: ${{ !inputs.verify_existing }}
+    needs: gate
+    if: needs.gate.outputs.ready == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
-      NATIVE_RUN_ID: ${{ inputs.native_run_id }}
-      RELEASE_SHA: ${{ inputs.release_sha }}
-      CONFIRM_VERSION: ${{ inputs.confirm_version }}
-      CONFIRM_UNSIGNED: ${{ inputs.confirm_unsigned }}
-      CONFIRM_IMMUTABLE: ${{ inputs.confirm_immutable }}
+      NATIVE_RUN_ID: ${{ needs.gate.outputs.native }}
+      RELEASE_SHA: ${{ needs.gate.outputs.sha }}
+      CONFIRM_VERSION: ${{ needs.gate.outputs.version }}
+      TAG: ${{ needs.gate.outputs.tag }}
+      CI_RUN_ID: ${{ needs.gate.outputs.source }}
+      CODEQL_RUN_ID: ${{ needs.gate.outputs.codeql }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.release_sha }}
+          ref: ${{ needs.gate.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22.22.3
-      - name: Verify exact main SHA, version, CI, CodeQL, and immutable Release policy
+      - name: Verify exact version and immutable Release policy
         shell: bash
         env:
           RELEASE_ADMIN_TOKEN: ${{ secrets.RELEASE_ADMIN_TOKEN }}
         run: |
           set -euo pipefail
-          [[ "${RELEASE_SHA}" =~ ^[0-9a-f]{40}$ ]]
-          [[ "${CONFIRM_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
-          test "${CONFIRM_UNSIGNED}" = true
-          test "${CONFIRM_IMMUTABLE}" = true
-          test "$(git rev-parse HEAD)" = "${RELEASE_SHA}"
-          [[ "${NATIVE_RUN_ID}" =~ ^[0-9]+$ ]]
-          test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${NATIVE_RUN_ID}" \
-            --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "workflow_dispatch" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
-          test "$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")" = "${CONFIRM_VERSION}"
-
-          MAIN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)"
-          test "${MAIN_SHA}" = "${RELEASE_SHA}" || { echo "Release SHA is not current main" >&2; exit 1; }
-          TAG="v${CONFIRM_VERSION}"
-          ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || {
-            echo "Release ${TAG} already exists" >&2; exit 1;
-          }
-          ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1 || {
-            echo "Tag ${TAG} already exists" >&2; exit 1;
-          }
-          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$RELEASE_SHA"
+          test "$(node -p "require('./package.json').version")" = "$CONFIRM_VERSION"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq '.[] | select(.draft == false) | .tag_name' \
-            | node scripts/assert-release-version.mjs "${CONFIRM_VERSION}"
-
-          CI_RUN_ID="$(gh api \
-            "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&status=completed&per_page=100" \
-            --jq '.workflow_runs[] | select(.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success") | .id' \
-            | head -n 1)"
-          test -n "${CI_RUN_ID}" || { echo "No successful exact-SHA main CI run" >&2; exit 1; }
-          CODEQL_RUN_ID="$(gh api \
-            "repos/${GITHUB_REPOSITORY}/actions/workflows/codeql.yml/runs?branch=main&event=push&status=completed&per_page=100" \
-            --jq '.workflow_runs[] | select(.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success") | .id' \
-            | head -n 1)"
-          test -n "${CODEQL_RUN_ID}" || { echo "No successful exact-SHA main CodeQL run" >&2; exit 1; }
-          test -n "${RELEASE_ADMIN_TOKEN}" || { echo "RELEASE_ADMIN_TOKEN is required" >&2; exit 1; }
-          IMMUTABLE="$(GH_TOKEN="${RELEASE_ADMIN_TOKEN}" gh api \
+            | node scripts/assert-release-version.mjs "$CONFIRM_VERSION"
+          test -n "$RELEASE_ADMIN_TOKEN" || { echo 'RELEASE_ADMIN_TOKEN is required' >&2; exit 1; }
+          test "$(GH_TOKEN="$RELEASE_ADMIN_TOKEN" gh api \
             -H 'X-GitHub-Api-Version: 2026-03-10' \
-            "repos/${GITHUB_REPOSITORY}/immutable-releases" --jq .enabled)"
-          test "${IMMUTABLE}" = true || { echo "Release immutability is not enabled" >&2; exit 1; }
-          printf '%s\n' "TAG=${TAG}" "CI_RUN_ID=${CI_RUN_ID}" "CODEQL_RUN_ID=${CODEQL_RUN_ID}" >> "${GITHUB_ENV}"
+            "repos/$GITHUB_REPOSITORY/immutable-releases" --jq .enabled)" = true
       - name: Download the exact installer bytes tested by CI
         shell: bash
         run: |
@@ -132,7 +197,7 @@ jobs:
           test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CI_RUN_ID}" \
             --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success"')" = true
           test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${NATIVE_RUN_ID}" \
-            --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "workflow_dispatch" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
+            --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and (.event == "workflow_dispatch" or .event == "push") and .head_repository.full_name == "'"${GITHUB_REPOSITORY}"'" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .triggering_actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
           test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CODEQL_RUN_ID}" \
             --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success"')" = true
           test "$(GH_TOKEN="${RELEASE_ADMIN_TOKEN}" gh api \
@@ -149,14 +214,17 @@ jobs:
           test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CI_RUN_ID}" \
             --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success"')" = true
           test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${NATIVE_RUN_ID}" \
-            --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "workflow_dispatch" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
+            --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and (.event == "workflow_dispatch" or .event == "push") and .head_repository.full_name == "'"${GITHUB_REPOSITORY}"'" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .triggering_actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
           test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CODEQL_RUN_ID}" \
             --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success"')" = true
           test "$(GH_TOKEN="${RELEASE_ADMIN_TOKEN}" gh api \
             -H 'X-GitHub-Api-Version: 2026-03-10' \
             "repos/${GITHUB_REPOSITORY}/immutable-releases" --jq .enabled)" = true
-          ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1
-          ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 ||
+             gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Refusing to overwrite existing Release or tag: ${TAG}" >&2
+            exit 1
+          fi
           gh release create "${TAG}" dist/* \
             --draft \
             --target "${RELEASE_SHA}" \
@@ -171,6 +239,7 @@ jobs:
               '## Built by NPC' \
               '[NPC · Team and services](https://www.npctech.site/) · [Press Bridge · Media sourcing and publishing](https://npcpressbridge.com/)')" \
             --repo "${GITHUB_REPOSITORY}"
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)" = "${RELEASE_SHA}"
           gh release edit "${TAG}" --draft=false --latest --repo "${GITHUB_REPOSITORY}"
           test "$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG}" --jq .sha)" = "${RELEASE_SHA}"
           test "$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
@@ -178,7 +247,9 @@ jobs:
           test "$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)" = "${TAG}"
 
   verify-existing:
-    if: ${{ inputs.verify_existing }}
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.verify_existing &&
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -233,7 +304,7 @@ jobs:
           if [[ -n "${NATIVE_RUN_ID}" ]]; then
             [[ "${NATIVE_RUN_ID}" =~ ^[0-9]+$ ]]
             test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${NATIVE_RUN_ID}" \
-              --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "workflow_dispatch" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
+              --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and (.event == "workflow_dispatch" or .event == "push") and .head_repository.full_name == "'"${GITHUB_REPOSITORY}"'" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .triggering_actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
           fi
           gh run download "${NATIVE_RUN_ID:-${CI_RUN_ID}}" --repo "${GITHUB_REPOSITORY}" --pattern 'release-*' --dir downloaded
           node scripts/build/collect-release-assets.mjs \
@@ -256,7 +327,7 @@ jobs:
           if [[ -n "${NATIVE_RUN_ID}" ]]; then
             [[ "${NATIVE_RUN_ID}" =~ ^[0-9]+$ ]]
             test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${NATIVE_RUN_ID}" \
-              --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and .event == "workflow_dispatch" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
+              --jq '.head_sha == "'"${RELEASE_SHA}"'" and .head_branch == "main" and (.event == "workflow_dispatch" or .event == "push") and .head_repository.full_name == "'"${GITHUB_REPOSITORY}"'" and .path == ".github/workflows/ci.yml" and .actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .triggering_actor.login == "'"${GITHUB_REPOSITORY_OWNER}"'" and .status == "completed" and .conclusion == "success"')" = true
           fi
           for RUN_ID in "${CI_RUN_ID}" "${CODEQL_RUN_ID}"; do
             test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" \

@@ -6,6 +6,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { startManager } from '../src/manager.mjs';
@@ -153,9 +154,9 @@ async function chromePages(t, render) {
       const task={id:'task_'+(tasks.size+1),state:'running', commandSlot:1};
       tasks.set(task.id,task);
       const context=await chrome.newContext({serviceWorkers:'block'});
-      await context.route('**/*',route=>{
+      await context.route('**/*',async route=>{
         if (route.request().resourceType()!=='document') return route.abort();
-        const body=render(new URL(route.request().url()));
+        const body=await render(new URL(route.request().url()));
         return route.fulfill({contentType:'text/html;charset=utf-8',body:'<!doctype html><main>'+body+'</main>'});
       });
       const page=await context.newPage();
@@ -323,12 +324,15 @@ test('Chrome route competition chooses the cheaper independently reviewed path, 
     const home='https://schedules.example.org/';
     const visits=[];
     let broken=false;
-    const pages=await chromePages(t,url=>{
+    const pages=await chromePages(t,async url=>{
       visits.push(url.pathname);
       if (url.pathname==='/') return '<h1>City</h1><a href="/directory">Directory</a> <a href="'+
         (broken?'/other':'/hours')+'">Quick lookup</a>';
-      if (url.pathname==='/directory')
+      if (url.pathname==='/directory') {
+        // Rank measured command time, not hop count or the runner's transient load.
+        await delay(1500);
         return '<h1>Guide</h1><p>The archive is listed in this guide.</p><a href="/museum">Archive</a>';
+      }
       return '<h1>Opening times</h1><p>The city archives open at nine every weekday.</p>';
     });
     const {manager,call}=await fixture(t,pages);

@@ -29,13 +29,11 @@ Eric 任务大师由 **NPC 核子力文化科技（Nuclear Power Creative）** �
 
 ## 怎么安装
 
-**准备好这几样：**能运行本机命令的桌面 Agent（例如 Codex、Antigravity、Claude Code、WorkBuddy）、本仓库的访问权限、Git、Node.js 22 或更新版本（含 npm），以及 Google Chrome。想用比特再开启它的本地 API。支持 Windows、macOS 和 Linux。
+**首选：[下载最新正式安装包](https://github.com/npcworkspace-cmyk/eric-task-master/releases/latest)。** Windows 选 `setup.exe`，macOS 选对应芯片的 `.pkg`，Debian/Ubuntu 选 `.deb`。不想安装就下载对应的 `*-portable.zip`，别选 GitHub 自动生成的「Source code (zip)」。详见[安装和更新指南](docs/INSTALLERS.md)。
 
-**最简单的办法：把下面这段话发给你的桌面 Agent。**
+准备好 Google Chrome，以及能运行本机命令的桌面 Agent。包里已经包含运行环境，不用装 Git 或 npm。更新时让当前任务先跑完，再从 Release 下载更高版本；如果 Latest 比本机版本旧，不要降级。
 
-> 帮我在这台电脑安装 Eric 任务大师。用 [npcworkspace-cmyk/eric-task-master](https://github.com/npcworkspace-cmyk/eric-task-master) 的最新 `main` 源码，按 [docs/SOURCE-DEPLOY.md](docs/SOURCE-DEPLOY.md) 安装，为检测到的受支持 Agent 更新任务大师 Skill，然后做一次安装自检。告诉我装的是哪个提交、怎么启动。保留原有的浏览器 Profile 和正在跑的任务。
-
-**从最新 `main` 源码安装，不用打包，也不要下载 GitHub 历史 Release 里的旧安装包。** 第一次安装也可以自己打开终端，依次运行：
+**开发或试用尚未发布的改动**，仍可用 Git 和 Node.js 22+ 从 [`main` 源码安装](docs/SOURCE-DEPLOY.md)：
 
 ```sh
 git clone --depth 1 --branch main https://github.com/npcworkspace-cmyk/eric-task-master.git
@@ -43,7 +41,7 @@ cd eric-task-master
 node scripts/bootstrap.mjs
 ```
 
-电脑上已经装过，就继续用现有安装。换一个 Agent 时，只给它安装或更新任务大师 Skill，不用重装软件。要升级到最新软件，请按[源码安装指南](docs/SOURCE-DEPLOY.md)在当前任务做完后切换。
+电脑上已经装过，就继续用现有安装。换一个 Agent 时，只给它安装或更新任务大师 Skill，使用同一 Release 下的 Skill 包，不用重装软件。
 
 ## 安装好，先试一件事
 

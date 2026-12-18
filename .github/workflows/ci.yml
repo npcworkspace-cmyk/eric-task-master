@@ -49,8 +49,9 @@ jobs:
 
   verify:
     if: >-
-      github.event_name == 'workflow_dispatch' && github.actor == github.repository_owner &&
-      github.triggering_actor == github.repository_owner && inputs.target != 'source' && inputs.target != ''
+      github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.target != 'source' && inputs.target != ''))
     name: ${{ matrix.target }}
     runs-on: >-
       ${{ fromJSON('{
@@ -65,7 +66,7 @@ jobs:
       fail-fast: false
       matrix:
         target: >-
-          ${{ inputs.target == 'all'
+          ${{ (github.event_name == 'push' || inputs.target == 'all')
             && fromJSON('["windows-x64","macos-arm64","macos-x64","linux-x64","linux-arm64"]')
             || fromJSON(format('[{0}]', toJSON(inputs.target))) }}
     steps:
@@ -162,4 +163,4 @@ jobs:
             dist/release
             artifacts
           if-no-files-found: error
-          retention-days: ${{ inputs.target == 'all' && 14 || 1 }}
+          retention-days: ${{ (github.event_name == 'push' || inputs.target == 'all') && 14 || 1 }}

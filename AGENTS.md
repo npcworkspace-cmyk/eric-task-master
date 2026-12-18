@@ -1,6 +1,6 @@
 # Repository instructions
 
-For a **deployment or upgrade** request, follow [docs/SOURCE-DEPLOY.md](docs/SOURCE-DEPLOY.md) from the authorized main checkout. Default to source, not installers or Release archives. Use a separate clean checkout for upgrades; never run npm ci on a live runtime. Do not stop shared work to install a Skill.
+For a **deployment or upgrade** request, default to the verified, matching platform installer from GitHub Latest; see [docs/INSTALLERS.md](docs/INSTALLERS.md). Never downgrade an existing runtime. For an explicit source deployment, follow [docs/SOURCE-DEPLOY.md](docs/SOURCE-DEPLOY.md) from a separate clean checkout; never run npm ci on a live runtime. Do not stop shared work to install a Skill.
 
 Keep the stable script path:
 

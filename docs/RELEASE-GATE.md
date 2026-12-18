@@ -1,16 +1,16 @@
 # Release gate
 
-Native packages are optional and separate from [source deployment](SOURCE-DEPLOY.md). Publishing requires source CI, CodeQL and an all-target native build for the same current `main` commit. A green pull request or a manual run alone is insufficient.
+Native packages are the default [installation and update path](INSTALLERS.md). Publishing requires source CI, CodeQL and all five native builds for the same current `main` commit. A green pull request or a manual run alone is insufficient.
 
 ## Routine checks and previews
 
-Pull requests and ordinary pushes to `main` run `npm run check` once on Linux x64, without creating or uploading packages. CodeQL runs separately. New updates cancel superseded runs of the same workflow, event, ref and target. Feature branches use the pull request checks.
+Pull requests run source checks and CodeQL without packaging. An owner push to `main` also automatically builds, installs, smoke-tests, and uploads all five native packages and portable ZIPs. CodeQL runs separately. New pushes cancel superseded native builds.
 
-For a native change, run `cross-platform-release-gate` manually and select the affected target, e.g. `windows-x64` for the Windows installer. The default `source` runs checks only. Select `all` only when testing all five platforms is necessary. Only the repository owner can request or rerun native builds. Single-platform previews are retained for one day and cannot authorize publication.
+The owner can still run `cross-platform-release-gate` manually on `main` for a preview or recovery. Select one target for a preview or `all` to recover a full set. The default `source` runs checks only. Single-platform previews cannot authorize publication.
 
 ## Required evidence for one commit
 
-No push, tag, or commit message starts a native build. To prepare a release, dispatch `cross-platform-release-gate` on `main` with `target=all`. Save the numeric run ID from its `actions/runs/<id>` URL. This builds and tests all five targets and retains the assets for 14 days. Publishing is a separate manual action. Finalize changes before requesting these builds.
+No tag or commit message is needed. A successful owner-push build and CodeQL check automatically qualify the current `main` commit for publication when its package version is newer than the published stable versions. Publishing creates one immutable Release and marks it Latest. A failed check, stale commit or already-published version does not change Latest.
 
 The candidate must be the current 40-character `main` SHA. That same SHA must have two separate successful `push` workflow runs:
 
@@ -33,11 +33,11 @@ Every native job runs `npm run check`, stages a self-contained Manager with bund
 
 Each job also extracts the target's portable ZIP after native uninstall, then runs its launcher and a real Chrome task using bundled Node in isolated state. Payload hashes, POSIX executable permissions, paths containing spaces, host Node environment isolation, and process/Profile cleanup must pass. The Linux jobs also package the same staged tree as `.tar.gz`; CI does not separately extract or launch those tarballs.
 
-Each artifact contains its native packages, portable ZIP, bundle manifest, SPDX inventory, target checksum file, and acceptance evidence. A new release also requires a successful manual build on the same main SHA. The workflow validates the run ID, actor, workflow path, event, branch, SHA and conclusion. The collector requires all five complete sets of assets.
+Each artifact contains its native packages, portable ZIP, bundle manifest, SPDX inventory, target checksum file, and acceptance evidence. The workflow verifies the owner, event, repository, workflow, branch, exact SHA and success of the run supplying the assets. The collector requires all five complete sets, with checksums and manifests matching the same version and SHA.
 
 ## Publication
 
-Dispatch `.github/workflows/release.yml` with the exact current `main` SHA, the matching package version, and both explicit confirmations:
+Normally the successful CI and CodeQL runs trigger publication automatically. For manual recovery only, dispatch `.github/workflows/release.yml` with the exact current `main` SHA, matching package version and both confirmations:
 
 ```bash
 gh workflow run release.yml \
@@ -49,7 +49,7 @@ gh workflow run release.yml \
   -f confirm_immutable=true
 ```
 
-The workflow downloads `release-*` from the verified manual run. It does not rebuild the native Manager packages. It checks every manifest against the requested version and SHA, creates the small Agent Skill archive, regenerates `SHA256SUMS`, and revalidates current `main`, all three exact workflow runs, release immutability, and tag absence immediately before publication. It marks the verified Release as Latest and checks that GitHub's Latest endpoint returns that tag. A `RELEASE_ADMIN_TOKEN` secret with read-only repository Administration access is required to verify the immutable-release policy. Published versions and assets are never replaced.
+The workflow downloads `release-*` from the exact verified build. It does not rebuild packages. It checks the manifests, creates the small Agent Skill archive, regenerates `SHA256SUMS`, and revalidates current `main`, the required workflow runs, release immutability, and tag absence before publication. It marks the verified Release as Latest and checks GitHub's Latest endpoint. A `RELEASE_ADMIN_TOKEN` secret with read-only repository Administration access is required to verify immutability. Published versions and assets are never replaced.
 
 ## Read-only verification of an existing Release
 
@@ -67,7 +67,7 @@ gh workflow run release.yml \
 
 This separate job has only `contents: read` and `actions: read` permissions. It never creates, edits, deletes, or uploads a Release.
 
-Supply the original `native_run_id` for a release built manually. Omit this input only for older releases built by push CI. The original SHA need not still be current `main`, but it must have successful exact-SHA `main` push CI and CodeQL runs. Verification resolves `refs/tags/v<version>` explicitly so a same-name branch cannot shadow the tag, requires the published Release to be immutable, downloads its original CI artifacts, and recreates only the Skill ZIP and checksums using the original source and archive timestamp. Every published filename and SHA-256 (including `SHA256SUMS`) must match. Missing or expired original CI artifacts fail verification rather than silently rebuilding installers or weakening the proof. New publication remains the default (`verify_existing=false`) and retains every current-main gate above.
+Supply the original `native_run_id` for a release built manually. Omit it for releases built by push CI. The original SHA need not still be current `main`, but it must have successful exact-SHA `main` push CI and CodeQL runs. Verification resolves `refs/tags/v<version>` explicitly, requires the Release to be immutable, downloads the original CI artifacts, and recreates only the deterministic Skill ZIP and checksums. Every published filename and SHA-256 must match. Missing or expired original artifacts fail verification rather than silently rebuilding installers.
 
 ## Signing boundary
 

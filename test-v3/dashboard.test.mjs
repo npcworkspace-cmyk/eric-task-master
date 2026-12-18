@@ -122,6 +122,7 @@ test('deployment guides reuse the Manager and leave Playwright version selection
   assert.match(chinese, /继续用现有安装/u);
   assert.match(chinese, /只给它安装或更新任务大师 Skill/u);
   for (const guide of [english, chinese]) {
+    assert.match(guide, /https:\/\/github\.com\/npcworkspace-cmyk\/eric-task-master\/releases\/latest/u);
     assert.match(guide, /git clone --depth 1 --branch main https:\/\/github\.com\/npcworkspace-cmyk\/eric-task-master\.git/u);
     assert.match(guide, /node scripts\/bootstrap\.mjs/u);
   }
