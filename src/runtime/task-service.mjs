@@ -356,6 +356,9 @@ export function createTaskService({
         tasks.set(record.id, record);
       }
       await profileStore.recoverExpiredLeases();
+      for (const profile of await profileStore.list()) {
+        if (profile.temporary) await removeTemporaryProfile(profile.id);
+      }
       await persist();
       for (const id of tombstones.keys()) background(track(() => cleanupTombstone(id)));
       reaper = setInterval(() => {
@@ -370,6 +373,9 @@ export function createTaskService({
           }
         }
         background(profileStore.recoverExpiredLeases().then((recovered) => {
+          if (recovered.length) background(serialize(async () => {
+            for (const id of recovered) await removeTemporaryProfile(id);
+          }));
           if (recovered.length || scheduler.queued) scheduler.request();
           if (!closing && bitRecoveryHandler && !checkingBitLeases) background(track(recheckBitLeases));
           for (const id of tombstones.keys()) background(track(() => cleanupTombstone(id)));
@@ -555,15 +561,32 @@ export function createTaskService({
   function unconfirmedCleanup() { return { status: 'unconfirmed', code: 'TASK_CLEANUP_UNCONFIRMED' }; }
   function taskView(task) {
     const cleanup = task.cleanup?.status === 'pending' ? null : task.cleanup;
-    return { ...publicTask(task), ...(cleanup ? { cleanup: { ...cleanup } } : {}) };
+    const view = publicTask(task);
+    const entry = children.get(task.id);
+    if (task.state === 'running' && liveTasks.has(task) && entry?.lastSlot) {
+      view.progress = { ...view.progress, message: entry.commandSlot ? 'Waiting for command' : 'Executing command' };
+    }
+    return { ...view, ...(cleanup ? { cleanup: { ...cleanup } } : {}) };
   }
 
   function terminateOwnedTask(entry, { recordCleanup = true } = {}) {
     return lifecycle.terminate(entry, recordCleanup ? () => lifecycle.confirm(entry).catch(observeFailure) : null);
   }
 
+  async function removeTemporaryProfile(id) {
+    if (abandoningState) return;
+    try {
+      const profile = await profileStore.get(id);
+      if (profile.id === id && profile.temporary && profile.state === 'idle' && !profile.lease) {
+        await checkState();
+        await profileStore.remove(id);
+      }
+    } catch { /* Keep unproven cleanup fenced; restart can retry safely. */ }
+  }
+
   async function failQueuedTask(task, error) {
     finish(task, 'error', error);
+    if (task.temporaryProfile) await removeTemporaryProfile(task.profileId);
     await disposeStagedModule(task);
     await persist();
   }
@@ -583,6 +606,7 @@ export function createTaskService({
     const entry = {
       child,
       userDataDir: profile.userDataDir,
+      temporaryProfile: task.temporaryProfile === true,
       externalBrowser: Boolean(profile.bitProfileId),
       profileId: profile.id,
       ownerId,
@@ -650,6 +674,7 @@ export function createTaskService({
       await checkState();
       if (closing) throw stateFailure || new TaskServiceError('MANAGER_STOPPING', 'Manager is stopping', 503);
       task.state = 'running';
+      task.progress = { ...task.progress, message: task.builtin ? 'Opening browser' : 'Running' };
       task.startedAt ||= nowIso(now);
       task.heartbeatAt = nowIso(now);
       task.workerPid = child.pid;
@@ -934,6 +959,7 @@ export function createTaskService({
         ).catch(() => false);
       }
       if (entry.generation && !released) await lifecycle.quarantine(entry);
+      if (entry.temporaryProfile && cleanupConfirmed && released) await removeTemporaryProfile(entry.profileId);
 
       entry.finalized = true;
       releaseBitStartup(entry);
@@ -979,7 +1005,33 @@ export function createTaskService({
     }
   }
 
-  async function create(body = {}, { builtin = false } = {}) {
+  async function reserveInteractiveDefault(expectedId) {
+    await ready;
+    return serialize(async () => {
+      if (closing) throw new TaskServiceError('MANAGER_STOPPING', 'Manager is stopping', 503);
+      await profileStore.recoverExpiredLeases();
+      let profile = await profileStore.getDefault();
+      if (profile?.id !== expectedId || profile.state === 'error' ||
+          profile.state === 'deleting' || scheduler.reason(profile.id) === 'delete') return null;
+      if (profile.lease || scheduler.occupied(profile.id) || scheduler.reason(profile.id)) {
+        if ((await profileStore.list()).filter(item => item.temporary).length >= maxConcurrentTasks) {
+          throw new TaskServiceError('TEMPORARY_PROFILE_LIMIT', 'Too many temporary Profiles; close an existing browser session', 409);
+        }
+        await checkState();
+        profile = await profileStore.create({ name: 'Temporary Chrome ' + randomUUID() }, { temporary: true });
+      }
+      scheduler.claim(profile.id, 'interactive-start');
+      return { profile, release(taskId) {
+        if (!taskId && profile.temporary) return serialize(async () => {
+          await removeTemporaryProfile(profile.id);
+          scheduler.release(profile.id);
+        });
+        scheduler.transfer(profile.id, taskId).catch(observeFailure);
+      } };
+    });
+  }
+
+  async function create(body = {}, { builtin = false, temporaryProfile = false } = {}) {
     await ready;
     if (closing) throw new TaskServiceError('MANAGER_STOPPING', 'Manager is stopping', 503);
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -1045,6 +1097,9 @@ export function createTaskService({
           409
         );
       }
+      if (Boolean(profile.temporary) !== temporaryProfile) {
+        throw new TaskServiceError('TEMPORARY_PROFILE_RESERVED', 'Temporary Profiles belong only to their original browser session', 409);
+      }
       const mode = selectMode({ modePolicy: profile.modePolicy || 'auto', mode: body.mode ?? (builtin ? undefined : 'batch'), skillMode: body.skillMode });
       if (profile.bitProfileId && !builtin) throw new TaskServiceError('BIT_AGENT_ONLY', 'Use ops start with this BitBrowser Profile; ordinary scripts do not receive a shared BitBrowser context', 409);
       if (profile.bitProfileId && profile.state !== 'error' && (profile.lease || scheduler.occupied(profile.id))) {
@@ -1084,6 +1139,7 @@ export function createTaskService({
         label,
         profileId: profile.id,
         profileName: profile.name,
+        ...(temporaryProfile && { temporaryProfile: true }),
         ...(profile.bitProfileId ? { cleanup: { status: 'not-required' } } : {}),
         mode: mode.mode,
         modeReason: body.modeReason || mode.reason,
@@ -1256,6 +1312,7 @@ export function createTaskService({
       if (task.state === 'queued') {
         scheduler.remove(id);
         finish(task, 'stopped', { code: 'TASK_STOPPED', message: 'Task stopped before it started' });
+        if (task.temporaryProfile) await removeTemporaryProfile(task.profileId);
         await disposeStagedModule(task);
         await persist();
         scheduler.request();
@@ -1319,6 +1376,7 @@ export function createTaskService({
         profileId: task.profileId,
         deletedAt: nowIso(now)
       });
+      if (!entry && task.temporaryProfile) await removeTemporaryProfile(task.profileId);
       await persist();
       return { entry };
     });
@@ -1461,6 +1519,7 @@ export function createTaskService({
         throw error;
       });
       if (!current) return null;
+      if (current.temporary) throw new TaskServiceError('TEMPORARY_PROFILE_RESERVED', 'Close the original browser session instead', 409);
       if (current.bitProfileId && action !== 'delete') {
         throw new TaskServiceError('BIT_AGENT_ONLY', action === 'open'
           ? 'Open this BitBrowser Profile only through an Agent operation'
@@ -1794,7 +1853,8 @@ export function createTaskService({
           return;
         }
         await cleanupPromise?.catch(() => {});
-        const activeIds = [...children.keys()];
+        const activeIds = [...new Set([...children.keys(), ...[...tasks.values()]
+          .filter(task => task.temporaryProfile && task.state === 'queued').map(task => task.id)])];
         const taskResults = await Promise.allSettled(activeIds.map(async (id) => {
           if (!tombstones.has(id)) return stop(id);
           await deleteTask(id);
@@ -1888,7 +1948,8 @@ export function createTaskService({
   return Object.freeze({
     reserveProfilePool: scheduler.reserveProfilePool,
     sendOperation: mutate(sendOperation),
-    createOperation: mutate(body => create(body, { builtin: true })),
+    reserveInteractiveDefault: mutate(reserveInteractiveDefault),
+    createOperation: mutate((body, temporaryProfile) => create(body, { builtin: true, temporaryProfile })),
     setOperationDurableHandler: (handler) => { operationDurableHandler = handler; },
     setBitRecoveryHandler: (handler) => { bitRecoveryHandler = handler; },
     setOperationSignalHandler: (handler) => { operationSignalHandler = handler; },

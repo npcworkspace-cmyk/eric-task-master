@@ -399,9 +399,26 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     }
     const profile = selectors.length ? await profileStore.get(selectors[0]) : await profileStore.getDefault?.();
     if (!profile) throw opsError('DEFAULT_PROFILE_REQUIRED', 'Choose an existing Task Master Profile or set its default in the Dashboard', 409);
+    if (!selectors.length && !profile.bitProfileId && body.direct === true && body.allowTemporary === true &&
+        !body.authorization && !body.identity && !body.businessContext && !body.initialUrl && !body.autoLearn &&
+        (!body.businessKind || body.businessKind === 'general') && (!body.siteSkillScope || body.siteSkillScope === 'private') &&
+        !body.effectPolicy && !body.singleSendTransport && !body.localExploration && !body.mapManaged) {
+      const reserved = await taskService.reserveInteractiveDefault?.(profile.id);
+      if (reserved) {
+        let taskId;
+        try {
+          return await startOnProfile(body, detail, reserved.profile,
+            reserved.profile.temporary ? { temporary: true, reason: 'default-profile-busy', signedIn: false } : undefined,
+            id => { taskId = id; });
+        } finally { await reserved.release(taskId); }
+      }
+    }
     return startOnProfile(body, detail, profile);
   }
-  async function startOnProfile(body, detail, profile, profileDispatch) {
+  async function startOnProfile(body, detail, profile, profileDispatch, created) {
+    if (profile.temporary && !profileDispatch?.temporary) {
+      throw opsError('TEMPORARY_PROFILE_RESERVED', 'Temporary Profiles belong only to their original browser session', 409);
+    }
     if (body.localExploration === true && profile.bitProfileId) {
       throw opsError('LOCAL_EXPLORATION_REQUIRED', 'Information exploration requires a local Chrome Profile');
     }
@@ -459,7 +476,8 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     try {
       const task = await taskService.createOperation({ profileId: profile.id, label: body.label || goalLabel(operation.goal) || 'Operations session',
         input: { ...operation.runtimeOptions, showCursor: operation.cursorEnabled, operationId: operation.id, businessKind: operation.businessKind, authorization, identity: operation.identity, browserSelection: operation.browserSelection, mode: operation.mode, initialUrl: body.initialUrl },
-        mode: operation.mode, modeReason: operation.reason, outputBudget: body.outputBudget || {}, timeoutMs: body.timeoutMs ?? null });
+        mode: operation.mode, modeReason: operation.reason, outputBudget: body.outputBudget || {}, timeoutMs: body.timeoutMs ?? null }, profileDispatch?.temporary === true);
+      created?.(task.id);
       const stoppedDuringStart = await update((data) => {
         const current = find(data, operation.id); current.taskId = task.id;
         return ['stopped', 'revoked'].includes(current.status);
@@ -558,6 +576,9 @@ export async function createOperationsService({ stateDir, taskService, profileSt
         if (!opening && !['observe','probe','find','tabs','screenshot','extract'].includes(body.kind)) {
           throw opsError('MAP_PLAN_REQUIRED', 'Managed session: use ops execute or choose; inspect with ops map', 409);
         }
+      }
+      if (operation.profileDispatch?.temporary && body.kind === 'prepare') {
+        throw opsError('TEMPORARY_PROFILE_BROWSE_ONLY', 'Use an explicit Profile for an external effect', 403);
       }
       if (body.kind === 'batch') for (const action of body.payload.actions) {
         if (operation.profileDispatch && (actionHasEffect(action) || action.interaction || action.preflightId)) {

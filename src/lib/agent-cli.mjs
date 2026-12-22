@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { redactSensitiveText } from './redaction.mjs';
+import { cleanInformationURL } from './agent-public-url.mjs';
 
 const pageList = input => input && !input.kind && Object.hasOwn(input, 'pages');
 
@@ -194,7 +195,7 @@ export async function runAgentCli(group, action, args, options, tools) {
         throw cliError('INVALID_INPUT', 'Open a general session without managed planning or exploration flags');
       // The short open/see/do/close contract is always a live session.
       // Only the advanced ops interface accepts finite-session preferences.
-      Object.assign(operation, { direct:true, mode:'operations', showCursor:false });
+      Object.assign(operation, { direct:true, mode:'operations', showCursor:false, allowTemporary:cleanInformationURL(id) });
     }
     if (body.autoLearn !== undefined && !context.manager.capabilities.includes('agent.auto-learn')) {
       throw cliError('AUTO_LEARN_UNAVAILABLE', 'Use a matching Manager for private automatic learning');

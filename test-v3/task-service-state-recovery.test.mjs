@@ -77,6 +77,28 @@ async function fixture(t, options = {}) {
   return { service, profiles, first, second, workers, alive, source, profileFile, taskFile };
 }
 
+test('restart removes only idle temporary Profiles and keeps those with an unproven owner', async t => {
+  const f = await fixture(t);
+  const parked = await f.profiles.create({ name: 'Temporary idle' }, { temporary: true });
+  const busy = await f.profiles.create({ name: 'Temporary leased' }, { temporary: true });
+  const pid = 92_222;
+  f.alive.add(pid);
+  await f.profiles.acquireLease(busy.id, { ownerId: 'old-task', kind: 'task',
+    taskId: 'task_' + 'a'.repeat(32), pid, nonce: 'old-owner-nonce' });
+  await f.service.close();
+  const reopened = new ProfileStore({ filePath: f.profileFile, profilesRoot: path.dirname(parked.userDataDir),
+    processAlive: id => f.alive.has(id) });
+  await reopened.init();
+  const next = createTaskService({ stateDir: path.dirname(f.taskFile), profileStore: reopened });
+  try {
+    await next.status();
+    await assert.rejects(reopened.get(parked.id), { code: 'PROFILE_NOT_FOUND' });
+    assert.equal((await reopened.get(busy.id)).lease.pid, pid);
+    assert.equal((await reopened.get(busy.id)).temporary, true);
+    assert.equal((await reopened.getDefault()).id, f.first.id);
+  } finally { await next.close(); }
+});
+
 for (const changedStore of ['tasks', 'profiles']) {
   test(`${changedStore} drift cancels a pending grant and prevents live IPC`, async t => {
     const f = await fixture(t);

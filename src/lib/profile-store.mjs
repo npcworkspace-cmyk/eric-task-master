@@ -201,6 +201,7 @@ export class ProfileStore {
           id: candidate.id,
           modePolicy: MODES.includes(candidate.modePolicy) ? candidate.modePolicy : 'auto',
           ...(candidate.bitProfileId ? { bitProfileId: candidate.bitProfileId } : {}),
+          ...(candidate.temporary === true && !candidate.bitProfileId && { temporary: true }),
           name,
           userDataDir: safeProfilePath(this.#profilesRoot, candidate.id),
           state: lease
@@ -230,9 +231,9 @@ export class ProfileStore {
           return false;
         }
       });
-      data.defaultProfileId = migrated.some((item) => item.id === data.defaultProfileId && !item.bitProfileId)
+      data.defaultProfileId = migrated.some((item) => item.id === data.defaultProfileId && !item.bitProfileId && !item.temporary)
         ? data.defaultProfileId
-        : migrated.find((item) => !item.bitProfileId)?.id ?? null;
+        : migrated.find((item) => !item.bitProfileId && !item.temporary)?.id ?? null;
     });
     await this.#recoverPendingDeletions();
     await this.#recoverUnregisteredDirectories();
@@ -327,7 +328,7 @@ export class ProfileStore {
         }
         draft.profiles = draft.profiles.filter((profile) => profile.id !== record.profileId);
         if (draft.defaultProfileId === record.profileId) {
-          draft.defaultProfileId = draft.profiles.find((item) => !item.bitProfileId)?.id ?? null;
+          draft.defaultProfileId = draft.profiles.find((item) => !item.bitProfileId && !item.temporary)?.id ?? null;
         }
       });
       await rm(tombstonePath, { recursive: true, force: true });
@@ -362,7 +363,7 @@ export class ProfileStore {
     return this.#store.project(data => data.defaultProfileId ? findProfile(data, data.defaultProfileId) : null);
   }
 
-  async create({ name, modePolicy = 'auto', bitProfileId } = {}) {
+  async create({ name, modePolicy = 'auto', bitProfileId } = {}, { temporary = false } = {}) {
     if (!MODES.includes(modePolicy)) throw new ProfileStoreError('INVALID_MODE', 'Invalid Profile mode policy');
     if (bitProfileId !== undefined && (typeof bitProfileId !== 'string' || !BIT_PROFILE_ID.test(bitProfileId))) {
       throw new ProfileStoreError('INVALID_BIT_PROFILE_ID', 'Use the exact BitBrowser profile ID, not its display name');
@@ -387,6 +388,7 @@ export class ProfileStore {
           name: normalizedName,
           modePolicy,
           ...(bitProfileId ? { bitProfileId } : {}),
+          ...(temporary && { temporary: true }),
           userDataDir,
           state: 'idle',
           lease: null,
@@ -396,7 +398,7 @@ export class ProfileStore {
           lastUsedAt: null
         };
         data.profiles.push(created);
-        if (!bitProfileId) data.defaultProfileId ||= id;
+        if (!bitProfileId && !temporary) data.defaultProfileId ||= id;
       });
       return structuredClone(created);
     } catch (error) {
@@ -414,6 +416,7 @@ export class ProfileStore {
     let updated;
     await this.#mutate((data) => {
       const profile = findProfile(data, identifier);
+      if (profile.temporary) throw new ProfileStoreError('TEMPORARY_PROFILE_RESERVED', 'Temporary Profiles belong only to their original browser session', 409);
       if (Object.hasOwn(patch, 'modePolicy')) {
         if (!MODES.includes(patch.modePolicy)) throw new ProfileStoreError('INVALID_MODE', 'Invalid Profile mode policy');
         if (profile.lease) throw new ProfileStoreError('PROFILE_BUSY', 'Change mode policy between tasks, not while a Profile is owned', 409);

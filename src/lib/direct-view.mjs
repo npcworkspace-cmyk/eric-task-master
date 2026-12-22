@@ -40,11 +40,15 @@ export function directState(reply, closing = false) {
     return status === 'stopped' && (!task || task.state === 'stopped' &&
       (!task.error || task.error.code === 'TASK_STOPPED')) ? 'closed' : 'blocked';
   }
+  const advisory = reply.readOnlyProbe === true && result?.search && Array.isArray(result.matches);
   if (status !== 'confirmed' && !(status === 'completed' && Array.isArray(reply.records)) ||
       reply.operationStatus && reply.operationStatus !== 'running' ||
       parts.some(p => p && (p.accessBarrier || p.unreadable || p.restricted || p.blockerPanel ||
         p.readiness?.state === 'blocked' || p.blockers?.includes('dialog') || p.newTabs?.length || p.omittedTabs || p.progress ||
-        p.partialSearch || p.ambiguous || p.matches?.some?.(m => m.ambiguous || m.truncated)))) return 'blocked';
+        p.partialSearch || p.ambiguous || p.matches?.some?.(m =>
+          (m.ambiguous || m.truncated) && !(advisory && p === result && m.ambiguous && !m.recommended &&
+            !m.candidates?.some(c => ['covered', 'inert'].includes(c.pointer)) &&
+            !p.blockers?.some(b => ['covered', 'inert'].includes(b))))))) return 'blocked';
   if (parts.some(p => p && (p.loading || p.stability && p.stability.state !== 'stable' ||
       p.readiness && !['ready','empty'].includes(p.readiness.state)))) return 'waiting';
   return 'ready';

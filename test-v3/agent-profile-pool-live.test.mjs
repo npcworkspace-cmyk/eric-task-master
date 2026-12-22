@@ -11,14 +11,15 @@ import test from 'node:test';
 import { startManager } from '../src/manager.mjs';
 import { removeTestTree } from './test-fs.mjs';
 
-test('CLI opens two isolated Chrome pool members and reuses only the released member', { timeout: 90_000 }, async t => {
+test('CLI opens isolated Chrome pool members and recycles temporary fallback Profiles', { timeout: 110_000 }, async t => {
   const state = await mkdtemp(path.join(os.tmpdir(), 'etm-pool-live-'));
   const hits = [];
   const site = http.createServer((req, res) => {
     if (req.url === '/favicon.ico') return res.writeHead(204).end();
     hits.push([req.url, req.headers.cookie]);
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'set-cookie': 'seen=' + req.url.slice(1) + '; Path=/; Max-Age=300; HttpOnly' });
-    res.end('<title>Pool fixture</title><button>Inspect local page</button>');
+    res.end('<title>Pool fixture</title><button>Inspect local page</button>' +
+      '<button>Repeated author</button>'.repeat(11));
   });
   let manager;
   t.after(async () => {
@@ -77,4 +78,39 @@ test('CLI opens two isolated Chrome pool members and reuses only the released me
   await Promise.all([next, second].map(op => call(['ops', 'stop', op.id])));
   assert.equal((await call(['status'])).tasks.total, 3);
   assert.ok((await call(['profiles', 'list'])).profiles.every(p => p.state === 'idle' && !p.lease));
+
+  const normal = await call(['open', origin + '/default']);
+  assert.equal(normal.state, 'ready');
+  assert.equal(normal.profileDispatch, undefined);
+  const probe = await call(['see', normal.id, 'probe', 'Repeated author']);
+  assert.equal(probe.state, 'ready', JSON.stringify(probe));
+  assert.equal(probe.result.matches[0].count, 11);
+  assert.equal(probe.result.matches[0].ambiguous, true);
+  assert.equal(probe.result.matches[0].recommended, undefined);
+  const running = (await call(['status', normal.taskId])).task;
+  assert.equal(running.state, 'running');
+  assert.equal(running.progress.message, 'Waiting for command');
+
+  const temps = await Promise.all(['temp-a', 'temp-b'].map(page => call(['open', origin + '/' + page])));
+  const ids = new Set(temps.map(op => op.browserSelection.profileId));
+  assert.equal(ids.size, 2);
+  assert.ok(!ids.has(normal.browserSelection.profileId));
+  for (const temp of temps) {
+    assert.equal(temp.state, 'ready');
+    assert.deepEqual(temp.profileDispatch, { temporary: true, reason: 'default-profile-busy', signedIn: false });
+    await call(['profiles', 'open', temp.browserSelection.profileId], null, /TEMPORARY_PROFILE_RESERVED/);
+    await call(['open', origin + '/not-admitted', '--profile', temp.browserSelection.profileId], null, /TEMPORARY_PROFILE_RESERVED/);
+  }
+  const tempHits = hits.filter(([url]) => url.startsWith('/temp-'));
+  assert.equal(tempHits.length, 2);
+  assert.ok(tempHits.every(([, cookie]) => !cookie));
+  assert.ok(!hits.some(([url]) => url === '/not-admitted'));
+  const closed = await Promise.all(temps.map(op => call(['close', op.id])));
+  assert.ok(closed.every(reply => reply.state === 'closed'));
+  let known = (await call(['profiles', 'list'])).profiles;
+  assert.equal(known.length, 2);
+  assert.ok(known.some(p => p.id === normal.browserSelection.profileId && p.isDefault && p.lease?.taskId === normal.taskId));
+  assert.equal((await call(['close', normal.id])).state, 'closed');
+  known = (await call(['profiles', 'list'])).profiles;
+  assert.ok(known.every(p => !p.lease));
 });

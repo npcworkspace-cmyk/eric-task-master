@@ -988,7 +988,8 @@ function scanDOM({ key, cursorKey, serial, metadataOnly, scope, expectedRef, des
     return { epoch: state.epoch, revision: state.revision, url: location.href, search: coverage,
       ...(search.entry && {items, total:sceneTotal, offset, title:docField('title')}),
       ...(accessBarrier && { accessBarrier }),
-      matches, regions: [...regions], loading, partialSearch, ...(search.includeBlockers && { blockers: [...blockers] }),
+      matches, regions: [...regions], loading, partialSearch, ...(search.includeBlockers ? { blockers: [...blockers] } :
+        dialogs.length ? { blockers: ['dialog'] } : {}),
       ...(controls.length && { blockerPanel: { ...(panelTitle && { title: panelTitle }), controls } }),
       ...(unreadable && { warning: 'PARTIAL_DOM', unreadable }),
       ...(coverage.to < total && (search.entry ? {probeContinuation:{offset:coverage.to}} : {continuation:{offset:coverage.to}})) };

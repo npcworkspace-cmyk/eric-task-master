@@ -66,6 +66,8 @@ Download the matching newer installer from Latest and verify its checksum. Finis
 
 Portable ZIP and tar users must replace the entire extracted `eric-task-master` directory rather than merge v3 files into an older directory. Keep the separate user-state directory unchanged.
 
+If a short `open` has no Profile selection and the default local Chrome Profile is busy, ordinary browsing can use a fresh temporary Profile. The receipt identifies it as temporary. Use `--profile` for signed-in work and `close` to release the temporary Profile. Existing Profile data, BitBrowser bindings and the default selection are not modified.
+
 ## Runtime behavior
 
 The packaged `taskmaster` launcher uses the bundled Node binary. A source launcher uses the installed Node instead. Both clear inherited `NODE_OPTIONS` and `NODE_PATH` first. Task commands start the loopback Manager as needed; `--help` does not. Manager state and Chrome Profiles remain in the current user's Task Master home; application files are treated as read-only.

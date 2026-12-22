@@ -28,7 +28,7 @@ test('short open stays live while ops open honors explicit Manager settings', as
     const input = {mode:'batch', showCursor:true};
     const deps = dependencies(input, (path, body) => {
       if (path.startsWith('/v1/operations?')) {
-        assert.deepEqual(body, group === 'direct' ? {mode:'operations', showCursor:false, direct:true} : input);
+        assert.deepEqual(body, group === 'direct' ? {mode:'operations', showCursor:false, direct:true, allowTemporary:true} : input);
         return {ok:true, operation:{id:'op_lab',taskId:'task'}};
       }
       assert.equal(new URL(path, 'http://localhost').searchParams.get('view'), group === 'direct' ? 'direct' : null);

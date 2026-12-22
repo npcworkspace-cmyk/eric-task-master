@@ -1589,6 +1589,7 @@ export function createFastSession(runtime) {
     check();
     const { result, finalScope } = await dispatch(command);
     const reply = { commandId: command.commandId, status: 'confirmed', ...finalScope.state, ...(finalScope.identityStatus ? { identityStatus: finalScope.identityStatus } : {}), result, evidenceRef: result?.evidenceRef || null, needsDecision: false, reason: null };
+    if (command.kind === 'probe') reply.readOnlyProbe = true;
     if (command.kind === 'extract' && command.payload?.publicOnly && result.restricted) delete reply.title;
     if (command.commandId === 'open-page' || command.kind === 'tabs') {
       const version = context?.engineVersion ?? runtime.browser?.version?.();

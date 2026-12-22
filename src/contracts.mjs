@@ -1,6 +1,6 @@
 import { redactSensitiveText, redactSensitiveValue } from './lib/redaction.mjs';
 
-export const VERSION = '7.1.0';
+export const VERSION = '7.1.1';
 export const API_VERSION = 3;
 export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 19946;
@@ -36,6 +36,7 @@ export function publicProfile(profile, defaultProfileId = null) {
   return {
     id: profile.id,
     name: profile.name,
+    ...(profile.temporary && { temporary: true }),
     ...(profile.bitProfileId ? { provider: 'bitbrowser', selector: `bit:${profile.bitProfileId}` } : {}),
     state: PROFILE_STATES.includes(profile.state) ? profile.state : 'error',
     isDefault: profile.id === defaultProfileId,

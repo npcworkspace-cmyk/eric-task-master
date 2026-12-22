@@ -1,5 +1,11 @@
 # Changelog
 
+## 7.1.1 - 2026-12-22
+
+- Read-only probes keep ambiguous candidates advisory without stopping a healthy session. Loading, dialog blockers and uncertain actions keep their existing gates.
+- Running live sessions show browser startup, waiting for a command or execution instead of `Queued`, without an extra write per command.
+- Ordinary short `open` without a Profile can use a fresh, temporary local Chrome Profile if the default is busy. Close the session to recycle it. Name a Profile for signed-in work.
+
 ## 7.1.0 - 2026-12-16
 
 - Owner pushes to `main` build native installers and portable bundles. The current version becomes Latest only when exact-commit source, CodeQL and all five native gates pass. Install or update using the matching Release package; source deployment remains available.

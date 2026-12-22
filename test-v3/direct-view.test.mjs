@@ -9,6 +9,23 @@ const receipt = items => ({ ...page, commandId: 'cmd1', status: 'confirmed', res
 const button = { ref: 'r1', role: 'button', kind: 'button', name: 'Preview' };
 const field = { ref: 'r2', role: 'textbox', kind: 'text', name: 'City', editable: true };
 
+test('successful read-only probe ambiguity is advisory without weakening other stop states', () => {
+  const result = { search: { from: 0, to: 11, total: 11 },
+    matches: [{ count: 11, ambiguous: true, truncated: true, candidates: [{ ref: 'r1' }] }] };
+  const reply = { ...page, status: 'confirmed', readOnlyProbe: true, result };
+  const present = value => directReceipt(value, 'compact', 'op_probe');
+  assert.equal(present(reply).state, 'ready');
+  assert.equal(present(reply).result.matches[0].ambiguous, true);
+  assert.equal(present(reply).result.matches[0].recommended, undefined);
+  assert.equal(present({ ...reply, result: { ...result, loading: true } }).state, 'waiting');
+  for (const delta of [{ blockers: ['dialog'] }, { accessBarrier: 'sign-in' }, { warning: 'PARTIAL_DOM' }, { partialSearch: true }]) {
+    assert.equal(present({ ...reply, result: { ...result, ...delta } }).state, 'blocked');
+  }
+  assert.equal(present({ ...reply, readOnlyProbe: undefined }).state, 'blocked');
+  assert.equal(present({ ...reply, result: { ...result, matches: [{ truncated: true }] } }).state, 'blocked');
+  assert.equal(present({ ...reply, unresolvedActionCount: 1 }).state, 'uncertain');
+});
+
 test('one direct scene without copies, including diagnostic observations and stop states', () => {
   const scene = { ...page, items:[field], continuation:{offset:1} };
   for (const [partial, state] of [

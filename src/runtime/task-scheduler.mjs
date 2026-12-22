@@ -91,7 +91,7 @@ export function createTaskScheduler({
           const name = byName.get(key.toLowerCase());
           if (name === null || id && name && id !== name) return null;
           const match = id || name;
-          return match && !match.bitProfileId ? match.id : null;
+          return match && !match.bitProfileId && !match.temporary ? match.id : null;
         });
         if (ids.includes(null) || new Set(ids).size !== ids.length) {
           waiter.finish(new TaskServiceError('INVALID_PROFILE_POOL', 'Every pool member must resolve uniquely to a different local Chrome Profile'));
@@ -102,7 +102,7 @@ export function createTaskScheduler({
       let selected;
       for (const id of waiter.ids) {
         const profile = byId.get(id);
-        if (!profile || profile.bitProfileId || profile.state !== 'idle' || profile.lease ||
+        if (!profile || profile.bitProfileId || profile.temporary || profile.state !== 'idle' || profile.lease ||
             busy.has(id) || claims.has(id)) continue;
         if (!selected || (profile.lastUsedAt || '') < (selected.lastUsedAt || '')) selected = profile;
       }
@@ -168,6 +168,7 @@ export function createTaskScheduler({
 
   return {
     claim, occupied, reserveProfilePool, request,
+    transfer: (profileId, taskId) => dispatch({ profileId, taskId }),
     release(id) { claims.delete(id); request(); },
     reason: id => claims.get(id),
     get queued() { return queue.size; },

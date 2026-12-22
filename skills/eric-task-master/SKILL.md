@@ -7,7 +7,7 @@ description: 用 Eric 任务大师操作本机 Chrome 或指定的比特浏览�
 
 用选定的 taskmaster 启动器，不选模式、不预检。沿用 Profile、--state-dir、--port；找不到启动器或报版本/运行时不匹配，看[部署](references/deploy.md)。
 
-1. `taskmaster open URL` → 需要指定环境时加 `--profile NAME_OR_ID`。保存 id（下文 OP_ID）。直接看 items，复制当前 ref，不用猜编号。
+1. `taskmaster open URL` → 登录态务必加 `--profile NAME_OR_ID`。默认忙时普通浏览可用空白临时环境。保存 id（OP_ID），直接从 items 复制 ref。
 2. `taskmaster do OP_ID click r3` 或 `taskmaster do OP_ID read r2 r4`。读值看 result.actions 中的 text。
 3. 缺信息才用 `taskmaster see OP_ID`，找控件加 `probe 搜索 筛选`。页面变了用新 ref。
 4. 完成后 `taskmaster close OP_ID`，确认 closed。需要人工接管时保留现场。
