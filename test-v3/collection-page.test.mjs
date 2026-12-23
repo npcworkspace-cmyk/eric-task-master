@@ -28,6 +28,7 @@ test('a split identity read stops before issuing an unbound second command', asy
   assert.equal(sent, 1);
   assert.equal(result.reason, 'COLLECTION_READ_UNVERIFIED');
   assert.equal(result.records.length, 0);
+  assert.equal(result.truncatedPages, 0);
 });
 
 test('a collection cannot dispatch against an unrelated operation handoff', async () => {
@@ -90,6 +91,7 @@ test('one page is one guarded batch and one recoverable checkpoint; no unsupport
     assert.equal(result.nextIndex, success ? null : 1);
     assert.equal(count, (success ? 40 : 2) * (legacy ? 2 : 1));
     assert.equal(result.records.length, success ? 40 : 1);
+    assert.equal(result.truncatedPages, 1, scenario);
     assert.equal(result.records[0].truncated, true);
     assert.equal(result.records[0].text.length, 512);
   }
@@ -235,6 +237,7 @@ test('Chrome: each page has one durable request, the same text and replay-safe I
     assert.equal(result.status, 'completed', JSON.stringify(result));
     assert.equal(counts.length-before, paths.length*(merged ? 1 : 2));
     assert.equal(result.records.length, paths.length);
+    assert.equal(result.truncatedPages, paths.length);
     assert.ok(result.records.every(row => row.text === 'x'.repeat(512) && row.truncated));
     const command = await ops.waitCommand(id, result.commandId, 0);
     assert.equal(command.result.actions.at(-1).text.length, 620);

@@ -135,7 +135,7 @@ export async function collectLivePages({ id, plan, request, send }) {
   }
   const pages = collectionPages(plan.pages);
   const prefix = `collect-${plan.key}-${fingerprint(pages).slice(0, 20)}`;
-  const result = { operationId: id, key: plan.key, status: 'partial', total: pages.length, records: [] };
+  const result = { operationId: id, key: plan.key, status: 'partial', total: pages.length, truncatedPages: 0, records: [] };
   const handoff = await request('/v1/agent/handoff?id=' + encodeURIComponent(id));
   const [session] = handoff?.result?.sessions ?? [];
   if (!session || (session.id !== undefined && session.id !== id)) {
@@ -153,7 +153,10 @@ export async function collectLivePages({ id, plan, request, send }) {
         result.commandId = body.commandId;
         return (await send(body)).command;
       },
-      commit({ index, row }) { result.records.push({ index, ...row }); }
+      commit({ index, row }) {
+        result.records.push({ index, ...row });
+        if (row.truncated) result.truncatedPages++;
+      }
     });
   } catch (error) {
     if (error.code === 'INVALID_SESSION_GUARD' && !result.commandId) throw error;

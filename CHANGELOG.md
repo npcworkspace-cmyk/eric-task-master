@@ -1,5 +1,9 @@
 # Changelog
 
+## 7.1.2 - 2026-12-23
+
+- Page-list collection reports `truncatedPages` without changing the 512-character previews or the meaning of `completed`. Use a script and file output for complete multi-row data.
+
 ## 7.1.1 - 2026-12-22
 
 - Read-only probes keep ambiguous candidates advisory without stopping a healthy session. Loading, dialog blockers and uncertain actions keep their existing gates.

@@ -29,7 +29,9 @@
 {"key":"catalog","pages":[{"url":"AUTHORIZED_URL","selector":"VERIFIED_SELECTOR"}]}
 ```
 
-核对 status=completed、records 和条数。partial 时保留成功项和从零开始的 nextIndex。遇 collectionBlocked 按 recovery 在原标签处理，再单发一次仅含目标 read 的 batch，确认非空并用 ops handoff 检查解除。每页只计一次，不换账号或任务绕过限制。
+每页适合读取一个短字段。`records[].text` 是最多 512 字符的预览，`--detail full` 也不会加长批次预览。`status: completed` 只表示页面都已处理；`truncatedPages` 是已返回结果中被截断的页数（旧版查 `records[].truncated`）。有截断就不能把预览当成全量。按 `records[i].commandId` 查原始回执，读值在 `command.reply.result.actions` 的读取项中，仍受底层读取上限限制。一页多行的全量采集直接用[脚本和文件输出](scripts.md)，按行数和唯一键验收。
+
+`partial` 时保留成功项和从零开始的 `nextIndex`。遇 `collectionBlocked` 按 recovery 在原标签处理，再单发一次仅含目标 read 的 batch，确认非空并用 ops handoff 检查解除。每页只计一次，不换账号或任务绕过限制。
 
 独立只读队列：将 `{"queueId":"catalog","jobs":[{"id":"prices","profileId":"EXACT_PROFILE_ID","pages":[{"url":"AUTHORIZED_URL","selector":"#price"}]}]}` 存为 `queue.json`，运行 `taskmaster ops queue-create --input '@queue.json'`；用 `taskmaster ops queue-get catalog --json` 查结果。用确切 Profile ID（已绑定的比特用 `bit:ID`），不填昵称；定时和并发参数见 `taskmaster ops schema --json` 的 `collectionQueue`。
 
