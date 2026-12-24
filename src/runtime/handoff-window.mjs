@@ -29,7 +29,7 @@ export async function bindHandoffWindow(context) {
       const { stdout } = await exec(command, [...prefix, action, String(owner.pid), owner.stamp, owner.window],
         { windowsHide: true, timeout: 5_000, maxBuffer: 4096 });
       const [stamp, hwnd] = stdout.trim().split(' ');
-      if (!/^\d+(?:\.\d+)?$/u.test(stamp) || !/^\d+$/u.test(hwnd)) throw new Error();
+      if (!(mac ? /^[A-Za-z0-9]{12,32}$/u : /^\d+$/u).test(stamp) || !/^\d+$/u.test(hwnd)) throw new Error();
       owner.stamp = stamp;
       owner.window = hwnd;
     } catch (cause) {

@@ -41,8 +41,23 @@ function run([action, owner, stamp = '', anchor = '']) {
   if (app.isNil() || app.isTerminated) throw Error('Chrome owner exited');
   const bundle = ObjC.unwrap(app.bundleIdentifier);
   if (bundle !== 'com.google.Chrome') throw Error('Unexpected app bundle: ' + (bundle || 'none'));
-  const launched = String(app.launchDate.timeIntervalSince1970);
-  if (!(Number(launched) > 0)) throw Error('App launch date unavailable');
+  const processStarted = () => {
+    // Direct child launch via Playwright's pipe need not have an AppKit
+    // launchDate. Read only the exact browser PID's kernel process start time.
+    const task = $.NSTask.alloc.init;
+    const pipe = $.NSPipe.pipe;
+    task.launchPath = '/bin/ps';
+    task.arguments = ['-p', String(pid), '-o', 'lstart='];
+    task.environment = { LC_ALL: 'C', TZ: 'UTC' };
+    task.standardOutput = pipe;
+    task.launch;
+    const data = pipe.fileHandleForReading.readDataToEndOfFile;
+    task.waitUntilExit;
+    const started = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)).trim();
+    if (task.terminationStatus !== 0 || !/^[A-Za-z0-9 :]+$/.test(started)) throw Error('Chrome owner exited');
+    return started.replace(/[^A-Za-z0-9]/g, '');
+  };
+  const launched = processStarted();
   if (stamp && stamp !== launched) throw Error('Chrome owner changed');
   const owned = () => windows(false).filter(w => w.kCGWindowOwnerPID === pid);
   let matches = owned();
@@ -52,6 +67,7 @@ function run([action, owner, stamp = '', anchor = '']) {
   }
   const window = matches[0]?.kCGWindowNumber;
   if (matches.length !== 1 || !window || anchor && String(window) !== anchor) throw Error('Window owner changed');
+  if (app.isTerminated || processStarted() !== launched) throw Error('Chrome owner changed');
   if (action === 'show' && front() === pid) throw Error('Task Chrome is already active');
   const foreground = front();
   const show = action === 'show';
