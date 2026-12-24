@@ -51,10 +51,23 @@ try {
     assert.equal(await read(), '0 1', 'No transient app activation or keyboard focus change');
   };
   await snapshot(false);
-  stage = 'reveal';
+  stage = 'handoff-without-activation';
   await page.setContent('<input value="original tab">');
-  await controller.show(page);
-  await snapshot(true);
+  assert.equal(await controller.show(page), 'open-from-dock');
+  await snapshot(false);
+  stage = 'user-restores-original-window';
+  const tab = await context.newCDPSession(page);
+  try {
+    const { windowId } = await tab.send('Browser.getWindowForTarget');
+    // Fixture only: emulate the explicit user's restore, which is not subject
+    // to the background focus rule. Production never sends this command.
+    await tab.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'normal' } });
+  } finally { await tab.detach(); }
+  await delay(650);
+  assert.equal((await inspectMacWindow(owner)).windows, 1);
+  // Reset the passive observer after the explicit user step.
+  observer.stdin.write('report\n');
+  await read();
   stage = 'hide';
   await controller.hide(page);
   await snapshot(false);
@@ -64,18 +77,8 @@ try {
   context = null;
   await snapshot(false);
   console.log(JSON.stringify({ ok: true, platform: process.platform, arch: process.arch,
-    originalTab: true, focusChanges: 0, verified: ['launch', 'reveal', 'hide', 'close'] }));
+    originalTab: true, focusChanges: 0, verified: ['launch', 'handoff-not-activated', 'explicit-restore', 'hide', 'close'] }));
 } catch (error) {
-  if (observer?.stdin?.writable && stage === 'reveal' && context) {
-    const browser = await context.browser().newBrowserCDPSession().catch(() => null);
-    try {
-      if (browser) {
-        const { processInfo } = await browser.send('SystemInfo.getProcessInfo');
-        console.error('macOS task window state:', await inspectMacWindow(processInfo.find(p => p.type === 'browser').id));
-      }
-    } catch { /* original failure remains authoritative */ }
-    finally { await browser?.detach().catch(() => {}); }
-  }
   console.error(JSON.stringify({ ok: false, stage, platform: process.platform, arch: process.arch,
     nativeStage: error.nativeStage || undefined }));
   throw error;

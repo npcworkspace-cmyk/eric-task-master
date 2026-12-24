@@ -24,7 +24,8 @@ test('Desktop CLI handoff locks the original task and requires positive human re
   const options = { windowMode: 'handoff' };
   const opened = await call(['open', url, '--profile', 'Map lab'], options);
   assert.equal(opened.state, 'blocked', JSON.stringify(opened));
-  assert.equal(opened.result.verificationHandoff.window, 'shown-without-focus', JSON.stringify(opened));
+  assert.equal(opened.result.verificationHandoff.window, process.platform === 'darwin' ?
+    'open-from-dock' : 'shown-without-focus', JSON.stringify(opened));
   const { requestId, pageId } = opened.result.verificationHandoff;
   const run = (kind, payload = {}) => ops('command', { kind, payload });
   const state = reply => reply.command?.reply ?? reply;

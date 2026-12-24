@@ -54,7 +54,7 @@ jobs:
           "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version
           if [ "$(stat -f %u /dev/console)" = "$(id -u)" ]; then echo 'console-owned-by-runner=true'; else echo 'console-owned-by-runner=false'; fi
           if launchctl print "gui/$(id -u)" >/dev/null 2>&1; then echo 'runner-gui-domain=true'; else echo 'runner-gui-domain=false'; fi
-      - name: Prove visibility, stacking and keyboard focus with a desktop fixture
+      - name: Prove quiet Dock handoff, explicit original-window restore and verified re-hide
         run: node scripts/acceptance-macos-handoff.mjs
       - name: Verify same-tab lock, human confirmation, and access-barrier stop
         if: always()

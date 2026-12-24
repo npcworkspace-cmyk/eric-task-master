@@ -55,7 +55,7 @@
 
 ### 人工验证交接（Windows / macOS 本机 Chrome）
 
-需要可接管的后台窗口时，在 open 的 options 写 `{"windowMode":"handoff"}`（Chrome 146+，只用于单标签实时会话；不与 `showWindow` 混用）。普通无头模式、比特和批采不变。遇到明确的真人验证，任务暂停，原窗口显示在当前窗口后面，不抢焦点。把 `result.verificationHandoff.requestId` 留好，告诉用户切到任务 Chrome 手动验证，再说「好了」。无法自动识别时，用 `verification-request` 并提供已观察到的精确 challenge/expected 控件；拒绝访问或限流直接停，不换号、不重试。
+需要可接管的后台窗口时，在 open 的 options 写 `{"windowMode":"handoff"}`（Chrome 146+，只用于单标签实时会话；不与 `showWindow` 混用）。普通无头模式、比特和批采不变。遇到明确的真人验证，任务暂停。Windows 显示原窗口，不抢焦点；Mac 回执为 `window: "open-from-dock"` 时，提示用户从 Dock 恢复任务自己的窗口（不自动显窗，以免盖住当前应用）。把 `result.verificationHandoff.requestId` 留好，告诉用户在原标签验证，再说「好了」。无法自动识别时，用 `verification-request` 并提供已观察到的精确 challenge/expected 控件；拒绝访问或限流直接停，不换号、不重试。
 
 Mac 需要已登录的图形桌面；没有可交互桌面、窗口归属不清或不能确认显隐时，不自动解锁。看到 `window: "unconfirmed"` 时保留现场，不要重开或重放。Mac 如只需要常驻可见窗口，可在开任务时用 `{"showWindow":true}`。
 

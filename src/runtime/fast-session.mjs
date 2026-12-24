@@ -1438,8 +1438,7 @@ export function createFastSession(runtime) {
       try {
         check();
         if (context.pages().length !== 1) throw new Error();
-        await handoffWindow.show(browser.page);
-        windowState = 'shown-without-focus';
+        windowState = await handoffWindow.show(browser.page) ?? 'shown-without-focus';
       } catch { windowState = 'unconfirmed'; }
     }
     return verificationView(result);
