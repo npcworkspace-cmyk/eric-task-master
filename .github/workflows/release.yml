@@ -225,19 +225,29 @@ jobs:
             echo "Refusing to overwrite existing Release or tag: ${TAG}" >&2
             exit 1
           fi
+          VERSION_NOTES="$(awk -v ver="${CONFIRM_VERSION}" '
+            $0 ~ ("^## " ver " - ") { found=1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md)"
           gh release create "${TAG}" dist/* \
             --draft \
             --target "${RELEASE_SHA}" \
             --title "Eric Task Master ${TAG}" \
             --notes "$(printf '%s\n' \
-              'Eric Task Master is a local browser tool by NPC. Ask your desktop Agent to find information, operate pages, or collect records in Chrome or BitBrowser.' \
+              '**任何 AI 助手，都应该拥有一双操作浏览器的可靠之手。 / Every AI assistant deserves reliable hands for the browser.**' \
               '' \
-              '## Install' \
-              'Use the package for your operating system and architecture below, or [install the latest source from main](https://github.com/npcworkspace-cmyk/eric-task-master/blob/main/docs/SOURCE-DEPLOY.md).' \
-              'Native packages are unsigned. Verify SHA256SUMS and read UNSIGNED-BUILD.txt before installation.' \
+              'Eric Task Master 由 NPC 核子力团队开发并开源（MIT）。直接用自然语言交代你的 AI 助手在 Chrome 或比特浏览器中查资料、批量采集或半自动填表，关键节点交回你本人确认。' \
               '' \
-              '## Built by NPC' \
-              '[NPC · Team and services](https://www.npctech.site/) · [Press Bridge · Media sourcing and publishing](https://npcpressbridge.com/)')" \
+              '## 本版更新 / What'\''s New' \
+              "${VERSION_NOTES:-- 详见 CHANGELOG.md / See CHANGELOG.md for details.}" \
+              '' \
+              '## 安装方式 / Install' \
+              '- 下载下方对应系统的安装包（Windows `setup.exe`、macOS `.pkg`、Linux `.deb`）或免安装便携包 `*-portable.zip`；也可以[从 main 源码安装](https://github.com/npcworkspace-cmyk/eric-task-master/blob/main/docs/SOURCE-DEPLOY.md)。' \
+              '- Download the installer or `*-portable.zip` for your OS/CPU below, or [install from main source](https://github.com/npcworkspace-cmyk/eric-task-master/blob/main/docs/SOURCE-DEPLOY.md). Native packages are unsigned — verify `SHA256SUMS` and read `UNSIGNED-BUILD.txt` before installing.' \
+              '' \
+              '## 关于 NPC 与开放共创 / Built by NPC' \
+              '[NPC 核子力官网](https://www.npctech.site/) · [Visit NPC (EN)](https://www.npctech.site/en) · [媒介桥 Press Bridge](https://npcpressbridge.com/)')" \
             --repo "${GITHUB_REPOSITORY}"
           test "$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)" = "${RELEASE_SHA}"
           gh release edit "${TAG}" --draft=false --latest --repo "${GITHUB_REPOSITORY}"
