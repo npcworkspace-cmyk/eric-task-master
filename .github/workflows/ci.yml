@@ -107,6 +107,13 @@ jobs:
           TASKMASTER_ACCEPTANCE_REPORT: ${{ github.workspace }}/artifacts/acceptance.json
           TASKMASTER_DASHBOARD_REPORT: ${{ github.workspace }}/artifacts/dashboard.json
           TASKMASTER_DASHBOARD_SCREENSHOT: ${{ github.workspace }}/artifacts/dashboard.png
+      - name: Verify macOS desktop handoff on the release runner
+        if: runner.os == 'macOS'
+        env:
+          TASKMASTER_DESKTOP_ACCEPTANCE: '1'
+        run: |
+          node scripts/acceptance-macos-handoff.mjs
+          node --test --test-concurrency=1 test-v3/verification-handoff-live.test.mjs
       - name: Stage self-contained runtime
         run: node scripts/build/stage-runtime.mjs --target ${{ matrix.target }} --out dist/stage/${{ matrix.target }}
         env:

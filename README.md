@@ -23,6 +23,7 @@ Task Master is a local tool developed by **NPC · Nuclear Power Creative**. Tell
 - **Find answers on a website.** Ask your assistant to locate a warranty, check a policy or compare several products and give you the source links.
 - **Collect information from many pages.** Check one sample, then collect names, prices or other fields from the rest. With known page links and a checked field, you can read up to 40 pages in one batch. If a page fails, keep the verified results and check where to continue.
 - **Handle real browser work.** Use menus, filters, pop-ups, tabs and forms. Ask the assistant to fill a form and stop before submitting, or verify the result of an action you authorized.
+- **Take over when a website needs you.** With [manual verification handoff](skills/eric-task-master/references/live.md#人工验证交接windows--macos-本机-chrome), Task Master pauses on the original tab. Windows reveals the task window without taking focus; on Mac you can restore it from the Dock. Tell your assistant when you are done.
 - **Keep tasks running and pick up where you left off.** Separate browser profiles can run in parallel. If a session is interrupted, inspect its last confirmed step. An action with an unknown result is not automatically repeated.
 
 Use **local Google Chrome** or an explicitly selected **BitBrowser profile**. Task Master uses BitBrowser's local API without changing your proxies or fingerprints. It closes the windows it has verified as its own; it leaves unrelated windows alone.

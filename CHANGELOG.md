@@ -1,5 +1,10 @@
 # Changelog
 
+## 7.3.0 - 2026-12-24
+
+- Opt-in manual verification handoff pauses a live task on its original Chrome tab. Windows shows the task window without taking keyboard focus; macOS leaves it in the Dock until you restore it.
+- After you confirm, Task Master checks the original tab, site and expected result, then hides or minimizes the window. It never automatically repeats an action whose result is unknown.
+
 ## 7.2.0 - 2026-12-24
 
 - Use `do` to preview structured rows, collect exact same-origin pages, and save a verified JSONL artifact in the existing task.
