@@ -12,6 +12,7 @@ import { createAgentPageTools } from './agent-page-tools.mjs';
 import { createAgentNetwork } from './agent-network.mjs';
 import { createAgentActionProof } from './agent-action-proof.mjs';
 import { createAgentVerification } from './agent-verification.mjs';
+import { handoffBarrier } from './handoff-verification.mjs';
 import { createAgentFrameTools } from './agent-frame-tools.mjs';
 import { armAgentActionEvidence } from './agent-action-events.mjs';
 import { validateBeforeUnloadAction } from './agent-dialogs.mjs';
@@ -256,7 +257,9 @@ export function createFastSession(runtime) {
   };
   const network = createAgentNetwork();
   const actionProofs = createAgentActionProof();
-  const verification = createAgentVerification();
+  const handoffWindow = runtime.handoffWindow;
+  const verification = createAgentVerification({ windowHandoff: Boolean(handoffWindow) });
+  let windowState;
   let releasedRequest;
   const frameTools = createAgentFrameTools({ getOrigins: () => {
     const exact = Array.isArray(authority.origins) ? authority.origins.filter((origin) => origin !== '*') : [];
@@ -599,6 +602,9 @@ export function createFastSession(runtime) {
     };
     const within = async operation => { remaining(); const value = await operation(); remaining(); return value; };
     if (humanOwned) throw fastError('MANUAL_TAKEOVER', 'Human owns this page');
+    if (handoffWindow && (collectPage || payload.rowSpec || actions.some(a => a.pageId || ['new-tab', 'close-tab'].includes(a.type)))) {
+      throw fastError('HANDOFF_SINGLE_TAB', 'Window handoff is for single-tab live actions; use an ordinary session for collection or multiple tabs');
+    }
     if (browse && (authority.scope !== 'profile' || writeUnknown || input.effectPolicy === 'prepared' || transport)) {
       throw fastError('BROWSE_SCOPE_REQUIRED', 'Use browse only in a general Profile with no pending external effect or strict policy');
     }
@@ -618,6 +624,9 @@ export function createFastSession(runtime) {
     startupNavigationAvailable = false;
     const initialScope = await within(() => protectedScope(command, { bootstrap: true, readOnly: !effects.length,
       selectedPage: command, version: freshObservation }));
+    if (handoffWindow && !initialScope.bootstrap && await detectHandoff(command, initialScope)) {
+      throw fastError('HUMAN_VERIFICATION_REQUIRED', 'Complete verification in the original window and confirm handback');
+    }
     if (leavingUnreadable && (authority.scope !== 'profile' || !matchesScene(unreadablePage, null, initialScope.state))) {
       throw fastError('STALE_OBSERVATION', 'The unreadable document changed; inspect again');
     }
@@ -717,6 +726,9 @@ export function createFastSession(runtime) {
       }
       if (collectPage && index && !matchesScene(activeCommand.destination, null, state)) {
         throw fastError('COLLECTION_DESTINATION_CHANGED', 'Page changed between navigation and read');
+      }
+      if (handoffWindow && index > 0 && await detectHandoff(command, scope)) {
+        throw fastError('HUMAN_VERIFICATION_REQUIRED', 'Verification interrupted the action group; do not replay it');
       }
       if (goal && (state.pageId !== initialScope.state.pageId || new URL(state.url).origin !== goal.origin)) {
         throw fastError('OUTCOME_SCOPE_CHANGED', 'The next step is outside the outcome page');
@@ -1405,14 +1417,56 @@ export function createFastSession(runtime) {
     return { acknowledged: true, requiresObservation: true, automationPaused: humanOwned, pageId: before.pageId, pageVersion: after.pageVersion };
   }
 
-  async function handleVerification(command, payload) {
-    if (command.kind === 'verification-status') return verification.status();
-    let result;
-    const verifyRecord = (phase, state) => durable('verification', {
+  const verificationView = (result = verification.status()) => windowState ? { ...result, window: windowState } : result;
+  const verifyRecord = (command, phase, state) => durable('verification', {
       operationId, commandId: command.commandId, authorizationVersion: command.authorizationVersion,
       phase, requestId: state.requestId, pageId: state.pageId, origin: state.origin, receipt: state.receipt
-    });
-    const snapshot = async () => (await protectedScope(command, { readOnly: true })).state;
+  });
+  async function requestVerification(command, state, payload) {
+    if (handoffWindow && command.kind === 'verification-request' && !payload.predicate) {
+      throw fastError('INVALID_VERIFICATION_PREDICATE', 'For a manually identified challenge, supply exact challenge and expected controls');
+    }
+    if (handoffWindow && command.kind === 'verification-request' && (await handoffBarrier(browser.page)) === 'access-denied') {
+      throw fastError('ACCESS_BARRIER', 'Access denied or rate limited; stop without opening or retrying the window');
+    }
+    const result = verification.request(state, payload);
+    freshObservation = false; lastObservation = null;
+    actionProofs.clear(); browser.invalidate();
+    await pauseAutomation();
+    await verifyRecord(command, 'requested', result);
+    if (handoffWindow) {
+      try {
+        check();
+        if (context.pages().length !== 1) throw new Error();
+        await handoffWindow.show(browser.page);
+        windowState = 'shown-without-focus';
+      } catch { windowState = 'unconfirmed'; }
+    }
+    return verificationView(result);
+  }
+
+  async function detectHandoff(command, scope) {
+    if (!handoffWindow || scope.bootstrap || !scope.state?.url || scope.identityStatus?.warning ||
+        scope.identityStatus?.verified === false || verification.status().locked || humanOwned || browser.unsafe) return;
+    const barrier = await handoffBarrier(browser.page);
+    if (barrier === 'access-denied') throw fastError('ACCESS_BARRIER', 'Access denied or rate limited; stop without retrying');
+    if (barrier !== 'human-verification') return;
+    if (!matchesScene(scope.state, null, await browser.meta())) {
+      throw fastError('VERIFICATION_CONTEXT_CHANGED', 'The verification page changed before the request');
+    }
+    return requestVerification(command, scope.state, {});
+  }
+
+  async function handleVerification(command, payload) {
+    if (command.kind === 'verification-status') return verificationView();
+    let result;
+    const snapshot = async () => {
+      const scope = await protectedScope(command, { readOnly: true });
+      if (handoffWindow && (scope.identityStatus?.warning || scope.identityStatus?.verified === false)) {
+        throw fastError('VERIFICATION_CONTEXT_CHANGED', 'Protected identity changed or could not be read');
+      }
+      return scope.state;
+    };
     const checkPage = async (predicate) => {
       if (!predicate) return {};
       const sample = async ({ role, name }) => {
@@ -1421,21 +1475,31 @@ export function createFastSession(runtime) {
         if (count > 1) throw fastError('AMBIGUOUS_TARGET', 'Verification control did not uniquely identify one element');
         return count === 1 && await locator.isVisible();
       };
-      const [challenge, expected] = await Promise.all([sample(predicate.challenge), sample(predicate.expected)]);
-      return { challengeGone: !challenge, expectedPresent: expected };
+      const [challenge, expected, barrier] = await Promise.all([
+        predicate.challenge && sample(predicate.challenge), sample(predicate.expected),
+        handoffWindow && handoffBarrier(browser.page)
+      ]);
+      return { challengeGone: !challenge && !barrier, expectedPresent: expected };
     };
     if (command.kind === 'verification-request') {
-      const state = await snapshot();
-      result = verification.request(state, payload);
-      freshObservation = false; lastObservation = null;
-      actionProofs.clear(); browser.invalidate();
-      await pauseAutomation();
-      await verifyRecord('requested', result);
-      return result;
+      return requestVerification(command, await snapshot(), payload);
     }
     const options = { requestId: payload.requestId, snapshot, check: checkPage };
+    if (handoffWindow && command.kind === 'verification-wait') return verificationView();
     if (command.kind === 'verification-handback') {
       result = await verification.handback({ ...options,
+        expectedControl: payload.expected,
+        beforeRelease: handoffWindow && (async () => {
+          try {
+            check();
+            if (context.pages().length !== 1) throw new Error();
+            await handoffWindow.hide(browser.page);
+            windowState = 'hidden';
+          } catch {
+            windowState = 'unconfirmed';
+            throw fastError('VERIFICATION_WINDOW_NOT_HIDDEN', 'Could not confirm recapture of the original task window');
+          }
+        }),
         manualConfirmed: payload.userConfirmed === true && typeof payload.reason === 'string' && payload.reason.trim().length >= 4 });
     } else {
       const until = Date.now() + boundedInteger(payload.timeoutMs, 10000, 19000, 'timeoutMs');
@@ -1451,11 +1515,11 @@ export function createFastSession(runtime) {
       }
     }
     if (result.ready && result.requestId === payload.requestId && releasedRequest !== result.requestId) {
-      await verifyRecord('handback', result);
+      await verifyRecord(command, 'handback', result);
       releasedRequest = result.requestId; // An old receipt cannot release a later manual pause.
       control({ action: 'resume' });
     }
-    return result;
+    return verificationView(result);
   }
 
   async function reconcile(command, payload) {
@@ -1518,6 +1582,10 @@ export function createFastSession(runtime) {
   async function dispatch(command) {
     const { kind, payload = {} } = command;
     if (kind === 'control') return { result: await manageControl(command, payload), finalScope: {} };
+    if (handoffWindow && (kind === 'select-tab' || verification.status().locked &&
+        !['observe', 'probe', 'find', 'tabs', ...VERIFICATION_COMMANDS].includes(kind))) {
+      throw fastError('VERIFICATION_LOCKED', 'The original live tab must stay in place during handoff');
+    }
     const inspect = () => protectedScope(command, { bootstrap: true, readOnly: true });
     let result;
     if (kind === 'batch') {
@@ -1611,6 +1679,8 @@ export function createFastSession(runtime) {
       if (kind === 'extract' && payload.publicOnly && (!result || unsafe || before.url !== after.url || !await browser.publicArticleAllowed?.(before.url))) {
         result = { mode: 'article', restricted: true, records: [] };
       }
+      const pendingHandoff = handoffWindow && ['observe', 'probe', 'find'].includes(kind) && await detectHandoff(command, finalScope);
+      if (pendingHandoff) result = { ...result, verificationHandoff: pendingHandoff };
       return { result, finalScope };
     } catch (error) {
       if (selected && previous !== selected.pageId) await browser.selectTab(previous, guard).catch(() => {});
@@ -1623,6 +1693,10 @@ export function createFastSession(runtime) {
     await transportReady;
     check();
     const { result, finalScope } = await dispatch(command);
+    if (handoffWindow && command.kind === 'batch') {
+      const pendingHandoff = await detectHandoff(command, finalScope);
+      if (pendingHandoff) result.verificationHandoff = pendingHandoff;
+    }
     if (activeCommand.rowOutput) {
       await rowScope(finalScope.state);
       result.actions[1].artifact = await saveRows(outputDir, activeCommand.rowOutput);
@@ -1659,6 +1733,7 @@ export function createFastSession(runtime) {
     const progress = ['TARGET_NOT_ACTIONABLE', 'TARGET_NOT_FOUND', 'AMBIGUOUS_TARGET', 'ACTION_FAILED', 'CONDITION_TIMEOUT', 'CONTEXT_INSUFFICIENT', 'OUTCOME_UNVERIFIED'].includes(error.code) && recordMiss();
     const reply = { commandId: command.commandId, status: unknown ? 'unknown' : 'stopped', ...meta, result: { code: error.code || 'EXECUTION_FAILED', message: error.message, ...(error.details ? { details: error.details } : {}) }, evidenceRef: null, needsDecision: true, reason: error.code || 'EXECUTION_FAILED' };
     if (progress) reply.result.progress = progress;
+    if (handoffWindow && verification.status().locked) reply.result.verificationHandoff = verificationView();
     if (activeCommand.steps) {
       reply.result.completed = activeCommand.steps.length;
       reply.result.total = command.payload.actions.length;
@@ -1699,6 +1774,12 @@ export function createFastSession(runtime) {
     // is still readable. No action is retried and an unknown effect stays locked.
     if (!pendingLink) try {
       const scope = await protectedScope(command, { bootstrap: true, readOnly: true });
+      if (handoffWindow && ['batch', 'observe', 'probe', 'find'].includes(command.kind) && error.code !== 'ACCESS_BARRIER') {
+        // A page can block its action/outcome check before a normal scene is
+        // returned. Detect here too, without altering the no-replay receipt.
+        const pendingHandoff = await detectHandoff(command, scope);
+        if (pendingHandoff) reply.result.verificationHandoff = pendingHandoff;
+      }
       const reading = activeCommand.readingPage;
       if (reading && error.code === 'OBSERVATION_UNAVAILABLE' && !scope.bootstrap && authority.scope === 'profile' &&
           !humanOwned && !browser.unsafe && !writeUnknown && !transport && input.effectPolicy !== 'prepared' &&

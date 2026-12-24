@@ -275,6 +275,7 @@ export async function runTaskWorker(config, {
   else signal?.addEventListener('abort', stop, { once: true });
 
   let context;
+  let handoffWindow;
   let launchPromise;
   let bitBrowserLaunchAttempted = false;
   let artifactsDir;
@@ -372,6 +373,7 @@ export async function runTaskWorker(config, {
       let slot = 0;
       return abortable(() => runFastSession({
         ...runtime,
+        handoffWindow,
         nextCommand: () => nextOperationCommand(runtime.input.operationId, ++slot, runtime.signal, sendMessage),
         durable: (type, payload) => durableRecord(type, payload, { sendMessage, signal: runtime.signal }),
         onControl: listener => {
@@ -580,6 +582,8 @@ export async function runTaskWorker(config, {
     // Some portable hosts can write the task directory but not OS temp.
     // Allocate before opening a vendor window; never expose scratch as output.
     artifactsDir = await mkdtemp(path.join(path.dirname(config.outputDir), '.browser-'));
+    const handoff = live && config.input?.windowMode === 'handoff' && !config.profile.bitProfileId
+      ? await import('./handoff-window.mjs') : null;
     context = await abortable(() => {
       launchPromise = config.profile.bitProfileId ? (async () => {
         if (!live) throw Object.assign(new Error('BitBrowser is Agent-operations only'), { code: 'BIT_AGENT_ONLY' });
@@ -604,10 +608,12 @@ export async function runTaskWorker(config, {
       })() : launchChromeProfile(playwright, config.profile, {
         artifactsDir,
         headless: !(live ? config.input?.showWindow === true : config.showWindow === true),
+        ...(handoff && handoff.handoffChromeOptions(config.profile.userDataDir)),
         ...(live && config.input?.singleSendTransport === true && { serviceWorkers: 'block' })
       });
       return launchPromise;
     });
+    if (handoff) handoffWindow = await abortable(() => handoff.bindHandoffWindow(context));
     if (config.profile.bitProfileId) {
       context.on?.('disconnected', bitBrowserDisconnected);
       if (context.isConnected?.() === false) bitBrowserDisconnected();

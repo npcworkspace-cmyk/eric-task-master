@@ -74,7 +74,9 @@ export function createWorkerReceipts({ store, update, now, timestamp, addEvent, 
         throw opsError('VERIFICATION_RECEIPT_INVALID', 'Verification requires the reserved current Agent command');
       }
       assertAuthorized(operation, { origin: payload.origin, authorizationVersion: payload.authorizationVersion }, now());
-      if (payload.phase === 'requested' && record.envelope.kind === 'verification-request') {
+      const handoff = operation.runtimeOptions?.windowMode === 'handoff';
+      if (payload.phase === 'requested' && (record.envelope.kind === 'verification-request' ||
+          handoff && ['batch', 'observe', 'probe', 'find'].includes(record.envelope.kind))) {
         if (operation.status !== 'running' || operation.manualLock || operation.verificationLock) {
           throw opsError('VERIFICATION_ALREADY_LOCKED', 'This operation is already locked or not running');
         }
@@ -89,7 +91,9 @@ export function createWorkerReceipts({ store, update, now, timestamp, addEvent, 
         const proof = payload.receipt;
         if (operation.status !== 'paused' || !lock || lock.requestId !== payload.requestId || lock.pageId !== payload.pageId ||
             lock.origin !== payload.origin || proof?.requestId !== lock.requestId || proof?.pageId !== lock.pageId ||
-            proof?.origin !== lock.origin || !['verified-observation', 'verified-handback', 'human-confirmed'].includes(proof?.method)) {
+            proof?.origin !== lock.origin || !(handoff ? record.envelope.kind === 'verification-handback' &&
+              record.envelope.payload.userConfirmed === true && proof?.method === 'verified-handback' :
+              ['verified-observation', 'verified-handback', 'human-confirmed'].includes(proof?.method))) {
           throw opsError('VERIFICATION_HANDOFF_MISMATCH', 'Handback did not verify the original locked task boundary');
         }
         operation.verificationLock = null;

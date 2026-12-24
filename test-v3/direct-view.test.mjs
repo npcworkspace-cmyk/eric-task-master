@@ -18,7 +18,8 @@ test('successful read-only probe ambiguity is advisory without weakening other s
   assert.equal(present(reply).result.matches[0].ambiguous, true);
   assert.equal(present(reply).result.matches[0].recommended, undefined);
   assert.equal(present({ ...reply, result: { ...result, loading: true } }).state, 'waiting');
-  for (const delta of [{ blockers: ['dialog'] }, { accessBarrier: 'sign-in' }, { warning: 'PARTIAL_DOM' }, { partialSearch: true }]) {
+  for (const delta of [{ blockers: ['dialog'] }, { accessBarrier: 'sign-in' }, { warning: 'PARTIAL_DOM' },
+    { partialSearch: true }, { verificationHandoff: { locked: true } }]) {
     assert.equal(present({ ...reply, result: { ...result, ...delta } }).state, 'blocked');
   }
   assert.equal(present({ ...reply, readOnlyProbe: undefined }).state, 'blocked');

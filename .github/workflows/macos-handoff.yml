@@ -1,0 +1,58 @@
+name: macOS window handoff
+
+on:
+  push:
+    branches: ['ci/macos-window-handoff']
+  pull_request:
+    paths:
+      - '.github/workflows/macos-handoff.yml'
+      - 'src/runtime/handoff-*'
+      - 'src/runtime/agent-verification.mjs'
+      - 'src/runtime/fast-session.mjs'
+      - 'src/runtime/operations-service.mjs'
+      - 'src/runtime/task-worker.mjs'
+      - 'src/runtime/worker-receipts.mjs'
+      - 'scripts/acceptance-macos-handoff.mjs'
+      - 'scripts/macos/**'
+      - 'test-v3/verification-handoff-live.test.mjs'
+      - 'package-lock.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-handoff-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  handoff:
+    name: ${{ matrix.arch }} desktop handoff
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
+    env:
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      TASKMASTER_DESKTOP_ACCEPTANCE: '1'
+      EXPECTED_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22.22.3'
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Verify native architecture and Chrome
+        run: |
+          node -e 'if (process.arch !== process.env.EXPECTED_ARCH) process.exit(1)'
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version
+      - name: Prove visibility, stacking and keyboard focus with a desktop fixture
+        run: node scripts/acceptance-macos-handoff.mjs
+      - name: Verify same-tab lock, human confirmation, and access-barrier stop
+        run: node --test --test-concurrency=1 test-v3/agent-verification.test.mjs test-v3/verification-handoff-live.test.mjs

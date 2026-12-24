@@ -11,6 +11,7 @@ import { VERSION } from '../src/contracts.mjs';
 import { probeChromeProfileUsage } from '../src/lib/process-tree.mjs';
 import { launchChromeProfile } from '../src/runtime/browser-engine.mjs';
 import { createNativeChrome } from '../src/runtime/native-chrome.mjs';
+import { bindHandoffWindow, handoffChromeOptions } from '../src/runtime/handoff-window.mjs';
 
 // Manual Windows acceptance only. No foreground fixture, global keystrokes, titles,
 // clipboard, network fixtures or dependency on which other window the user selects.
@@ -93,8 +94,8 @@ async function exercise(context, stage) {
   }
 }
 
-async function verify(native) {
-  const quiet = !native;
+async function verify(mode) {
+  const native = mode === 'native', takeOver = mode === 'handoff';
   const directory = await mkdtemp(path.join(tmpdir(), 'TaskMaster-focus-'));
   const profile = { userDataDir: directory };
   const result = { ok: false, stages: {} };
@@ -111,8 +112,8 @@ async function verify(native) {
     // A transient foreground event alone fails, even if gone at the next sample.
     const ok = completed && counts.samples > 0 && counts.foregroundEvents === 0 &&
       counts.foregroundSamples === 0 && counts.keyboardSamples === 0 &&
-      (quiet || name !== 'window.open' || counts.windows > result.stages['newTab.close'].windows) &&
-      (name === 'close' || quiet ? counts.windows === 0 : counts.windows > 0) &&
+      (!native || name !== 'window.open' || counts.windows > result.stages['newTab.close'].windows) &&
+      (name === 'close' || !native && name !== 'reveal' ? counts.windows === 0 : counts.windows > 0) &&
       (!native || name !== 'launch' || counts.windows === counts.minimized);
     result.stages[name] = { ok, completed, ...counts };
   }
@@ -124,18 +125,29 @@ async function verify(native) {
       await browser.ready();
       observer.bind(browser.pid);
     } else {
-      browser = await launchChromeProfile({ chromium }, profile);
+      browser = await launchChromeProfile({ chromium }, profile,
+        takeOver ? handoffChromeOptions(directory) : {});
       observer.bind(await automatedPid(browser));
     }
-    await stage('launch', async () => true, 1_200);
-    if (!native) await exercise(browser, stage);
+    let handoff;
+    await stage('launch', async () => {
+      if (takeOver) handoff = await bindHandoffWindow(browser);
+      return true;
+    }, 1_200);
+    if (handoff) {
+      const page = browser.pages()[0];
+      await page.setContent('<input value="same task">');
+      await stage('reveal', async () => { await handoff.show(page); return !page.isClosed(); });
+      await stage('hide', async () => { await handoff.hide(page); return await page.locator('input').inputValue() === 'same task'; });
+    }
+    if (!native && !takeOver) await exercise(browser, stage);
     await stage('close', async () => {
       const closed = await browser.close();
       if (native && !closed) return false;
       browser = null;
       return true;
     });
-  } catch { result.failedAt = current; }
+  } catch (error) { result.failedAt = current; result.error = error.message; }
   finally {
     if (browser) await browser.close().catch(() => {});
     result.observerStopped = await observer.close();
@@ -151,11 +163,11 @@ async function verify(native) {
 
 const report = { ok: false, version: VERSION };
 if (process.platform === 'win32') {
-  for (const mode of ['automated', 'native']) {
-    try { report[mode] = await verify(mode === 'native'); }
+  for (const mode of ['automated', 'native', 'handoff']) {
+    try { report[mode] = await verify(mode); }
     catch { report[mode] = { ok: false, failedAt: 'fixtureOrCleanup' }; }
   }
-  report.ok = report.automated.ok && report.native.ok;
+  report.ok = ['automated', 'native', 'handoff'].every(mode => report[mode].ok);
 } else report.error = 'WINDOWS_REQUIRED';
 process.stdout.write(JSON.stringify(report) + '\n');
 if (!report.ok) process.exitCode = 1;

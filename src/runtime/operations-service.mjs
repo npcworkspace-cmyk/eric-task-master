@@ -9,6 +9,7 @@ import { normalizeGoalPlan } from './agent-goal.mjs';
 import { compactOperationsReply } from '../lib/operations-reply.mjs';
 import { createSiteEvidence } from './site-evidence.mjs';
 import { cleanInformationURL } from '../lib/agent-public-url.mjs';
+import { supportsWindowHandoff } from './handoff-window.mjs';
 
 // Subscribe before taking the snapshot. A commit during the read resolves
 // this same gate; there is no blind interval and no second registration read.
@@ -68,6 +69,7 @@ const find = (data, id) => {
   return operation;
 };
 const timestamp = (now) => new Date(now()).toISOString();
+const requiresOriginalWorker = operation => operation.direct || operation.runtimeOptions?.windowMode === 'handoff';
 function assertSessionOnly(body) {
   if (body.schedule != null || body.hostAdapter != null) {
     throw opsError('AGENT_SESSION_ONLY', 'Agent mode does not schedule unattended jobs or start external hosts');
@@ -451,6 +453,13 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     if (body.showWindow !== undefined && (typeof body.showWindow !== 'boolean' || profile.bitProfileId)) {
       throw opsError('INVALID_WINDOW_PREFERENCE', 'showWindow is a boolean for local Chrome only; BitBrowser manages its own windows');
     }
+    if (body.windowMode !== undefined && (body.windowMode !== 'handoff' || body.showWindow !== undefined)) {
+      throw opsError('INVALID_WINDOW_PREFERENCE', 'Use windowMode: handoff instead of showWindow');
+    }
+    if (body.windowMode === 'handoff' && (!supportsWindowHandoff(process.platform) || profile.bitProfileId ||
+        body.mapManaged || body.singleSendTransport || body.localExploration || body.takeover)) {
+      throw opsError('HANDOFF_WINDOW_UNSUPPORTED', 'Window handoff is for Windows or macOS local Chrome live sessions only');
+    }
     if (body.singleSendTransport !== undefined && typeof body.singleSendTransport !== 'boolean') throw opsError('INVALID_TRANSPORT_POLICY', 'singleSendTransport must be an explicit boolean');
     const operation = { id: operationId(), taskId: null, goal: String(body.goal || '').slice(0, 2000), businessKind: body.businessKind || 'general',
       ...(body.direct === true && { direct: true }),
@@ -466,6 +475,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       identity: body.identity || null, runtimeOptions: { effectPolicy: body.effectPolicy || 'standard', singleSendTransport: body.singleSendTransport === true, businessContext: body.businessContext, commandLimit: body.commandLimit, safetyConditions: body.safetyConditions, ...(body.showCursor === undefined ? {} : { showCursor: body.showCursor }) },
       createdAt: timestamp(now), updatedAt: timestamp(now) };
     if (body.showWindow === true) operation.runtimeOptions.showWindow = true;
+    if (body.windowMode === 'handoff') operation.runtimeOptions.windowMode = 'handoff';
     if (shortcutTarget && operation.localExploration && operation.autoLearn && operation.goal.trim() &&
         typeof body.explorationStart==='string' && URL.canParse(body.explorationStart) &&
         authorization.origins.length===1 && authorization.origins[0]===new URL(body.explorationStart).origin) {
@@ -658,7 +668,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
         }
         if (guard?.collection && operation.collectionBlocked) throw opsError('LIVE_READ_REQUIRED', 'Verify a live read at the failed URL in its original tab first', 409);
         // Never bind an interactive ref to a replacement Worker, even on resume.
-        if (operation.direct && (operation.taskId !== candidateTaskId ||
+        if (requiresOriginalWorker(operation) && (operation.taskId !== candidateTaskId ||
             !candidateTask || ['error', 'stopped', 'finished'].includes(candidateTask.state))) {
           throw opsError('LIVE_SESSION_CHANGED', 'The original browser ended; inspect its receipt before starting another session', 409);
         }
@@ -699,7 +709,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       const oldTask = await currentWorker(operation.taskId);
       const admittedAlive = candidateTask && candidateTaskId === operation.taskId && !['stopped', 'error', 'finished'].includes(candidateTask.state);
       if (!admittedAlive && (!oldTask || ['stopped', 'error', 'finished'].includes(oldTask.state))) {
-        if (guard || operation.direct) {
+        if (guard || requiresOriginalWorker(operation)) {
           await deliveryFailed(id, result.commandId, opsError('LIVE_SESSION_CHANGED', 'The original browser task ended'));
           throw opsError('LIVE_SESSION_CHANGED', 'The original browser task ended before dispatch', 409);
         }
@@ -877,7 +887,7 @@ export async function createOperationsService({ stateDir, taskService, profileSt
       return detail === 'compact' ? commandReply(id, record, { detail }) : record;
     }
     if (body.action === 'update') {
-      if (body.showWindow !== undefined) throw opsError('WINDOW_POLICY_IMMUTABLE', 'Window visibility is selected only at operation start');
+      if (body.showWindow !== undefined || body.windowMode !== undefined) throw opsError('WINDOW_POLICY_IMMUTABLE', 'Window visibility is selected only at operation start');
       if (body.singleSendTransport !== undefined) throw opsError('TRANSPORT_POLICY_IMMUTABLE', 'Transport context policy is selected at operation start, not changed on a running browser');
       if (body.showCursor !== undefined && typeof body.showCursor !== 'boolean') throw opsError('INVALID_CURSOR_PREFERENCE', 'showCursor must be a boolean');
       let cursorTaskId;
@@ -904,11 +914,15 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     if (!['pause', 'resume', 'takeover', 'revoke', 'stop'].includes(body.action)) throw opsError('INVALID_OPERATION_ACTION', 'Unknown operation action');
     let taskId; let resumedMode; let externalBrowser;
     if (body.action === 'resume') {
-      const snapshot = await store.project((data) => ({ taskId: find(data, id).taskId, direct: find(data, id).direct, unresolved: data.actions.some((item) => item.operationId === id && unresolved(item)) }));
+      const snapshot = await store.project((data) => {
+        const current = find(data, id);
+        return { taskId: current.taskId, originalWorker: requiresOriginalWorker(current),
+          unresolved: data.actions.some((item) => item.operationId === id && unresolved(item)) };
+      });
       if (snapshot.unresolved) throw opsError('RECONCILIATION_REQUIRED', 'Resolve uncertain effects before resuming', 409);
       const task = await currentWorker(snapshot.taskId);
       if (task?.channelUnavailable) throw opsError('OPERATION_CHANNEL_UNAVAILABLE', 'Check the original receipt or close this session', 409);
-      if (snapshot.direct && (!task || ['stopped', 'finished', 'error'].includes(task.state))) throw opsError('LIVE_SESSION_CHANGED', 'The original browser ended; inspect its receipt before starting another session', 409);
+      if (snapshot.originalWorker && (!task || ['stopped', 'finished', 'error'].includes(task.state))) throw opsError('LIVE_SESSION_CHANGED', 'The original browser ended; inspect its receipt before starting another session', 409);
       if (task && !task.commandSlot && !['stopped', 'finished', 'error'].includes(task.state)) throw opsError('COMMAND_IN_PROGRESS', 'Wait for the interrupted command to settle before explicit resume', 409);
     }
     await update((data) => {

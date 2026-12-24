@@ -16,6 +16,7 @@ export async function startMapFixture(t, fixture) {
   const records = [];
   const server = createServer((req, res) => {
     if (req.url.startsWith('/record/')) records.push(decodeURIComponent(req.url.slice(8)));
+    if (typeof fixture === 'function') return fixture(req, res);
     if (req.url !== '/') return res.writeHead(204).end();
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(fixture);
   });

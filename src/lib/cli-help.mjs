@@ -32,6 +32,7 @@ Existing script:
   taskmaster run JOB.mjs [--profile NAME_OR_ID] [--input JSON_OR_@FILE] [--label TEXT] [--request-key KEY] [--detach] [--show-window]
   Local Chrome runs without a desktop window by default. For manual handoff opt in at start:
   scripts: --show-window; ops open/start/open-stream: --input '{"showWindow":true}'. BitBrowser manages its own UI.
+  Windows/macOS live Chrome: open --input '{"windowMode":"handoff"}' starts a background window for manual verification.
 
 Tasks:
   taskmaster follow TASK_ID [--after SEQUENCE] [--wait-ms 0..60000]

@@ -170,3 +170,31 @@ test('wait cancellation or closing the session cannot produce a handback', async
   assert.equal(gate.status().receipt, null);
   await assert.rejects(handback(gate, request.requestId), { code: 'VERIFICATION_CLOSED' });
 });
+
+test('window handback needs the human, positive proof, stable same-tab origin and confirmed hiding', async (t) => {
+  const gate = createAgentVerification({ windowHandoff: true });
+  t.after(() => gate.close());
+  const { requestId } = gate.request(page);
+  let current = { ...page, pageVersion: '0:replacement-document:1' };
+  const request = { requestId, snapshot: async () => current, expectedControl: predicate.expected,
+    check: async () => ready, beforeRelease: async () => {} };
+  assert.equal((await gate.probe(request)).locked, true);
+  await assert.rejects(gate.handback(request), { code: 'VERIFICATION_HUMAN_CONFIRMATION_REQUIRED' });
+  request.manualConfirmed = true;
+  await assert.rejects(gate.handback({ ...request, expectedControl: undefined }), { code: 'INVALID_VERIFICATION_PREDICATE' });
+  await assert.rejects(gate.handback({ ...request, check: async () => challenge }), { code: 'VERIFICATION_NOT_CLEARED' });
+  for (const changed of [{ pageId: 'foreign' }, { url: 'https://other.test/' }]) {
+    await assert.rejects(gate.handback({ ...request, snapshot: async () => ({ ...current, ...changed }) }),
+      { code: 'VERIFICATION_CONTEXT_CHANGED' });
+  }
+  await assert.rejects(gate.handback({ ...request, beforeRelease: async () => {
+    throw Object.assign(new Error('fixture'), { code: 'VERIFICATION_WINDOW_NOT_HIDDEN' });
+  } }), { code: 'VERIFICATION_WINDOW_NOT_HIDDEN' });
+  await assert.rejects(gate.handback({ ...request, beforeRelease: async () => {
+    current = { ...current, pageVersion: '0:another-document:1' };
+  } }), { code: 'VERIFICATION_CONTEXT_CHANGED' });
+  assert.equal(gate.status().locked, true);
+  const receipt = await gate.handback(request);
+  assert.equal(receipt.ready, true);
+  assert.equal(receipt.receipt.pageVersion, current.pageVersion);
+});

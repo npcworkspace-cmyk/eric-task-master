@@ -53,6 +53,18 @@
 - uncertain、doNotReplay、部分执行或断线时不重发。先用 `taskmaster ops handoff OP_ID --json`；`lastConfirmedCommandId` 是最后确认的命令，`checkpoint.commandId` 是当前要核对的命令。用 `taskmaster see OP_ID receipt COMMAND_ID` 只取存档；找不到不代表没执行。`checkpoint.next` 要求先核对回执、未知结果或关窗；原窗口已结束时，只有在任务仍授权且清理已核实后，才能另开窗口重新观察。不要沿用旧 ref，也不要重放旧动作组。原始回执用 --detail full。
 - 任务完成用 `taskmaster close OP_ID`，确认 closed；未核实清理时保留现场并报告，不能强解锁。
 
+### 人工验证交接（Windows / macOS 本机 Chrome）
+
+需要可接管的后台窗口时，在 open 的 options 写 `{"windowMode":"handoff"}`（Chrome 146+，只用于单标签实时会话；不与 `showWindow` 混用）。普通无头模式、比特和批采不变。遇到明确的真人验证，任务暂停，原窗口显示在当前窗口后面，不抢焦点。把 `result.verificationHandoff.requestId` 留好，告诉用户切到任务 Chrome 手动验证，再说「好了」。无法自动识别时，用 `verification-request` 并提供已观察到的精确 challenge/expected 控件；拒绝访问或限流直接停，不换号、不重试。
+
+Mac 需要已登录的图形桌面；没有可交互桌面、窗口归属不清或不能确认显隐时，不自动解锁。看到 `window: "unconfirmed"` 时保留现场，不要重开或重放。Mac 如只需要常驻可见窗口，可在开任务时用 `{"showWindow":true}`。
+
+用户确认后，把下例存为 `handback.json`，通过 `taskmaster do OP_ID --input '@handback.json'` 交回。expected 必须是验证完成后在任务页面应出现的具体控件，不用通用的 Body 或无关按钮。只有原标签、原站点、正向结果和窗口已隐藏全部核实才解锁。接着用 `see` 取新 refs；任何原动作或动作组都不重放。用 `verification-status` 查当前请求；普通 resume 不解锁。
+
+```json
+{"kind":"verification-handback","payload":{"requestId":"原请求 ID","userConfirmed":true,"reason":"用户已手动验证","expected":{"role":"heading","name":"任务页的确切标题"}}}
+```
+
 ## 比特与旧接口
 
 比特只做桥接。使用已授权、已关闭且空闲的精确 ID；首次绑定 `taskmaster ops bind-bit ID --name LABEL`，再 `taskmaster open URL --profile bit:ID`。只用任务后台标签，不接管已开窗口，不改账号、代理、指纹或默认 Profile。比特不走 run 或 ops explore。结束核对 cleanup、`taskmaster status TASK_ID --json` 和 `taskmaster profiles list --json`，确认关窗、空闲且无租约。保留外来标签和归属不明的窗口。

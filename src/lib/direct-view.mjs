@@ -34,7 +34,7 @@ export function directState(reply, closing = false) {
   if (reply.ok === false || reply.fullReceiptRequired || reply.pauseReason || reply.verificationLock ||
       reply.identityStatus?.warning || reply.identityStatus?.verified === false || reply.manualLock || reply.storageFailure ||
       parts.some(p => p && (p.needsDecision || p.error || p.warning || p.warnings?.length ||
-        p.humanOwned || p.automationPaused || p.revoked))) return 'blocked';
+        p.humanOwned || p.automationPaused || p.verificationHandoff?.locked || p.revoked))) return 'blocked';
   if (closing) {
     const { task } = reply;
     if ([reply.cleanup, task?.cleanup].some(c => c && !['confirmed','not-required'].includes(c.status))) return 'uncertain';
