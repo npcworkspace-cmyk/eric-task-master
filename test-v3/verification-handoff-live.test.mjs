@@ -16,11 +16,22 @@ test('Desktop CLI handoff locks the original task and requires positive human re
     if (pathname === '/ready') {
       return send(200, '<h1>Fixture destination</h1>');
     }
+    if (pathname === '/fixture-state') {
+      return res.writeHead(200, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' })
+        .end(ready ? 'ready' : 'waiting');
+    }
     if (pathname === '/') return send(200, `
       <h1>Verify you are human</h1><button onclick="fetch('/record/replayed')">Never dispatch</button>
-      <script>setTimeout(() => location.assign('/ready'), 12000)</script>`);
+      <script>
+        const poll = setInterval(async () => {
+          if (await (await fetch('/fixture-state')).text() === 'ready') {
+            clearInterval(poll); location.assign('/ready');
+          }
+        }, 200);
+      </script>`);
     res.writeHead(204).end();
   });
+  let ready = false;
   const options = { windowMode: 'handoff' };
   const opened = await call(['open', url, '--profile', 'Map lab'], options);
   assert.equal(opened.state, 'blocked', JSON.stringify(opened));
@@ -37,17 +48,19 @@ test('Desktop CLI handoff locks the original task and requires positive human re
   });
   assert.equal(state(await handback(false)).reason, 'VERIFICATION_HUMAN_CONFIRMATION_REQUIRED');
   assert.equal(state(await handback(true, 'Never rendered')).reason, 'VERIFICATION_NOT_CLEARED');
-  let result;
+  ready = true;
+  let result, observed;
   for (let i = 0; i < 14; i++) {
-    result = state(await handback(true));
-    if (result.result?.ready) break;
-    assert.equal(result.reason, 'VERIFICATION_NOT_CLEARED');
-    await new Promise(resolve => setTimeout(resolve, 750));
+    observed = await call(['see', opened.id]);
+    if (observed.url === new URL('/ready', url).href) break;
+    await new Promise(resolve => setTimeout(resolve, 350));
   }
+  assert.equal(observed?.url, new URL('/ready', url).href);
+  result = state(await handback(true));
   assert.equal(result.result?.window, 'hidden', JSON.stringify(result));
   assert.equal(result.result.receipt.pageId, pageId);
   assert.notEqual(result.result.receipt.pageVersion, opened.pageVersion);
-  const observed = await call(['see', opened.id]);
+  observed = await call(['see', opened.id]);
   assert.equal(observed.state, 'ready', JSON.stringify(observed));
   assert.equal(observed.pageId, pageId);
   assert.deepEqual(records, []);
