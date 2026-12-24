@@ -66,6 +66,16 @@ try {
   console.log(JSON.stringify({ ok: true, platform: process.platform, arch: process.arch,
     originalTab: true, focusChanges: 0, verified: ['launch', 'reveal', 'hide', 'close'] }));
 } catch (error) {
+  if (observer?.stdin?.writable && stage === 'reveal' && context) {
+    const browser = await context.browser().newBrowserCDPSession().catch(() => null);
+    try {
+      if (browser) {
+        const { processInfo } = await browser.send('SystemInfo.getProcessInfo');
+        console.error('macOS task window state:', await inspectMacWindow(processInfo.find(p => p.type === 'browser').id));
+      }
+    } catch { /* original failure remains authoritative */ }
+    finally { await browser?.detach().catch(() => {}); }
+  }
   console.error(JSON.stringify({ ok: false, stage, platform: process.platform, arch: process.arch,
     nativeStage: error.nativeStage || undefined }));
   throw error;

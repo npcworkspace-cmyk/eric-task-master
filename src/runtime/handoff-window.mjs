@@ -41,8 +41,9 @@ export async function bindHandoffWindow(context) {
           await cdp.send('Browser.setWindowBounds', { windowId: anchor,
             bounds: { windowState: action === 'show' ? 'normal' : 'minimized' } });
         } finally { await cdp.detach(); }
+        let proof;
         for (let i = 0; i < 8; i++) {
-          const proof = await inspectMacWindow(owner.pid);
+          proof = await inspectMacWindow(owner.pid);
           if (action === 'hide' && proof.windows === 0) return;
           if (action === 'show' && proof.foreground === owner.pid) break;
           if (action === 'show' && proof.windows === 1 && Number.isSafeInteger(proof.window) &&
@@ -52,7 +53,10 @@ export async function bindHandoffWindow(context) {
           }
           await delay(120);
         }
-        throw new Error('Desktop did not confirm visibility and focus for ' + action);
+        throw new Error('Desktop did not confirm ' + action + ': ' + JSON.stringify({
+          windows: proof?.windows, active: proof?.foreground === owner.pid, behind: proof?.behind,
+          sameWindow: !nativeWindow || proof?.window === nativeWindow
+        }));
       }
       const { stdout } = await exec('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive',
         '-ExecutionPolicy', 'Bypass', '-File', helper('./handoff-window.ps1'), action, String(owner.pid), owner.stamp, owner.window],
