@@ -1,10 +1,17 @@
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 const helper = name => fileURLToPath(new URL(name, import.meta.url));
 export const supportsWindowHandoff = platform => ['darwin', 'win32'].includes(platform);
+
+export async function inspectMacWindow(pid) {
+  const { stdout } = await exec('/usr/bin/osascript', ['-l', 'JavaScript', helper('./handoff-window-macos.js'),
+    String(pid)], { timeout: 3500, maxBuffer: 4096 });
+  return JSON.parse(stdout);
+}
 
 function unavailable(message) {
   return Object.assign(new Error(message), { code: 'HANDOFF_WINDOW_UNAVAILABLE' });
@@ -20,23 +27,45 @@ export function handoffChromeOptions(directory) {
 
 export async function bindHandoffWindow(context) {
   let owner;
-  const move = async (action) => {
+  const mac = process.platform === 'darwin';
+  let nativeWindow;
+  const move = async (action, target, anchor) => {
     try {
-      const mac = process.platform === 'darwin';
-      const command = mac ? '/usr/bin/osascript' : 'powershell.exe';
-      const prefix = mac ? ['-l', 'JavaScript', helper('./handoff-window-macos.js')] :
-        ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helper('./handoff-window.ps1')];
-      const { stdout } = await exec(command, [...prefix, action, String(owner.pid), owner.stamp, owner.window],
+      if (mac) {
+        const before = await inspectMacWindow(owner.pid);
+        if (before.windows > 1 || (before.windows && nativeWindow && before.window !== nativeWindow) ||
+            action === 'show' && before.foreground === owner.pid) throw new Error('Unexpected Chrome window or focus');
+        nativeWindow ??= before.window;
+        const cdp = await context.newCDPSession(target);
+        try {
+          await cdp.send('Browser.setWindowBounds', { windowId: anchor,
+            bounds: { windowState: action === 'show' ? 'normal' : 'minimized' } });
+        } finally { await cdp.detach(); }
+        for (let i = 0; i < 8; i++) {
+          const proof = await inspectMacWindow(owner.pid);
+          if (action === 'hide' && proof.windows === 0) return;
+          if (action === 'show' && proof.foreground === owner.pid) break;
+          if (action === 'show' && proof.windows === 1 && Number.isSafeInteger(proof.window) &&
+              (!nativeWindow || proof.window === nativeWindow) && proof.behind) {
+            nativeWindow ??= proof.window;
+            return;
+          }
+          await delay(120);
+        }
+        throw new Error('Desktop did not confirm visibility and focus for ' + action);
+      }
+      const { stdout } = await exec('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive',
+        '-ExecutionPolicy', 'Bypass', '-File', helper('./handoff-window.ps1'), action, String(owner.pid), owner.stamp, owner.window],
         { windowsHide: true, timeout: 5_000, maxBuffer: 4096 });
       const [stamp, hwnd] = stdout.trim().split(' ');
-      if (!(mac ? /^[A-Za-z0-9]{12,32}$/u : /^\d+$/u).test(stamp) || !/^\d+$/u.test(hwnd)) throw new Error();
+      if (!/^\d+$/u.test(stamp) || !/^\d+$/u.test(hwnd)) throw new Error();
       owner.stamp = stamp;
       owner.window = hwnd;
     } catch (cause) {
       const failure = unavailable('Could not verify the visibility of the original task Chrome window');
       // Keep the native helper's command line and paths out of public receipts.
       // Only the isolated desktop acceptance prints this diagnostic.
-      failure.nativeStage = String(cause.stderr || cause.code || '').slice(0, 480);
+      failure.nativeStage = String(cause.stderr || cause.code || cause.message || '').slice(0, 480);
       throw failure;
     }
   };
@@ -50,8 +79,7 @@ export async function bindHandoffWindow(context) {
     const { processInfo } = await session.send('SystemInfo.getProcessInfo');
     const roots = processInfo.filter(p => p.type === 'browser' && Number.isSafeInteger(p.id) && p.id > 0);
     if (roots.length !== 1) throw new Error('Cannot identify the task Chrome process');
-    const empty = process.platform === 'darwin' ? '' : '0';
-    owner = { pid: roots[0].id, stamp: empty, window: empty };
+    owner = { pid: roots[0].id, stamp: '0', window: '0' };
     if (context.pages().length) throw new Error('Unexpected Chrome startup window');
     // focus:false is backed by the Chrome version tested by the focus gate.
     // CDP can ignore unknown fields on old browsers; don't attempt that there.
@@ -64,12 +92,12 @@ export async function bindHandoffWindow(context) {
       session.send('Target.createTarget', { url: 'about:blank', focus: false })
     ]);
     const anchor = await windowId(page);
-    await move('hide');
+    await move('hide', page, anchor);
     const boundMove = async (action, target) => {
       if (await windowId(target) !== anchor) {
         throw unavailable('Verification tab is not in the original task window');
       }
-      await move(action);
+      await move(action, target, anchor);
     };
     return { show: target => boundMove('show', target), hide: target => boundMove('hide', target) };
   } finally {

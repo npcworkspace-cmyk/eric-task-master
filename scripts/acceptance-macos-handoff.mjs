@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { chromium } from 'playwright';
 import { launchChromeProfile } from '../src/runtime/browser-engine.mjs';
-import { bindHandoffWindow, handoffChromeOptions } from '../src/runtime/handoff-window.mjs';
+import { bindHandoffWindow, handoffChromeOptions, inspectMacWindow } from '../src/runtime/handoff-window.mjs';
 
 assert.equal(process.platform, 'darwin');
 assert.equal(process.env.TASKMASTER_DESKTOP_ACCEPTANCE, '1', 'This test brings an isolated foreground fixture to the desktop');
@@ -42,9 +42,7 @@ try {
   const controller = await bindHandoffWindow(context);
   const page = context.pages()[0];
   const snapshot = async (visible) => {
-    const { stdout } = await exec('/usr/bin/osascript', ['-l', 'JavaScript',
-      source('../src/runtime/handoff-window-macos.js'), 'inspect', String(owner)], { timeout: 5000 });
-    const data = JSON.parse(stdout);
+    const data = await inspectMacWindow(owner);
     assert.equal(data.foreground, observer.pid, 'Keyboard must remain with the foreground fixture');
     assert.equal(data.windows, Number(visible), 'Only the task window may become visible');
     assert.equal(data.behind, true, 'Task window must be below the foreground fixture');
