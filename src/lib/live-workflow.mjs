@@ -2,6 +2,8 @@ import { fingerprint, opsError, scopeIncludes, verifiedPageRead } from './operat
 import { sameDocument } from './operations-actions.mjs';
 import { redactSensitiveText } from './redaction.mjs';
 import { entrySearch } from '../runtime/agent-probe.mjs';
+import { cleanInformationURL } from './agent-public-url.mjs';
+import { DATASET_BYTES, ROW_PAGES, rowArtifact, validateRowSpec } from './structured-extract.mjs';
 
 function pageUrl(value, scheduled = false) {
   let url;
@@ -164,4 +166,104 @@ export async function collectLivePages({ id, plan, request, send }) {
       needsDecision: true, ...(error.details?.doNotReplay && { doNotReplay: true }) };
   }
   return { ...result, status: 'completed', nextIndex: null };
+}
+
+// Keep the stable collection IDs. A resumed plan retrieves its verified
+// prefix from original receipts and assigns fresh IDs only to the suffix.
+export async function extractLiveRows({ id, plan, request, send }) {
+  if (!plan || Object.keys(plan).some(key => !['key', 'pages', 'extract', 'resume'].includes(key)) ||
+      !Array.isArray(plan.pages) || !plan.pages.length || plan.pages.length > ROW_PAGES ||
+      typeof plan.key !== 'string' || !/^[a-zA-Z0-9_-]{1,48}$/u.test(plan.key) ||
+      plan.resume !== undefined && (!Array.isArray(plan.resume?.commands) ||
+        Object.keys(plan.resume).some(key => !['commands', 'failedCommandId'].includes(key)) ||
+        plan.resume.commands.length > plan.pages.length ||
+        ![...plan.resume.commands, plan.resume.failedCommandId].every(value => typeof value === 'string' && /^[\w-]{1,120}$/u.test(value)))) {
+    throw opsError('INVALID_ROW_EXTRACTION', 'Provide a key, 1–60 exact same-origin page URLs and an extraction mapping');
+  }
+  const spec = validateRowSpec(plan.extract);
+  const pages = plan.pages.map(raw => pageUrl(raw).href);
+  const origin = new URL(pages[0]).origin;
+  if (new Set(pages).size !== pages.length || pages.some(url => !cleanInformationURL(url, origin))) {
+    throw opsError('INVALID_ROW_EXTRACTION', 'Use unique same-origin content URLs without query strings or fragments');
+  }
+  const prefix = 'rows-' + plan.key + '-' + fingerprint({ pages, spec }).slice(0, 20);
+  const resume = plan.resume?.commands ?? [];
+  const belongs = (commandId, suffixName) => {
+    const suffix = commandId.slice(prefix.length);
+    return commandId.startsWith(prefix) && /^-[a-f0-9]{12}-/u.test(suffix) && suffix.slice(14) === String(suffixName);
+  };
+  if (resume.some((commandId, index) => !belongs(commandId, index)) ||
+      plan.resume && !belongs(plan.resume.failedCommandId, resume.length === pages.length ? 'finish' : resume.length)) {
+    throw opsError('INVALID_ROW_EXTRACTION', 'Use the exact command IDs from this plan checkpoint');
+  }
+  const partPrefix = prefix + '-' + fingerprint(plan.resume ?? []).slice(0, 12);
+  const handoff = await request('/v1/agent/handoff?id=' + encodeURIComponent(id));
+  const [session] = handoff?.result?.sessions ?? [];
+  if (!session || session.id !== id || !session.taskId || session.next !== 'observe' || !session.collectionBatch || session.collectionBlocked) {
+    throw opsError('LIVE_READ_REQUIRED', 'Check the original task and restore a verified live read before continuing', 409);
+  }
+  let after = session.lastCommandId ?? null, commandId, count = 0, bytes = 0;
+  const completed = [], parts = [];
+  const receipt = async key => {
+    const { operation } = await request('/v1/operations/' + encodeURIComponent(id) + '?detail=full&commandId=' + key);
+    if (operation?.taskId !== session.taskId || operation.command?.commandId !== key) {
+      throw opsError('ROW_EXTRACTION_UNVERIFIED', 'Checkpoint receipt does not match', 409);
+    }
+    return operation.command;
+  };
+  if (plan.resume) {
+    const failed = await receipt(plan.resume.failedCommandId);
+    if (!['stopped', 'failed'].includes(failed.status) || failed.reply?.doNotReplay ||
+        ['EXTRACTION_HTTP_BLOCKED', 'ROW_EXTRACTION_RESTRICTED', 'EXTRACTION_DUPLICATE_KEY'].includes(failed.reply?.reason)) {
+      throw opsError('ROW_EXTRACTION_RESUME_BLOCKED', 'Only a stopped, repairable extraction can be resumed after a verified live read', 409);
+    }
+  }
+  const issue = async ({ kind, payload }, key) => {
+    commandId = key;
+    const { command } = await send({ commandId, kind, payload, sessionGuard: {taskId:session.taskId, after, collection:true} });
+    if (command.commandId !== commandId || command.taskId !== session.taskId || command.status !== 'confirmed' ||
+        command.operationStatus !== 'running' || command.needsDecision || command.storageFailure || command.manualLock ||
+        command.unresolvedActionCount || command.result?.observation?.accessBarrier) {
+      const err = opsError(command.reason || 'ROW_EXTRACTION_UNVERIFIED', 'Check the original page receipt', 409);
+      if (command.status === 'unknown' || command.status === 'pending') err.details = { doNotReplay: true };
+      throw err;
+    }
+    after = key;
+    return command;
+  };
+  try {
+    for (const [index, url] of pages.entries()) {
+      let reply;
+      if (index < resume.length) {
+        commandId = resume[index];
+        const original = await receipt(commandId);
+        if (original.status !== 'confirmed') throw opsError('ROW_EXTRACTION_UNVERIFIED', 'Checkpoint is not confirmed', 409);
+        reply = original.reply;
+      } else {
+        reply = await issue({ kind: 'batch', payload: { collectPage: true, rowSpec: spec, actions: [
+          { type: 'navigate', value: url, effect: false },
+          { type: 'read', target: { selector: spec.rows }, effect: false }
+        ] } }, partPrefix + '-' + index);
+      }
+      if (!reply || !verifiedPageRead(reply, url, spec)) {
+        throw opsError('ROW_EXTRACTION_UNVERIFIED', 'No verified extraction for the requested page', 409);
+      }
+      const { artifact } = reply.result.actions[1];
+      bytes += artifact.bytes;
+      if (bytes > DATASET_BYTES) throw opsError('EXTRACTION_LIMIT', 'Dataset exceeds 8 MiB; use separate datasets', 409);
+      parts.push(artifact);
+      completed.push(commandId);
+      count += artifact.count;
+    }
+    const { result } = await issue({ kind: 'extract', payload: { mode: 'rows-finalize', spec, parts } }, partPrefix + '-finish');
+    if (!rowArtifact(result?.artifact, DATASET_BYTES) || result.artifact.count !== count) {
+      throw opsError('ROW_EXTRACTION_UNVERIFIED', 'Final artifact does not match verified rows', 409);
+    }
+    return { id, taskId: session.taskId, commandId, status:'completed', pages:completed.length, ...result.artifact };
+  } catch (error) {
+    return { id, taskId:session.taskId, commandId, status:'partial', pages:completed.length, count,
+      reason:error.code || 'ROW_EXTRACTION_UNVERIFIED', needsDecision:true,
+      checkpoint: { nextIndex:completed.length, commands:completed, failedCommandId:commandId },
+      ...(error.details?.doNotReplay && {doNotReplay:true}) };
+  }
 }

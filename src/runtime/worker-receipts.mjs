@@ -24,7 +24,9 @@ export function createWorkerReceipts({ store, update, now, timestamp, addEvent, 
       const background = payload.backgroundRead === true && payload.effect === false && isReadCommand(payload.kind) && ['observe', 'wait'].includes(record?.envelope.kind) && record.status === 'confirmed' && !payload.actionId && payload.proposed === undefined && payload.primitive === undefined;
       const preparation = payload.effect === false && record?.envelope.kind === 'batch' && record.envelope.payload.actions.some((item) => item.actionId === payload.actionId && !actionHasEffect(item));
       if (!record || record.status !== 'pending' && !background) throw opsError('COMMAND_NOT_RESERVED', 'Command has no active durable reservation', 409);
-      if (record.envelope.payload?.collectPage && (operation.status !== 'running' || operation.manualLock || operation.verificationLock)) {
+      if ((record.envelope.payload?.collectPage || record.envelope.kind === 'extract' &&
+          ['rows-preview', 'rows-finalize'].includes(record.envelope.payload.mode)) &&
+          (operation.status !== 'running' || operation.manualLock || operation.verificationLock)) {
         throw opsError('LIVE_SESSION_CHANGED', 'Collection interrupted; inspect the current session', 409);
       }
       if (operation.status !== 'running' && (background || !(isReadCommand(payload.kind) || readOnlyControl || preparation && operation.status === 'reconcile-required') || !['paused', 'reconcile-required'].includes(operation.status))) throw opsError('OPERATION_NOT_RUNNING', 'Operation is paused or requires reconciliation', 409);
@@ -243,7 +245,7 @@ export function createWorkerReceipts({ store, update, now, timestamp, addEvent, 
         proof.pageId && proof.pageId === payload.pageId && proof.pageVersion && sameDocument(proof.pageVersion, payload.pageVersion) &&
         URL.canParse(payload.url) && proof.origin === new URL(payload.url).origin && proof.urlHash === fingerprint(payload.url);
       if (record.collection && (!ok || singleRead && !verified ||
-          record.envelope.payload.collectPage && !verifiedPageRead(record.reply, actions[0].value))) {
+          record.envelope.payload.collectPage && !verifiedPageRead(record.reply, actions[0].value, record.envelope.payload.rowSpec))) {
         operation.collectionBlocked = { commandId: record.commandId, reason: payload.reason || 'COLLECTION_READ_UNVERIFIED',
           next: 'observe-and-verify-live-read', ...(payload.pageId && { pageId: payload.pageId }) };
       } else if (blocked && !record.collection && verified && !late && record.delivered && operation.status === 'running' &&

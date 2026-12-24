@@ -558,6 +558,12 @@ export async function createOperationsService({ stateDir, taskService, profileSt
     // Receipts are reads. Repeat the same check under the transaction lock
     // in case a concurrent request reserved this ID after our snapshot.
     function existing(data, operation, previous) {
+      if ((body.payload.rowSpec || body.kind === 'extract' && ['rows-preview', 'rows-finalize'].includes(body.payload.mode)) &&
+          (operation.authorization.scope !== 'profile' || operation.identity || operation.mapManaged ||
+          operation.browserSelection.provider !== 'chrome' ||
+          body.kind === 'extract' && body.payload.mode === 'rows-finalize' && !guard?.collection)) {
+        throw opsError('ROW_EXTRACTION_SCOPE', 'Structured extraction requires an ordinary local Chrome session', 409);
+      }
       if (body.payload?.collectPage) {
         if (body.kind !== 'batch' || !guard?.collection || operation.authorization.scope !== 'profile') {
           throw opsError('INVALID_COLLECTION_PAGE', 'Page reads require a guarded live Profile collection');

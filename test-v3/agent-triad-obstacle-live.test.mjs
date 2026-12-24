@@ -13,7 +13,7 @@ import { removeTestTree } from './test-fs.mjs';
 const laneNames = ['workbuddy', 'deepseek', 'codex']; // Fixture labels, not host identities.
 const fixture = fileURLToPath(new URL('../scripts/agent-triad-obstacle-fixture.mjs', import.meta.url));
 
-test('three native Chrome Profiles preserve exact tabs and handle loopback obstacles concurrently', { timeout: 90000 }, async t => {
+test('three native Chrome Profiles preserve exact tabs and handle loopback obstacles concurrently', { timeout: 120000 }, async t => {
   const state = await mkdtemp(path.join(os.tmpdir(), 'etm-triad-obstacle-live-'));
   const child = spawn(process.execPath, [fixture], { windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'] });
   const exit = once(child, 'exit');
@@ -70,7 +70,10 @@ test('three native Chrome Profiles preserve exact tabs and handle loopback obsta
     return laneNames.map(name => lanes[name].step);
   };
 
-  const lanes = await Promise.all(laneNames.map(async name => {
+  // Warm each cold Chrome before the concurrent actions. Starting three
+  // executables at once measures CI boot contention, not tab isolation.
+  const lanes = [];
+  for (const name of laneNames) {
     const { profile } = await api('/v1/profiles', { name: `Native fixture ${name}` });
     const { operation } = await api('/v1/operations?detail=full', {
       goal: `Local controlled fixture lane ${name}`, mode: 'operations', browserSelection: { kind: 'profile', profileId: profile.id },
@@ -90,8 +93,8 @@ test('three native Chrome Profiles preserve exact tabs and handle loopback obsta
     assert.equal((await run(lane, 'select-tab', { pageId: lane.obstacle })).url, lane.url);
     await read(lane, '#checkpoint', `lane:${name}:ready`);
     await read(lane, '#step', 'step:0');
-    return lane;
-  }));
+    lanes.push(lane);
+  }
   assert.equal(new Set(lanes.map(lane => lane.profileId)).size, 3);
   assert.equal(new Set(lanes.map(lane => lane.taskId)).size, 3);
   await Promise.all(lanes.map(lane => advance(lane, 1)));

@@ -1,4 +1,5 @@
 import { publicControlLabel, publicText } from './public-labels.mjs';
+import { DATASET_BYTES, ROW_PAGES, rowArtifact } from './structured-extract.mjs';
 
 // One affordance per displayed ref, never a plan, supplied value or permission.
 // A role alone cannot distinguish a submit button or a custom dropdown.
@@ -41,7 +42,8 @@ export function directState(reply, closing = false) {
       (!task.error || task.error.code === 'TASK_STOPPED')) ? 'closed' : 'blocked';
   }
   const advisory = reply.readOnlyProbe === true && result?.search && Array.isArray(result.matches);
-  if (status !== 'confirmed' && !(status === 'completed' && Array.isArray(reply.records)) ||
+  if (status !== 'confirmed' && !(status === 'completed' && (Array.isArray(reply.records) ||
+      rowArtifact(reply, DATASET_BYTES) && Number.isSafeInteger(reply.pages) && reply.pages > 0 && reply.pages <= ROW_PAGES)) ||
       reply.operationStatus && reply.operationStatus !== 'running' ||
       parts.some(p => p && (p.accessBarrier || p.unreadable || p.restricted || p.blockerPanel ||
         p.readiness?.state === 'blocked' || p.blockers?.includes('dialog') || p.newTabs?.length || p.omittedTabs || p.progress ||

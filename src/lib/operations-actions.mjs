@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { normalizeBrowseOutcome } from './operations-outcome.mjs';
+import { validateRowSpec, validateRowTool } from './structured-extract.mjs';
+import { cleanInformationURL } from './agent-public-url.mjs';
 
 // Shared by the Manager, worker and offline schema. Host/model integrations do
 // not get a different action vocabulary or a different permission default.
@@ -158,6 +160,7 @@ export function normalizeOperationsCommand(value = {}) {
   }
   const commandId = supplied ? value.commandId : `cmd_${randomUUID().replaceAll('-', '')}`;
   const command = { ...value, schemaVersion: value.schemaVersion ?? 1, commandId, payload: { ...value.payload } };
+  if (command.kind === 'extract') validateRowTool(command.payload);
   // Only the Agent can declare a public browsing intent. Never guess from link
   // text, a site lesson or the task goal. Keep ordinary batch defaults intact.
   const browsing = command.kind === 'browse';
@@ -187,19 +190,23 @@ export function normalizeOperationsCommand(value = {}) {
     if (Array.isArray(command.payload.actions)) validateChangedRead(command.payload);
     if (command.payload.outcome !== undefined) command.payload.outcome = normalizeBrowseOutcome(command.payload);
     if (command.payload.collectPage !== undefined) {
-      const { collectPage, actions } = command.payload;
+      const { collectPage, actions, rowSpec } = command.payload;
       const [nav, read] = Array.isArray(actions) ? actions : [];
       const url = typeof nav?.value === 'string' && nav.value.length <= 4096 && URL.parse(nav.value);
+      if (rowSpec !== undefined) validateRowSpec(rowSpec);
       if (collectPage !== true || actions?.length !== 2 || nav?.type !== 'navigate' || read?.type !== 'read' ||
           !url || !/^https?:$/u.test(url.protocol) || url.username || url.password || url.href !== nav.value ||
           typeof read.target?.selector !== 'string' || !read.target.selector.trim() ||
           read.target.selector.length > 512 || Object.keys(read.target).length !== 1 ||
+          rowSpec && (read.target.selector !== rowSpec.rows || !cleanInformationURL(url.href)) ||
           actions.some(a => a.effect || Object.keys(a).some(k => !['actionId', 'type', 'effect', a === nav ? 'value' : 'target'].includes(k))) ||
-          Object.keys(command.payload).some(k => !['collectPage', 'actions'].includes(k) &&
+          Object.keys(command.payload).some(k => !['collectPage', 'actions', 'rowSpec'].includes(k) &&
             !(['preconditions', 'stopConditions', 'verify'].includes(k) && command.payload[k]?.length === 0))) {
         throw Object.assign(new Error('Collect one explicit URL and one selector per batch.'), { code: 'INVALID_COLLECTION_PAGE', statusCode: 400 });
       }
     }
+    if (command.payload.rowSpec !== undefined && command.payload.collectPage !== true) throw Object.assign(
+      Error('Row extraction requires a guarded collection page'), { code: 'INVALID_COLLECTION_PAGE', statusCode: 400 });
   }
   return command;
 }

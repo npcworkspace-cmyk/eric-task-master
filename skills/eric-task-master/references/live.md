@@ -29,11 +29,23 @@
 {"key":"catalog","pages":[{"url":"AUTHORIZED_URL","selector":"VERIFIED_SELECTOR"}]}
 ```
 
-每页适合读取一个短字段。`records[].text` 是最多 512 字符的预览，`--detail full` 也不会加长批次预览。`status: completed` 只表示页面都已处理；`truncatedPages` 是已返回结果中被截断的页数（旧版查 `records[].truncated`）。有截断就不能把预览当成全量。按 `records[i].commandId` 查原始回执，读值在 `command.reply.result.actions` 的读取项中，仍受底层读取上限限制。一页多行的全量采集直接用[脚本和文件输出](scripts.md)，按行数和唯一键验收。
+每页适合读取一个短字段。`records[].text` 是最多 512 字符的预览，`--detail full` 也不会加长批次预览。`status: completed` 只表示页面都已处理；`truncatedPages` 是已返回结果中被截断的页数（旧版查 `records[].truncated`）。有截断就不能把预览当成全量。按 `records[i].commandId` 查原始回执，读值在 `command.reply.result.actions` 的读取项中，仍受底层读取上限限制。
 
 `partial` 时保留成功项和从零开始的 `nextIndex`。遇 `collectionBlocked` 按 recovery 在原标签处理，再单发一次仅含目标 read 的 batch，确认非空并用 ops handoff 检查解除。每页只计一次，不换账号或任务绕过限制。
 
 独立只读队列：将 `{"queueId":"catalog","jobs":[{"id":"prices","profileId":"EXACT_PROFILE_ID","pages":[{"url":"AUTHORIZED_URL","selector":"#price"}]}]}` 存为 `queue.json`，运行 `taskmaster ops queue-create --input '@queue.json'`；用 `taskmaster ops queue-get catalog --json` 查结果。用确切 Profile ID（已绑定的比特用 `bit:ID`），不填昵称；定时和并发参数见 `taskmaster ops schema --json` 的 `collectionQueue`。
+
+## 一页多条：先看样本，再拿文件
+
+在本机 Chrome 打开样本页，将下例存为 `preview.json`，用 `taskmaster do OP_ID --input '@preview.json'`。核对 `result.count`、`complete` 和最多两行 `sample`。CSS 选择器相对当前行；默认读可见文本，也可读 `title` 或安全同源 `href`。每项必填且须唯一匹配；`uniqueBy` 指定整批去重字段。同一字段可用 `:scope` 读行本身。
+
+```json
+["extract",{"rows":"article.product_pod","fields":{"title":{"selector":"h3 a","attribute":"title"},"url":{"selector":"h3 a","attribute":"href"},"price":".price_color"},"uniqueBy":"url","expectedRowsPerPage":20}]
+```
+
+确认样本后，把同一映射放进 `{"key":"books","pages":["同源页面的完整URL"],"extract":{...}}`，仍用同一个 `do OP_ID --input '@plan.json'`。接受 1–60 个明确地址；每页 1–500 行，上限 1 MiB/页、8 MiB/批。只读当前已渲染的 DOM，不推断未加载、虚拟滚动或折叠的行。支持公开内容页的本机 Chrome；登录墙、限流、重定向、字段变化或重复键停下，不绕过。已知行数不同时分批；特殊逻辑用[脚本](scripts.md)。
+
+`completed` 时验 `pages`、`count`，用返回的 `taskId` 和 `file` 读取 JSONL：`taskmaster files TASK_ID --read FILE`。回执不含整批正文。若 `partial`，核对原因；若是可纠正的页面问题，在原标签恢复并做一次匹配的非空 `read`，然后将 `checkpoint` 里的 `commands` 与 `failedCommandId` 原样放进同一计划的 `resume: {commands, failedCommandId}`，不要改 key、页序或映射。只读回已确认页，不重新访问。出现 `doNotReplay` 先查原回执；不要擅自换 key 或会话。
 
 ## 停止与接续
 

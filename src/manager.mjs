@@ -279,7 +279,7 @@ export async function createManager({
             apiVersion: API_VERSION,
             capabilities: ['task.request-key', 'manager.idle-stop', 'manager.state-recovery',
               'manager.state-location', 'manager.owner-proof', 'verification.notifications',
-              'operations.durable', 'operations.stream', 'agent.live-workflow', 'agent.bitbrowser', 'agent.site-skills', 'agent.collection-queue', 'agent.profile-pool', 'agent.open-probe', 'agent.performance', 'agent.auto-learn', 'agent.explore-next','agent.site-operation-map','agent.direct','agent.changed-read'],
+              'operations.durable', 'operations.stream', 'agent.live-workflow', 'agent.bitbrowser', 'agent.site-skills', 'agent.collection-queue', 'agent.profile-pool', 'agent.open-probe', 'agent.performance', 'agent.auto-learn', 'agent.explore-next','agent.site-operation-map','agent.direct','agent.changed-read','agent.structured-extract'],
             state: stopping ? 'stopping' : 'ready',
             ...stateLocation,
             stateChanged,

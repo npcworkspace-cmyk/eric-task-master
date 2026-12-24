@@ -1357,7 +1357,10 @@ export function createFastBrowser({ page: initialPage, context, signal, outputDi
         await cursor.navigation(page);
         const url = new URL(action.value);
         if (!['http:', 'https:'].includes(url.protocol)) throw fastError('INVALID_TARGET', 'Navigation requires HTTP(S)');
-        await native(() => page.goto(url.href, { timeout: timeoutMs, waitUntil: 'domcontentloaded' }));
+        const response = await native(() => page.goto(url.href, { timeout: timeoutMs, waitUntil: 'domcontentloaded' }));
+        if (expectedScene?.requireSuccessfulNavigation && !response?.ok()) {
+          throw fastError('EXTRACTION_HTTP_BLOCKED', 'The destination did not return a successful navigation response');
+        }
       } else if (['back', 'forward', 'reload'].includes(action.type)) {
         await cursor.navigation(page);
         const method = action.type === 'back' ? 'goBack' : action.type === 'forward' ? 'goForward' : 'reload';

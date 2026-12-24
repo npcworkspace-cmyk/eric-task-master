@@ -222,7 +222,12 @@ export async function runAgentCli(group, action, args, options, tools) {
   });
   const stream = action === 'stream' || openStream;
   const collect = async plan => {
-    const { collectLivePages } = await import('./live-workflow.mjs');
+    const { collectLivePages, extractLiveRows } = await import('./live-workflow.mjs');
+    if (plan && Object.hasOwn(plan, 'extract')) {
+      if (!context.manager.capabilities.includes('agent.structured-extract'))
+        throw cliError('ROW_EXTRACTION_UNAVAILABLE', 'Use a Manager with native structured extraction; no pages were opened.');
+      return extractLiveRows({ id, plan, request, send: body => dispatch(id, body, {stream}) });
+    }
     const result = await collectLivePages({ id, plan, request, send: body => dispatch(id, body, {stream}) });
     if (result.status === 'partial') {
       result.nextAction = 'Keep completed records. Inspect ops handoff and the original receipt. Do not rewrite or relaunch. If allowed, resolve the blocker live and verify a nonempty read on that tab before collecting remaining pages.';

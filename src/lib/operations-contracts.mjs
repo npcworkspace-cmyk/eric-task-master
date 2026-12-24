@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isReadCommand, sameDocument } from './operations-actions.mjs';
+import { rowArtifact } from './structured-extract.mjs';
 
 export const MODES = Object.freeze(['auto', 'batch', 'operations']);
 export const scopeIncludes = (values, value) => Array.isArray(values) && (values.includes(value) || values.includes('*'));
@@ -15,7 +16,7 @@ export const fingerprint = (value) => createHash('sha256').update(canonical(valu
 
 // One page is one durable checkpoint. A completed navigation alone, or text
 // from a replaced document, must never advance the collection cursor.
-export function verifiedPageRead(reply, url) {
+export function verifiedPageRead(reply, url, rowSpec) {
   const rows = reply.result?.actions;
   if (!Array.isArray(rows) || rows.length !== 2) return false;
   const [navigation, read] = rows;
@@ -26,7 +27,9 @@ export function verifiedPageRead(reply, url) {
     proof?.outcome === 'verified' && Boolean(read?.actionId && proof.pageId && proof.pageVersion) &&
     proof.actionId === read.actionId && proof.pageId === reply.pageId && sameDocument(proof.pageVersion, reply.pageVersion) &&
     (proof.urlHash === undefined || proof.urlHash === fingerprint(url)) &&
-    proof.origin === new URL(url).origin && typeof read?.text === 'string' && read.text.trim().length > 0;
+    proof.origin === new URL(url).origin && (rowSpec ?
+      proof.urlHash === fingerprint(url) && rowArtifact(read?.artifact) && read.artifact.count === rowSpec.expectedRowsPerPage :
+      typeof read?.text === 'string' && read.text.trim().length > 0);
 }
 
 export function selectMode({ modePolicy = 'auto', mode, skillMode, intent, manualLock = false } = {}) {

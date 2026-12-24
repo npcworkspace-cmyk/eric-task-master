@@ -6,6 +6,7 @@ import { redactSensitiveText, redactSensitiveValue } from '../lib/redaction.mjs'
 import { createSingleSendTransport, validateTransport } from './single-send-transport.mjs';
 import { ACTION_TYPES, MAX_BATCH_ACTIONS, MAX_COMMAND_BYTES, actionHasEffect, normalizeOperationsCommand, sameDocument, validateAgentActionShape, AGENT_PAGE_COMMANDS, VERIFICATION_COMMANDS, COMMAND_KINDS, isLocalReceipt } from '../lib/operations-actions.mjs';
 import { fingerprint, scopeIncludes } from '../lib/operations-contracts.mjs';
+import { sampleRows, saveRows, finalizeRows } from './structured-extraction.mjs';
 import { createOperationsDiagnostics } from '../lib/operations-diagnostics.mjs';
 import { createAgentPageTools } from './agent-page-tools.mjs';
 import { createAgentNetwork } from './agent-network.mjs';
@@ -568,6 +569,16 @@ export function createFastSession(runtime) {
   };
   const monitoring = input.identity && guardian().catch(() => { freshObservation = false; });
 
+  async function rowScope(before, state = before) {
+    if (humanOwned || browser.unsafe || writeUnknown || verification.status().locked ||
+        authority.scope !== 'profile' || input.identity || input.browserSelection?.provider === 'bitbrowser' ||
+        !scopeIncludes(authority.allowedActions, 'read') || !matchesScene(before, null, state) ||
+        !await browser.publicArticleAllowed(before.url)) {
+      throw fastError('ROW_EXTRACTION_RESTRICTED', 'Structured extraction requires a stable, unrestricted page in the original local Chrome session');
+    }
+    check();
+  }
+
   async function batch(command) {
     const payload = command.payload;
     const { actions, browse, collectPage, verify, preconditions, stopConditions, outcome:goal } = payload;
@@ -756,6 +767,18 @@ export function createFastSession(runtime) {
         : null;
       let text;
       try {
+        if (payload.rowSpec) {
+          if (!proof) throw fastError('COLLECTION_READ_UNVERIFIED', 'A page-bound read proof is required');
+          await within(() => rowScope(scope.state));
+          const { rows, summary } = await within(() => sampleRows(browser.page, payload.rowSpec, scope.state.url));
+          if (!summary.complete) {
+            const { sample, ...details } = summary;
+            throw fastError('EXTRACTION_INCOMPLETE', 'Row count, uniqueness or field verification did not match', details);
+          }
+          activeCommand.rowOutput = rows;
+          activeCommand.readProof = { ...proof, outcome: 'verified' };
+          return { status: 'confirmed' };
+        }
         const publicHeading=proof && !stepRead && browse && authority.scope==='profile' && !input.identity &&
           !scope.identityStatus?.warning && !humanOwned && !browser.unsafe && action.target?.role==='heading';
         if (action.changed) {
@@ -914,6 +937,7 @@ export function createFastSession(runtime) {
         prepared?.recheck(prepared.context);
         let actionResult = await trace.measure('browser-action', () => browser.act(dispatchAction, dispatchMs, {
           ...beforeAction, deadlineAt, signal: controller.signal, browse: browse === true, direct,
+          ...(payload.rowSpec && { requireSuccessfulNavigation: true }),
           localVerifiedButton: Boolean(buttonCandidate && beforeExpected.get(action.actionId) === false),
           requireCreatedPage: input.browserSelection?.provider === 'bitbrowser',
           tabText,
@@ -1289,6 +1313,17 @@ export function createFastSession(runtime) {
         return result;
       }
       case 'extract': {
+        if (payload.mode === 'rows-preview' || payload.mode === 'rows-finalize') {
+          if (payload.mode === 'rows-preview' && !freshObservation) throw fastError('OBSERVATION_REQUIRED', 'Observe this page before previewing rows');
+          await rowScope(before);
+          const verify = async () => rowScope(before, (await protectedScope(command, { readOnly: true })).state);
+          if (payload.mode === 'rows-finalize') {
+            return { artifact: await finalizeRows(outputDir, payload, verify) };
+          }
+          const { summary } = await sampleRows(target, payload.spec, before.url);
+          await verify();
+          return summary;
+        }
         if (payload.mode === 'pdf') {
           if (!outputDir || !pageTools.pdf) throw fastError('PDF_UNAVAILABLE', 'Managed PDF output is unavailable');
           const bytes = await pageTools.pdf(target, payload);
@@ -1588,6 +1623,10 @@ export function createFastSession(runtime) {
     await transportReady;
     check();
     const { result, finalScope } = await dispatch(command);
+    if (activeCommand.rowOutput) {
+      await rowScope(finalScope.state);
+      result.actions[1].artifact = await saveRows(outputDir, activeCommand.rowOutput);
+    }
     const reply = { commandId: command.commandId, status: 'confirmed', ...finalScope.state, ...(finalScope.identityStatus ? { identityStatus: finalScope.identityStatus } : {}), result, evidenceRef: result?.evidenceRef || null, needsDecision: false, reason: null };
     if (command.kind === 'probe') reply.readOnlyProbe = true;
     if (command.kind === 'extract' && command.payload?.publicOnly && result.restricted) delete reply.title;

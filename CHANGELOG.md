@@ -1,5 +1,10 @@
 # Changelog
 
+## 7.2.0 - 2026-12-24
+
+- Use `do` to preview structured rows, collect exact same-origin pages, and save a verified JSONL artifact in the existing task.
+- Keep bounded receipts and checkpoints. Resume a repairable extraction from the verified prefix; reject incomplete fields, incorrect row counts and duplicate keys.
+
 ## 7.1.2 - 2026-12-23
 
 - Page-list collection reports `truncatedPages` without changing the 512-character previews or the meaning of `completed`. Use a script and file output for complete multi-row data.

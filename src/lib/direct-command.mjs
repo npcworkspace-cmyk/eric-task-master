@@ -16,6 +16,7 @@ export const directHelp = {
     `Local group (1-${MAX_BATCH_ACTIONS}): [["fill",1,"Bath"],["click",2],["read",3,"changed"]]`,
     'A final changed read compares stable text across one click/key. Not proof of submission.',
     'Known pages: {"key":"sample","pages":[{"url":"https://your-site.example/","selector":"main"}]}',
+    'Structured rows: ["extract",SPEC] previews; {key,pages:[URL],extract:SPEC} saves JSONL. See ops schema.',
     'Advanced: [ACTION,OPTIONS] is one regular batch action, never a local shortcut for a write.',
     'Use full commands for explicit guards, IDs and cross-page work. Inspect on a stop; never replay.',
     'Actions: ' + ACTION_TYPES.join(', ')]
@@ -83,6 +84,9 @@ export function directCommand(input) {
   if (Array.isArray(input)) {
     const [type, params] = input;
     if (type === 'see') return observation(input.slice(1));
+    if (type === 'extract' && input.length === 2 && params && typeof params === 'object' && !Array.isArray(params)) {
+      return { kind:'extract', payload:{ mode:'rows-preview', spec:params } };
+    }
     if (type === 'select-tab' && input.length === 2 && typeof params === 'string' && /^page_[\w-]{1,64}$/u.test(params)) {
       return {kind:type, payload:{pageId:params}};
     }

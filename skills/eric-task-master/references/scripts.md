@@ -46,7 +46,7 @@ Read the last JSON line of `follow`. If still running, repeat with `--after SEQU
 
 ## Adapt safely
 
-- For full multi-row extraction, use `run` with an explicitly selected independent Chrome Profile (`--profile NAME_OR_ID`); an omitted Profile uses the default and may queue. Extract each row's fields from a sample page, compare page and unique row counts, and save JSON/JSONL under `outputDir`. Do not use the 512-character `do` page preview as a dataset.
+- For uniform multi-row pages, start with [native row extraction](live.md#一页多条先看样本再拿文件). For custom paging or varying row counts, use `run` with an explicitly selected independent Chrome Profile (`--profile NAME_OR_ID`); an omitted Profile uses the default and may queue. Verify page and unique row counts, and save JSON/JSONL under `outputDir`.
 - Replace `setContent` with Playwright navigation and wait for the expected content. Only the entry module is copied. Save batches incrementally under `outputDir`; keep files and progress secret-free.
 - On verification, pause with `await wait({ reason: 'verification' })` (add `wait` to the parameters). Only after confirming recovery in `attention.screenshotPath`, use `taskmaster resume TASK_ID --probe PROBE_ID --json` with `attention.probeId`. If `manualResumeRequired`, wait for the user to request `taskmaster resume TASK_ID --json`.
 - Check `taskmaster status TASK_ID --json` and partial files before retrying. Never repeat an uncertain external action. On request, `taskmaster stop TASK_ID` cancels; `taskmaster delete TASK_ID` permanently removes the record and outputs.
