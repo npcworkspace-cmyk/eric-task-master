@@ -39,9 +39,11 @@ function run([action, owner, stamp = '', anchor = '']) {
   if (!['hide', 'show'].includes(action) || !Number.isSafeInteger(pid) || pid < 1) throw Error('Invalid request');
   const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
   if (app.isNil() || app.isTerminated) throw Error('Chrome owner exited');
+  const bundle = ObjC.unwrap(app.bundleIdentifier);
+  if (bundle !== 'com.google.Chrome') throw Error('Unexpected app bundle: ' + (bundle || 'none'));
   const launched = String(app.launchDate.timeIntervalSince1970);
-  if (ObjC.unwrap(app.bundleIdentifier) !== 'com.google.Chrome' || !(Number(launched) > 0) ||
-      (stamp && stamp !== launched)) throw Error('Chrome owner changed');
+  if (!(Number(launched) > 0)) throw Error('App launch date unavailable');
+  if (stamp && stamp !== launched) throw Error('Chrome owner changed');
   const owned = () => windows(false).filter(w => w.kCGWindowOwnerPID === pid);
   let matches = owned();
   for (let i = 0; i < 20 && !matches.length && !anchor; i++) {
